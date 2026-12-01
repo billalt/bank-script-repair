@@ -1,0 +1,39 @@
+{% extends "v2/base.html" %}
+{% block title %}Accounts{% endblock %}
+{% block styles %}
+    .accounts-notice { margin: 0.5rem 0 1.5rem; color: var(--muted); }
+    .balance-summary { margin: 0 0 1.5rem; padding: 1.25rem; border-radius: 0.75rem; background: var(--navy); color: white; }
+    #portfolio-balance { margin: 0.375rem 0 0; font-size: clamp(1.4rem, 5vw, 2rem); font-weight: 700; }
+    #account-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem; }
+    .account-card { padding: 1.25rem; border: 1px solid var(--line); border-top: 4px solid var(--blue); border-radius: 0.75rem; background: white; }
+    .card-account-type { margin: 0; font-size: 1.25rem; }
+    .card-number-line { margin: 0.5rem 0 1rem; color: var(--muted); }
+    .card-balance-line { margin: 0 0 1rem; }
+    .card-balance { font-size: 1.5rem; font-weight: 700; }
+    .card-currency { color: var(--muted); }
+    .card-account-number, .card-balance, #portfolio-balance { font-variant-numeric: tabular-nums; }
+    .card-activity-link { display: inline-block; padding: 0.5rem 0.75rem; border-radius: 0.375rem; background: #e6efff; }
+{% endblock %}
+{% block content %}
+    <section class="accounts-overview" aria-labelledby="accounts-heading">
+      <h1 id="accounts-heading">Accounts</h1>
+      <p class="accounts-notice">These balances are for synthetic accounts.</p>
+      <dl class="balance-summary">
+        <dt>Total balance</dt>
+        <dd id="portfolio-balance">{{ '{:,.2f}'.format(total_balance) }} {{ currency }}</dd>
+      </dl>
+      <div id="account-cards">
+        {% for account in accounts %}
+        <article class="account-card">
+          <h2 class="card-account-type">{{ account.account_type }}</h2>
+          <p class="card-number-line">Account number <span class="card-account-number">{{ account.account_number }}</span></p>
+          <p class="card-balance-line">
+            <strong class="card-balance">{{ '{:,.2f}'.format(account.balance) }}</strong>
+            <span class="card-currency">{{ account.currency }}</span>
+          </p>
+          <a class="card-activity-link" href="/accounts/{{ account.account_id }}/transactions">View transactions</a>
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+{% endblock %}

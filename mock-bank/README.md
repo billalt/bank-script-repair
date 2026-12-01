@@ -31,3 +31,33 @@ From `mock-bank`, run:
 ```sh
 uv run --locked pytest -W error
 ```
+
+## Layout V1 to V2 selectors
+
+The live routes serve V1. The tests render V2 directly with the existing data. V2 uses the same URLs and the login form still sends the `username` and `password` fields.
+
+### Login
+
+- `#loginForm` → `#sign-in-form`, `#loginNotice` → `#sign-in-notice`
+- `#username` → `#sign-in-username`, `#password` → `#sign-in-password`, `#loginBtn` → `#submit-login`
+- `.content` → `.sign-in-panel`, `.field` → `.sign-in-field`, `.error` → `.sign-in-error`
+
+### Accounts
+
+- `#accountsList` → `#account-cards`, `.account-item` → `.account-card`
+- `.account-number` → `.card-account-number`, `.account-type` → `.card-account-type`
+- `.account-balance` → `.card-balance`, `.account-currency` → `.card-currency`
+- `.transactions-link` → `.card-activity-link`
+- `#totalBalance` → `#portfolio-balance`, `.total` → `.balance-summary`
+- `.content` → `.accounts-overview`, `.notice` → `.accounts-notice`
+- `.number` → `.card-number-line`, `.balance` → `.card-balance-line`
+
+### Transactions
+
+- `#transactionsTable` → `#activity-list`, `.transaction-row` → `.activity-item`
+- `.transaction-id` → `.activity-reference`, `.transaction-date` → `.activity-date`
+- `.transaction-description` → `.activity-description`, `.transaction-amount` → `.activity-amount`
+- `.transaction-type` → `.activity-type`, `.transaction-currency` → `.activity-currency`
+- `#backToAccounts` → `#back-to-accounts`, `#accountNumber` → `#activity-account-number`, `#currentBalance` → `#activity-current-balance`
+- `.content` → `.activity-overview`, `.account-details` → `.activity-account-details`, `.current-balance` → `.activity-balance-summary`
+- `.table-scroll` → `.activity-feed`. The table caption becomes a section heading. The amount column header (`.amount`) becomes an Amount label inside each activity entry.

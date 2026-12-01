@@ -1,0 +1,48 @@
+{% extends "v2/base.html" %}
+{% block title %}Transactions{% endblock %}
+{% block styles %}
+    #back-to-accounts { display: inline-block; margin-bottom: 1rem; }
+    .activity-account-details { margin: 0.5rem 0 1rem; color: var(--muted); }
+    .activity-balance-summary { padding: 1rem; border-radius: 0.75rem; background: #dceaff; }
+    #activity-current-balance { margin: 0.375rem 0 0; font-size: 1.5rem; font-weight: 700; }
+    #activity-list { display: grid; gap: 0.75rem; padding: 0; list-style: none; }
+    .activity-item { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; padding: 1rem; border: 1px solid var(--line); border-radius: 0.75rem; background: white; }
+    .activity-description { margin: 0 0 0.5rem; font-size: 1.125rem; }
+    .activity-meta { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; margin: 0; }
+    .activity-money { margin: 0; }
+    .activity-item dt { color: var(--muted); font-size: 0.875rem; }
+    .activity-item dd { margin: 0.25rem 0 0; }
+    .activity-amount { font-weight: 700; font-variant-numeric: tabular-nums; }
+{% endblock %}
+{% block content %}
+    <section class="activity-overview" aria-labelledby="activity-heading">
+      <a id="back-to-accounts" href="/accounts">Back to accounts</a>
+      <h1 id="activity-heading">{{ account.account_type }} transactions</h1>
+      <p class="activity-account-details">Account number <span id="activity-account-number">{{ account.account_number }}</span></p>
+      <dl class="activity-balance-summary">
+        <dt>Current balance</dt>
+        <dd id="activity-current-balance">{{ '{:,.2f}'.format(account.balance) }} {{ account.currency }}</dd>
+      </dl>
+      <section class="activity-feed" aria-labelledby="activity-feed-heading">
+        <h2 id="activity-feed-heading">Synthetic transaction history</h2>
+        <ol id="activity-list" role="list">
+          {% for transaction in transactions %}
+          <li class="activity-item">
+            <div>
+              <h3 class="activity-description">{{ transaction.description }}</h3>
+              <dl class="activity-meta">
+                <div><dt>Reference</dt><dd class="activity-reference">{{ transaction.transaction_id }}</dd></div>
+                <div><dt>Date</dt><dd><time class="activity-date" datetime="{{ transaction.transaction_date.isoformat() }}">{{ transaction.transaction_date.isoformat() }}</time></dd></div>
+                <div><dt>Type</dt><dd class="activity-type">{{ transaction.transaction_type }}</dd></div>
+              </dl>
+            </div>
+            <dl class="activity-money">
+              <dt>Amount</dt>
+              <dd><strong class="activity-amount">{{ '{:,.2f}'.format(transaction.amount) }}</strong> <span class="activity-currency">{{ transaction.currency }}</span></dd>
+            </dl>
+          </li>
+          {% endfor %}
+        </ol>
+      </section>
+    </section>
+{% endblock %}
