@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in | Mock Bank</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, sans-serif;
+      color: #142f2a;
+      background: #edf4f1;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      min-height: 100vh;
+      margin: 0;
+      padding: 1.25rem;
+      display: grid;
+      place-items: center;
+    }
+
+    main {
+      width: min(100%, 28rem);
+      overflow: hidden;
+      border: 1px solid #cadbd4;
+      border-radius: 1rem;
+      background: #fff;
+    }
+
+    header {
+      padding: 1.25rem 2rem;
+      background: #103d34;
+      color: #fff;
+      font-size: 1.125rem;
+      font-weight: 700;
+    }
+
+    .content { padding: clamp(1.25rem, 5vw, 2rem); }
+
+    h1 {
+      margin: 0 0 0.75rem;
+      font-size: 1.875rem;
+      line-height: 1.2;
+    }
+
+    p {
+      margin: 0 0 1.5rem;
+      padding: 0.75rem 1rem;
+      border-radius: 0.375rem;
+      background: #edf4f1;
+      color: #344f47;
+      line-height: 1.5;
+    }
+
+    form, .field { display: grid; }
+    form { gap: 1.125rem; }
+    .field { gap: 0.375rem; }
+    label { font-weight: 600; }
+
+    input, button {
+      width: 100%;
+      min-height: 3rem;
+      padding: 0.625rem 0.875rem;
+      border-radius: 0.375rem;
+      font: inherit;
+    }
+
+    input { border: 1px solid #718b82; }
+
+    button {
+      border: 1px solid transparent;
+      background: #125846;
+      color: #fff;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    button:hover { background: #103d34; }
+
+    :is(input, button):focus-visible {
+      outline: 3px solid #125846;
+      outline-offset: 3px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>Mock Bank</header>
+    <div class="content">
+      <h1>Sign in</h1>
+      <p id="loginNotice">This is a test environment. Use synthetic credentials only.</p>
+      <form id="loginForm" method="post" action="/login" autocomplete="off" aria-describedby="loginNotice">
+        <div class="field">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" required>
+        </div>
+        <div class="field">
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" required>
+        </div>
+        <button id="loginBtn" type="submit">Sign in</button>
+      </form>
+    </div>
+  </main>
+</body>
+</html>
