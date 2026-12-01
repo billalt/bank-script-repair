@@ -1,0 +1,6 @@
+[project]
+name = "bank-script-repair-ai-platform"
+version = "0.1.0"
+description = "Future LangGraph workflows for local bank-script repair"
+requires-python = ">=3.12,<3.13"
+dependencies = []
