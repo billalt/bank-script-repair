@@ -30,9 +30,25 @@ import static local.bankscriptrepair.mockbank.v1.BankUrls.matchesUrl;
 /** Signs in to Mock Bank V1 and transfers browser ownership to the returned session. */
 public final class MockBankV1Login {
     private static final String LOGIN_PATH = "/login";
+    private static final Map<String, String> DRIVER_ENV = Map.of(
+            "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1",
+            "DEBUG", "",
+            "DEBUG_FILE", "",
+            "PWDEBUG", "0",
+            "PWDEBUGIMPL", "",
+            "NODE_DEBUG", "",
+            "NODE_DEBUG_NATIVE", "",
+            "NODE_OPTIONS", "",
+            "SSLKEYLOGFILE", "");
 
     public AuthenticatedSession login(BankScriptConfig config) throws BankScriptException {
         Objects.requireNonNull(config, "config");
+        // Playwright's Java client reads JVM DEBUG independently of the child driver's environment.
+        String debug = System.getenv("DEBUG");
+        if (debug != null && (debug.contains("pw:channel") || debug.contains("pw:api"))) {
+            throw new BankScriptException("mock-bank", "v1", BankOperation.START_BROWSER,
+                    null, FailureReason.UNSAFE_DEBUG_LOGGING, null);
+        }
         Playwright playwright = null;
         Browser browser = null;
         BrowserContext context = null;
@@ -40,9 +56,8 @@ public final class MockBankV1Login {
         try {
             Page page;
             try {
-                // Browser provisioning is explicit so login never triggers a browser download.
-                playwright = Playwright.create(new Playwright.CreateOptions()
-                        .setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")));
+                // Keep protocol, child-process, and runtime debugging off while handling credentials.
+                playwright = Playwright.create(new Playwright.CreateOptions().setEnv(DRIVER_ENV));
                 browser = playwright.chromium().launch(new BrowserType.LaunchOptions()
                         .setHeadless(true).setTimeout(config.launchTimeout().toMillis()));
                 context = browser.newContext(new Browser.NewContextOptions()

@@ -8,6 +8,35 @@
 
 The navigation guard covers top-level navigation in the temporary transaction page. Subresource requests and separate popups are outside its scope.
 
+## Run the standalone script
+
+Start [Mock Bank](../../mock-bank/README.md#start-the-service) on port 8081 with layout V1 and use JDK 21 for Maven. From the repository root, build and install the Java modules in your local Maven repository. Install the matching Chromium binary once if it is missing.
+
+```sh
+./mvnw -q -pl bank-scripts/mock-bank-v1 -am install
+./mvnw -q -pl bank-scripts/mock-bank-v1 exec:java \
+  -Dexec.mainClass=com.microsoft.playwright.CLI -Dexec.args="install chromium"
+```
+
+Use the synthetic demo credentials from the Mock Bank startup guide when setting these environment variables.
+
+```sh
+export MOCK_BANK_BASE_URL=http://127.0.0.1:8081
+export MOCK_BANK_USERNAME='<demo username>'
+export MOCK_BANK_PASSWORD='<demo password>'
+./mvnw -q -Dstyle.color=never -pl bank-scripts/mock-bank-v1 exec:exec@mock-bank-script
+```
+
+The optional environment variables `MOCK_BANK_LAUNCH_TIMEOUT_MS`, `MOCK_BANK_NAVIGATION_TIMEOUT_MS`, and `MOCK_BANK_SELECTOR_TIMEOUT_MS` default to `30000`, `10000`, and `3000`, respectively. Each accepts an integer from 1 through 120000.
+
+The Java entry point writes one complete JSON snapshot to stdout on exit code 0. Monetary values are JSON numbers, currencies are ISO codes, and dates use ISO format. On failure it writes a JSON diagnostic to stderr and leaves stdout empty. The Java process exits with code 1 on execution failure or 2 on invalid configuration. Maven can add a build failure message and reports its own nonzero exit code.
+
+## Playwright debug logging
+
+The CLI and direct `BankScript.run()` calls reject a JVM environment where `DEBUG` contains `pw:channel` or `pw:api`. These Java-side modes can expose login data. Clear `DEBUG` or remove those entries before starting the JVM. Rejected runs report `START_BROWSER` / `UNSAFE_DEBUG_LOGGING` before initializing Playwright.
+
+The child driver runs with `DEBUG`, `DEBUG_FILE`, `PWDEBUG`, `PWDEBUGIMPL`, `NODE_DEBUG`, and `NODE_DEBUG_NATIVE` disabled. In particular, Node's `child_process` logging can dump the environment when launching Chromium. The driver also ignores inherited `NODE_OPTIONS` and `SSLKEYLOGFILE` to prevent inspector, preload, and TLS key logging options from carrying over.
+
 ## Playwright timeouts
 
 `BankScriptConfig` bounds Chromium launch, navigation and login network waits, and selector actions. Playwright Java 1.65.1 has no configurable timeout for `Playwright.create()`, browser context or page creation, or synchronous resource shutdown. A driver stall during one of these lifecycle calls can therefore exceed the configured timeouts.

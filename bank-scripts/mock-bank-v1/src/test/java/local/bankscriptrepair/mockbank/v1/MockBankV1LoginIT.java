@@ -5,14 +5,21 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.Currency;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
+import com.google.gson.JsonParser;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Route;
 import local.bankscriptrepair.bankscript.api.BankOperation;
+import local.bankscriptrepair.bankscript.api.BankScript;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
 import local.bankscriptrepair.bankscript.api.FailureReason;
@@ -22,9 +29,11 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -233,6 +242,127 @@ class MockBankV1LoginIT {
             assertEquals("#transactionsTable", failure.selector());
             assertEquals("/accounts/acc-001/transactions", failure.safePagePath());
             assertNull(failure.getCause());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"v1, pw:protocol, ''", "v1, 'pw:*', child_process", "v1, '*', http", "v2, '*', child_process"})
+    void standaloneProcessKeepsOutputSafeWithInheritedDebugSettings(String layout, String debug, String nodeDebug,
+                                                                      @TempDir Path directory) throws Exception {
+        setLayout(layout);
+        Path debugFile = directory.resolve("playwright-debug.log");
+        var run = runStandalone(MockBankV1Main.class, Map.of(
+                "DEBUG", debug,
+                "DEBUG_FILE", debugFile.toString(),
+                "PWDEBUG", "1",
+                "PWDEBUGIMPL", "1",
+                "NODE_DEBUG", nodeDebug,
+                "NODE_DEBUG_NATIVE", "http",
+                "NODE_OPTIONS", "--inspect=127.0.0.1:0"), directory);
+        assertOmittedSecrets(run);
+        assertFalse(Files.exists(debugFile));
+        if (layout.equals("v1")) {
+            assertEquals(0, run.exitCode());
+            assertEquals("", run.stderr());
+            var snapshot = JsonParser.parseString(run.stdout()).getAsJsonObject();
+            assertEquals(new BigDecimal("32950.50"), snapshot.get("totalBalance").getAsBigDecimal());
+            var accounts = snapshot.getAsJsonArray("accounts");
+            assertEquals(2, accounts.size());
+            assertEquals("acc-001", accounts.get(0).getAsJsonObject().get("accountId").getAsString());
+            assertEquals("acc-002", accounts.get(1).getAsJsonObject().get("accountId").getAsString());
+            for (var account : accounts) {
+                assertEquals(5, account.getAsJsonObject().getAsJsonArray("transactions").size());
+            }
+        } else {
+            assertEquals(1, run.exitCode());
+            assertEquals("", run.stdout());
+            var failure = JsonParser.parseString(run.stderr()).getAsJsonObject();
+            assertEquals("LOGIN", failure.get("operation").getAsString());
+            assertEquals("SELECTOR_MISMATCH", failure.get("failureReason").getAsString());
+            assertEquals("#loginForm", failure.get("selector").getAsString());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, pw:channel", "true, pw:api", "false, pw:channel", "false, pw:api"})
+    void unsafeJavaLoggingIsRejectedBeforePlaywrightInitialization(boolean cli, String loggingMode,
+                                                                    @TempDir Path directory) throws Exception {
+        String debug = "private-fixture-value," + loggingMode;
+        Class<?> entryPoint = cli ? MockBankV1Main.class : DirectScriptProbe.class;
+        var run = runStandalone(entryPoint, Map.of("DEBUG", debug), directory, "-Xlog:class+init=info:file=class-init.log");
+
+        assertOmittedSecrets(run);
+        assertEquals(1, run.exitCode());
+        assertEquals("", run.stdout());
+        assertFalse(run.stderr().contains("private-fixture-value"));
+        assertFalse(run.stderr().contains(loggingMode));
+        String classLog = Files.readString(directory.resolve("class-init.log"));
+        assertTrue(classLog.contains("MockBankV1Login"));
+        assertFalse(classLog.contains("com/microsoft/playwright/impl/PlaywrightImpl"));
+        assertFalse(classLog.contains("com/microsoft/playwright/impl/Connection"));
+        if (cli) {
+            var failure = JsonParser.parseString(run.stderr()).getAsJsonObject();
+            assertEquals("mock-bank", failure.get("bankId").getAsString());
+            assertEquals("v1", failure.get("scriptVersion").getAsString());
+            assertEquals("START_BROWSER", failure.get("operation").getAsString());
+            assertEquals("UNSAFE_DEBUG_LOGGING", failure.get("failureReason").getAsString());
+            assertTrue(failure.get("selector").isJsonNull());
+            assertTrue(failure.get("safePagePath").isJsonNull());
+        } else {
+            assertEquals("START_BROWSER failed (UNSAFE_DEBUG_LOGGING)", run.stderr().strip());
+        }
+    }
+
+    private static StandaloneResult runStandalone(Class<?> entryPoint, Map<String, String> environment, Path directory,
+                                                  String... vmOptions) throws Exception {
+        Path stdout = directory.resolve("stdout.json");
+        Path stderr = directory.resolve("stderr.json");
+        var arguments = new ArrayList<String>();
+        arguments.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        arguments.addAll(List.of(vmOptions));
+        arguments.addAll(List.of("-classpath", System.getProperty("java.class.path"), entryPoint.getName()));
+        var command = new ProcessBuilder(arguments)
+                .redirectOutput(stdout.toFile()).redirectError(stderr.toFile());
+        if (vmOptions.length > 0) {
+            command.directory(directory.toFile());
+        }
+        command.environment().put("MOCK_BANK_BASE_URL", baseUri.toString());
+        command.environment().put("MOCK_BANK_USERNAME", "demo_user");
+        command.environment().put("MOCK_BANK_PASSWORD", DEMO_PASSWORD);
+        command.environment().putAll(environment);
+        Process process = command.start();
+        try {
+            assertTrue(process.waitFor(45, TimeUnit.SECONDS), "Standalone process timed out");
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+            }
+        }
+        return new StandaloneResult(process.exitValue(), Files.readString(stdout), Files.readString(stderr));
+    }
+
+    private static void assertOmittedSecrets(StandaloneResult run) {
+        String combined = run.stdout() + run.stderr();
+        assertFalse(combined.contains(DEMO_PASSWORD));
+        assertFalse(combined.contains("demo_user"));
+        assertFalse(combined.contains("mock_bank_session"));
+    }
+
+    private record StandaloneResult(int exitCode, String stdout, String stderr) {
+    }
+
+    public static final class DirectScriptProbe {
+        public static void main(String[] args) {
+            BankScript script = new MockBankV1Script();
+            var config = new BankScriptConfig(URI.create(System.getenv("MOCK_BANK_BASE_URL")),
+                    System.getenv("MOCK_BANK_USERNAME"), System.getenv("MOCK_BANK_PASSWORD"),
+                    Duration.ofSeconds(30), Duration.ofSeconds(10), Duration.ofSeconds(3));
+            var failure = assertThrows(BankScriptException.class, () -> script.run(config));
+            assertEquals(BankOperation.START_BROWSER, failure.operation());
+            assertEquals(FailureReason.UNSAFE_DEBUG_LOGGING, failure.failureReason());
+            assertNull(failure.getCause());
+            System.err.println(failure.getMessage());
+            System.exit(1);
         }
     }
 

@@ -6,5 +6,6 @@ public enum FailureReason {
     NAVIGATION_FAILED,
     SELECTOR_MISMATCH,
     INVALID_DATA,
-    TIMEOUT
+    TIMEOUT,
+    UNSAFE_DEBUG_LOGGING
 }
