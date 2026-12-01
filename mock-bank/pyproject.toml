@@ -5,7 +5,9 @@ description = "Local mock bank for synthetic bank-script testing"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi",
+    "itsdangerous",
     "jinja2",
+    "python-multipart",
     "uvicorn",
 ]
 

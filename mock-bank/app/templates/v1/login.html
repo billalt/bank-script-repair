@@ -55,6 +55,11 @@
       line-height: 1.5;
     }
 
+    .error {
+      background: #fbecea;
+      color: #7a251c;
+    }
+
     form, .field { display: grid; }
     form { gap: 1.125rem; }
     .field { gap: 0.375rem; }
@@ -92,6 +97,9 @@
     <div class="content">
       <h1>Sign in</h1>
       <p id="loginNotice">This is a test environment. Use synthetic credentials only.</p>
+      {% if error %}
+      <p class="error" role="alert">{{ error }}</p>
+      {% endif %}
       <form id="loginForm" method="post" action="/login" autocomplete="off" aria-describedby="loginNotice">
         <div class="field">
           <label for="username">Username</label>
