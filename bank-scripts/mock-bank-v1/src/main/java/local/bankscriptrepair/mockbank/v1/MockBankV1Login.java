@@ -24,10 +24,12 @@ import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
 import local.bankscriptrepair.bankscript.api.FailureReason;
 
+import static local.bankscriptrepair.mockbank.v1.BankUrls.ACCOUNTS_PATH;
+import static local.bankscriptrepair.mockbank.v1.BankUrls.matchesUrl;
+
 /** Signs in to Mock Bank V1 and transfers browser ownership to the returned session. */
 public final class MockBankV1Login {
     private static final String LOGIN_PATH = "/login";
-    private static final String ACCOUNTS_PATH = "/accounts";
 
     public AuthenticatedSession login(BankScriptConfig config) throws BankScriptException {
         Objects.requireNonNull(config, "config");
@@ -194,26 +196,6 @@ public final class MockBankV1Login {
         } catch (IllegalArgumentException error) {
             return false;
         }
-    }
-
-    private static boolean matchesUrl(String url, URI expected) {
-        try {
-            URI actual = URI.create(url);
-            return expected.getScheme().equalsIgnoreCase(actual.getScheme())
-                    && expected.getHost().equalsIgnoreCase(actual.getHost())
-                    && effectivePort(expected) == effectivePort(actual)
-                    && expected.getRawPath().equals(actual.getRawPath())
-                    && actual.getRawUserInfo() == null && actual.getRawQuery() == null && actual.getRawFragment() == null;
-        } catch (IllegalArgumentException error) {
-            return false;
-        }
-    }
-
-    private static int effectivePort(URI url) {
-        if (url.getPort() != -1) {
-            return url.getPort();
-        }
-        return "https".equalsIgnoreCase(url.getScheme()) ? 443 : 80;
     }
 
     private static BankScriptException failure(FailureReason reason, String selector, String path) {

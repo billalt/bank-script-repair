@@ -1,12 +1,16 @@
 package local.bankscriptrepair.mockbank.v1;
 
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.Currency;
+import java.util.List;
 
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Route;
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
@@ -17,6 +21,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -95,6 +101,121 @@ class MockBankV1LoginIT {
                 () -> login.login(config(DEMO_PASSWORD)));
 
         assertFailure(failure, FailureReason.SELECTOR_MISMATCH, "#loginForm");
+    }
+
+    @Test
+    void extractsBothAccountsInPageOrderWithExactBalancesAndLinks() throws Exception {
+        setLayout("v1");
+        BankScriptConfig config = config(DEMO_PASSWORD);
+
+        try (AuthenticatedSession session = login.login(config)) {
+            var result = new MockBankV1AccountsExtractor().extract(session, config);
+            Currency usd = Currency.getInstance("USD");
+
+            assertEquals(new BigDecimal("32950.50"), result.totalBalance());
+            assertEquals(usd, result.currency());
+            assertEquals(List.of(
+                    new MockBankV1AccountsExtractor.Account("acc-001", "10000001", "Checking",
+                            new BigDecimal("8450.50"), usd, baseUri.resolve("/accounts/acc-001/transactions")),
+                    new MockBankV1AccountsExtractor.Account("acc-002", "10000002", "Savings",
+                            new BigDecimal("24500.00"), usd, baseUri.resolve("/accounts/acc-002/transactions"))
+            ), result.accounts());
+        }
+    }
+
+    @Test
+    void switchingToV2AfterLoginReportsMissingAccountsList() throws Exception {
+        setLayout("v1");
+        BankScriptConfig config = config(DEMO_PASSWORD);
+
+        try (AuthenticatedSession session = login.login(config)) {
+            setLayout("v2");
+
+            BankScriptException failure = assertThrows(BankScriptException.class,
+                    () -> new MockBankV1AccountsExtractor().extract(session, config));
+
+            assertEquals("mock-bank", failure.bankId());
+            assertEquals("v1", failure.scriptVersion());
+            assertEquals(BankOperation.GET_ACCOUNTS, failure.operation());
+            assertEquals(FailureReason.SELECTOR_MISMATCH, failure.failureReason());
+            assertEquals("#accountsList", failure.selector());
+            assertEquals("/accounts", failure.safePagePath());
+            assertNull(failure.getCause());
+            assertFalse(failure.toString().contains(DEMO_PASSWORD));
+            assertFalse(failure.toString().contains("mock_bank_session"));
+        }
+    }
+
+    @Test
+    void rejectsDuplicateAccountIds() throws Exception {
+        setLayout("v1");
+        BankScriptConfig config = config(DEMO_PASSWORD);
+
+        try (AuthenticatedSession session = login.login(config)) {
+            replaceAccountsPage(session, accountRow("acc-001", "10000001")
+                    + accountRow("acc-001", "10000002"));
+
+            assertInvalidAccountData(session, config, ".transactions-link");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"1000X001", "1000-001"})
+    void rejectsAccountNumbersWithNonDigits(String number) throws Exception {
+        setLayout("v1");
+        BankScriptConfig config = config(DEMO_PASSWORD);
+
+        try (AuthenticatedSession session = login.login(config)) {
+            replaceAccountsPage(session, accountRow("acc-001", number));
+
+            assertInvalidAccountData(session, config, ".account-number");
+        }
+    }
+
+    @Test
+    void preservesLeadingZerosInAccountNumbers() throws Exception {
+        setLayout("v1");
+        BankScriptConfig config = config(DEMO_PASSWORD);
+
+        try (AuthenticatedSession session = login.login(config)) {
+            replaceAccountsPage(session, accountRow("acc-001", "00001234"));
+
+            var result = new MockBankV1AccountsExtractor().extract(session, config);
+            assertEquals("00001234", result.accounts().getFirst().accountNumber());
+        }
+    }
+
+    private static void assertInvalidAccountData(AuthenticatedSession session, BankScriptConfig config, String selector) {
+        BankScriptException failure = assertThrows(BankScriptException.class,
+                () -> new MockBankV1AccountsExtractor().extract(session, config));
+
+        assertEquals(BankOperation.GET_ACCOUNTS, failure.operation());
+        assertEquals(FailureReason.INVALID_DATA, failure.failureReason());
+        assertEquals(selector, failure.selector());
+        assertEquals("/accounts", failure.safePagePath());
+        assertNull(failure.getCause());
+    }
+
+    private static void replaceAccountsPage(AuthenticatedSession session, String rows) {
+        String html = """
+                <!doctype html>
+                <strong id="totalBalance">10.00 USD</strong>
+                <ul id="accountsList">%s</ul>
+                """.formatted(rows);
+        session.page().route(baseUri.resolve("/accounts").toString(), route -> route.fulfill(
+                new Route.FulfillOptions().setStatus(200).setContentType("text/html; charset=utf-8").setBody(html)));
+    }
+
+    private static String accountRow(String id, String number) {
+        return """
+                <li class="account-item">
+                  <span class="account-number">%s</span>
+                  <span class="account-type">Checking</span>
+                  <span class="account-balance">10.00</span>
+                  <span class="account-currency">USD</span>
+                  <a class="transactions-link" href="/accounts/%s/transactions">View transactions</a>
+                </li>
+                """.formatted(number, id);
     }
 
     private static BankScriptConfig config(String password) {
