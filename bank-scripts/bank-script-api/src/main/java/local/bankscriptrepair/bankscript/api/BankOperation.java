@@ -1,0 +1,8 @@
+package local.bankscriptrepair.bankscript.api;
+
+public enum BankOperation {
+    START_BROWSER,
+    LOGIN,
+    EXTRACT_ACCOUNTS,
+    EXTRACT_TRANSACTIONS
+}
