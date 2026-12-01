@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Transactions | Mock Bank</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, sans-serif;
+      color: #142f2a;
+      background: #edf4f1;
+    }
+
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: clamp(1.25rem, 5vw, 3rem) 1.25rem; }
+
+    main {
+      width: min(100%, 56rem);
+      margin-inline: auto;
+      overflow: hidden;
+      border: 1px solid #cadbd4;
+      border-radius: 1rem;
+      background: #fff;
+    }
+
+    header {
+      padding: 1.25rem 2rem;
+      background: #103d34;
+      color: #fff;
+      font-size: 1.125rem;
+      font-weight: 700;
+    }
+
+    .content { padding: clamp(1.25rem, 5vw, 2rem); }
+    #backToAccounts { color: #125846; font-weight: 600; }
+    :is(#backToAccounts, .table-scroll):focus-visible { outline: 3px solid #125846; outline-offset: 3px; }
+    h1 { margin: 1rem 0 0.5rem; font-size: 1.875rem; line-height: 1.2; }
+    .account-details { margin: 0 0 1rem; color: #344f47; }
+    .current-balance { margin: 0 0 1.25rem; padding: 1rem; border-radius: 0.625rem; background: #edf4f1; }
+    #currentBalance { display: block; margin-top: 0.25rem; font-size: 1.5rem; }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    caption { margin-bottom: 0.625rem; font-weight: 700; text-align: left; }
+    th, td { padding: 0.75rem; border-bottom: 1px solid #cadbd4; }
+    th { background: #edf4f1; }
+    .amount, .transaction-amount { text-align: right; }
+    .transaction-id, .transaction-date, .transaction-amount { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>Mock Bank</header>
+    <div class="content">
+      <a id="backToAccounts" href="/accounts">Back to accounts</a>
+      <h1>{{ account.account_type }} transactions</h1>
+      <p class="account-details">Account number <span id="accountNumber">{{ account.account_number }}</span></p>
+      <p class="current-balance">Current balance
+        <strong id="currentBalance">{{ '{:,.2f}'.format(account.balance) }} {{ account.currency }}</strong>
+      </p>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Transaction history">
+        <table id="transactionsTable">
+          <caption>Synthetic transaction history</caption>
+          <thead>
+            <tr>
+              <th scope="col">Transaction ID</th>
+              <th scope="col">Date</th>
+              <th scope="col">Description</th>
+              <th scope="col" class="amount">Amount</th>
+              <th scope="col">Type</th>
+              <th scope="col">Currency</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for transaction in transactions %}
+            <tr class="transaction-row">
+              <td class="transaction-id">{{ transaction.transaction_id }}</td>
+              <td class="transaction-date">{{ transaction.transaction_date.isoformat() }}</td>
+              <td class="transaction-description">{{ transaction.description }}</td>
+              <td class="transaction-amount">{{ '{:,.2f}'.format(transaction.amount) }}</td>
+              <td class="transaction-type">{{ transaction.transaction_type }}</td>
+              <td class="transaction-currency">{{ transaction.currency }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

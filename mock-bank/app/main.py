@@ -2,12 +2,13 @@ import os
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, Form, Request
+from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadData, URLSafeTimedSerializer
 
 from app.account_data import ACCOUNTS, CURRENCY, TOTAL_BALANCE
+from app.transaction_data import transactions_for_account
 
 DEMO_USERNAME = "demo_user"
 DEMO_PASSWORD = "demo_password"
@@ -24,6 +25,18 @@ def session_serializer() -> URLSafeTimedSerializer | None:
     if not secret:
         return None
     return URLSafeTimedSerializer(secret, salt=SESSION_SALT)
+
+
+def has_valid_session(request: Request) -> bool:
+    token = request.cookies.get(SESSION_COOKIE)
+    serializer = session_serializer()
+    if not token or serializer is None:
+        return False
+
+    try:
+        return serializer.loads(token, max_age=SESSION_MAX_AGE) == DEMO_USERNAME
+    except BadData:
+        return False
 
 
 @app.get("/health")
@@ -77,19 +90,27 @@ async def submit_login(
 
 @app.get("/accounts", response_class=HTMLResponse)
 async def accounts(request: Request) -> Response:
-    token = request.cookies.get(SESSION_COOKIE)
-    serializer = session_serializer()
-    if token and serializer is not None:
-        try:
-            identity = serializer.loads(token, max_age=SESSION_MAX_AGE)
-        except BadData:
-            pass
-        else:
-            if identity == DEMO_USERNAME:
-                return templates.TemplateResponse(
-                    request,
-                    "v1/accounts.html",
-                    {"accounts": ACCOUNTS, "total_balance": TOTAL_BALANCE, "currency": CURRENCY},
-                )
+    if not has_valid_session(request):
+        return RedirectResponse("/login", status_code=303)
 
-    return RedirectResponse("/login", status_code=303)
+    return templates.TemplateResponse(
+        request,
+        "v1/accounts.html",
+        {"accounts": ACCOUNTS, "total_balance": TOTAL_BALANCE, "currency": CURRENCY},
+    )
+
+
+@app.get("/accounts/{account_id}/transactions", response_class=HTMLResponse)
+async def transactions(request: Request, account_id: str) -> Response:
+    if not has_valid_session(request):
+        return RedirectResponse("/login", status_code=303)
+
+    account = next((account for account in ACCOUNTS if account.account_id == account_id), None)
+    if account is None:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    return templates.TemplateResponse(
+        request,
+        "v1/transactions.html",
+        {"account": account, "transactions": transactions_for_account(account_id)},
+    )

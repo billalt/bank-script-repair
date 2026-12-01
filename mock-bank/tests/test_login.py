@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from itsdangerous import TimestampSigner
 
 from app.main import app
+from app.transaction_data import transactions_for_account
 
 COOKIE_NAME = "mock_bank_session"
 DEMO_CREDENTIALS = {"username": "demo_user", "password": "demo_password"}
@@ -123,53 +124,102 @@ def test_authenticated_accounts(client: TestClient) -> None:
         assert link.get("href") == f"/accounts/{account_id}/transactions"
 
 
-def test_missing_session_cookie(client: TestClient) -> None:
-    response = client.get("/accounts")
+@pytest.mark.parametrize(
+    ("account_id", "account_number", "account_type", "balance"),
+    [
+        ("acc-001", "10000001", "Checking", "8,450.50 USD"),
+        ("acc-002", "10000002", "Savings", "24,500.00 USD"),
+    ],
+)
+def test_authenticated_transactions(
+    client: TestClient, account_id: str, account_number: str, account_type: str, balance: str
+) -> None:
+    assert client.post("/login", data=DEMO_CREDENTIALS).status_code == 303
+
+    response = client.get(f"/accounts/{account_id}/transactions")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";", 1)[0] == "text/html"
+    page = ElementTree.fromstring(response.text)
+    assert page.findtext(".//h1") == f"{account_type} transactions"
+    assert page.findtext(".//*[@id='accountNumber']") == account_number
+    assert page.findtext(".//*[@id='currentBalance']") == balance
+    back_link = page.find(".//a[@id='backToAccounts']")
+    assert back_link is not None
+    assert back_link.get("href") == "/accounts"
+
+    rows = page.findall(".//table[@id='transactionsTable']/tbody/tr[@class='transaction-row']")
+    assert len(rows) == 5
+    for row, record in zip(rows, transactions_for_account(account_id), strict=True):
+        assert row.findtext("./td[@class='transaction-id']") == record.transaction_id
+        assert row.findtext("./td[@class='transaction-date']") == record.transaction_date.isoformat()
+        assert row.findtext("./td[@class='transaction-description']") == record.description
+        assert row.findtext("./td[@class='transaction-amount']") == f"{record.amount:,.2f}"
+        assert row.findtext("./td[@class='transaction-type']") == record.transaction_type
+        assert row.findtext("./td[@class='transaction-currency']") == record.currency
+
+
+def test_unknown_transaction_account(client: TestClient) -> None:
+    assert client.post("/login", data=DEMO_CREDENTIALS).status_code == 303
+
+    response = client.get("/accounts/unknown/transactions")
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "path", ["/accounts", "/accounts/acc-001/transactions", "/accounts/unknown/transactions"]
+)
+def test_missing_session_cookie(client: TestClient, path: str) -> None:
+    response = client.get(path)
 
     assert response.status_code == 303
     assert response.headers["location"] == "/login"
 
 
-def test_tampered_session_cookie(client: TestClient) -> None:
+@pytest.mark.parametrize("path", ["/accounts", "/accounts/acc-001/transactions"])
+def test_tampered_session_cookie(client: TestClient, path: str) -> None:
     login_response = client.post("/login", data=DEMO_CREDENTIALS)
     payload, signature = login_response.cookies[COOKIE_NAME].rsplit(".", 1)
     different_character = "B" if signature[0] == "A" else "A"
     client.cookies.clear()
     client.cookies.set(COOKIE_NAME, f"{payload}.{different_character}{signature[1:]}")
 
-    response = client.get("/accounts")
+    response = client.get(path)
 
     assert response.status_code == 303
     assert response.headers["location"] == "/login"
 
 
-def test_expired_session_cookie(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("path", ["/accounts", "/accounts/acc-001/transactions"])
+def test_expired_session_cookie(client: TestClient, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     issued_at = 1_700_000_000
     monkeypatch.setattr(TimestampSigner, "get_timestamp", lambda self: issued_at)
     assert client.post("/login", data=DEMO_CREDENTIALS).status_code == 303
 
     monkeypatch.setattr(TimestampSigner, "get_timestamp", lambda self: issued_at + 3599)
-    assert client.get("/accounts").status_code == 200
+    assert client.get(path).status_code == 200
 
     monkeypatch.setattr(TimestampSigner, "get_timestamp", lambda self: issued_at + 3601)
-    response = client.get("/accounts")
+    response = client.get(path)
 
     assert response.status_code == 303
     assert response.headers["location"] == "/login"
 
 
-def test_missing_signing_secret(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("path", ["/accounts", "/accounts/acc-001/transactions"])
+def test_missing_signing_secret(client: TestClient, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     assert client.post("/login", data=DEMO_CREDENTIALS).status_code == 303
     monkeypatch.delenv("MOCK_BANK_SESSION_SECRET")
 
     login_response = client.post("/login", data=DEMO_CREDENTIALS)
-    accounts_response = client.get("/accounts")
+    protected_response = client.get(path)
 
     assert login_response.status_code == 503
     assert "Sign-in is temporarily unavailable." in login_response.text
     assert "set-cookie" not in login_response.headers
-    assert accounts_response.status_code == 303
-    assert accounts_response.headers["location"] == "/login"
+    assert protected_response.status_code == 303
+    assert protected_response.headers["location"] == "/login"
 
 
 @pytest.mark.parametrize(
