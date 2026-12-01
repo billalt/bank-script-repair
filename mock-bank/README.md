@@ -12,7 +12,7 @@ export MOCK_BANK_SESSION_SECRET="$(uv run --locked --no-dev python -c 'import se
 uv run --locked --no-dev uvicorn app.main:app --host 127.0.0.1 --port 8081
 ```
 
-Open `http://127.0.0.1:8081/login` and sign in with the synthetic username `demo_user` and password `demo_password`. A successful sign-in redirects to the protected `/accounts` placeholder. Invalid credentials return HTTP 401. Without a session signing secret, valid credentials return HTTP 503.
+Open `http://127.0.0.1:8081/login` and sign in with the synthetic username `demo_user` and password `demo_password`. A successful sign-in redirects to `/accounts`, which shows synthetic checking and savings accounts and their combined USD balance. The transactions links are reserved for a future endpoint. Invalid credentials return HTTP 401. Without a session signing secret, valid credentials return HTTP 503.
 
 The `mock_bank_session` cookie is signed and expires after one hour. It uses `HttpOnly`, `SameSite=Lax`, and `Path=/`. The documented loopback URL uses local HTTP, so the cookie's `Secure` flag is off for that URL. Generating a new signing secret invalidates existing sessions. Keep the secret in the environment.
 

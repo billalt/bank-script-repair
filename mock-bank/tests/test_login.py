@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from html.parser import HTMLParser
 from http.cookies import SimpleCookie
 from secrets import token_urlsafe
+from xml.etree import ElementTree
 
 import pytest
 from fastapi.testclient import TestClient
@@ -99,7 +100,27 @@ def test_authenticated_accounts(client: TestClient) -> None:
     response = client.get("/accounts")
 
     assert response.status_code == 200
-    assert response.text == "Mock Bank account area"
+    assert response.headers["content-type"].split(";", 1)[0] == "text/html"
+    page = ElementTree.fromstring(response.text)
+    assert page.findtext(".//*[@id='totalBalance']") == "32,950.50 USD"
+    account_items = page.findall(".//*[@id='accountsList']/*[@class='account-item']")
+    assert len(account_items) == 2
+
+    for item, (number, account_type, balance, account_id) in zip(
+        account_items,
+        [
+            ("10000001", "Checking", "8,450.50", "acc-001"),
+            ("10000002", "Savings", "24,500.00", "acc-002"),
+        ],
+        strict=True,
+    ):
+        assert item.findtext(".//*[@class='account-number']") == number
+        assert item.findtext(".//*[@class='account-type']") == account_type
+        assert item.findtext(".//*[@class='account-balance']") == balance
+        assert item.findtext(".//*[@class='account-currency']") == "USD"
+        link = item.find(".//a[@class='transactions-link']")
+        assert link is not None
+        assert link.get("href") == f"/accounts/{account_id}/transactions"
 
 
 def test_missing_session_cookie(client: TestClient) -> None:

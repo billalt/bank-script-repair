@@ -3,9 +3,11 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadData, URLSafeTimedSerializer
+
+from app.account_data import ACCOUNTS, CURRENCY, TOTAL_BALANCE
 
 DEMO_USERNAME = "demo_user"
 DEMO_PASSWORD = "demo_password"
@@ -73,7 +75,7 @@ async def submit_login(
     return response
 
 
-@app.get("/accounts", response_class=PlainTextResponse)
+@app.get("/accounts", response_class=HTMLResponse)
 async def accounts(request: Request) -> Response:
     token = request.cookies.get(SESSION_COOKIE)
     serializer = session_serializer()
@@ -84,6 +86,10 @@ async def accounts(request: Request) -> Response:
             pass
         else:
             if identity == DEMO_USERNAME:
-                return PlainTextResponse("Mock Bank account area")
+                return templates.TemplateResponse(
+                    request,
+                    "v1/accounts.html",
+                    {"accounts": ACCOUNTS, "total_balance": TOTAL_BALANCE, "currency": CURRENCY},
+                )
 
     return RedirectResponse("/login", status_code=303)
