@@ -1,6 +1,18 @@
 [project]
 name = "bank-script-repair-mock-bank"
 version = "0.1.0"
-description = "Future local mock bank for synthetic bank-script testing"
+description = "Local mock bank for synthetic bank-script testing"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "fastapi",
+    "uvicorn",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2",
+    "pytest",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
