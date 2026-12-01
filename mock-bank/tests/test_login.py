@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from itsdangerous import TimestampSigner
 
-from app.main import app
+from app.main import create_app
 from app.transaction_data import transactions_for_account
 
 COOKIE_NAME = "mock_bank_session"
@@ -18,7 +18,7 @@ DEMO_CREDENTIALS = {"username": "demo_user", "password": "demo_password"}
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("MOCK_BANK_SESSION_SECRET", token_urlsafe(32))
-    with TestClient(app, base_url="http://127.0.0.1", follow_redirects=False) as test_client:
+    with TestClient(create_app(), base_url="http://127.0.0.1", follow_redirects=False) as test_client:
         yield test_client
 
 
@@ -44,7 +44,7 @@ class LoginPageParser(HTMLParser):
 
 
 def test_login_page() -> None:
-    with TestClient(app) as client:
+    with TestClient(create_app()) as client:
         response = client.get("/login")
 
     assert response.status_code == 200

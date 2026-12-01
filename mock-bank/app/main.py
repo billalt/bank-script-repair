@@ -1,13 +1,18 @@
 import os
+from collections.abc import Callable, Coroutine
+from ipaddress import ip_address
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import APIRouter, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.routing import APIRoute
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadData, URLSafeTimedSerializer
+from pydantic import BaseModel, ConfigDict
 
 from app.account_data import ACCOUNTS, CURRENCY, TOTAL_BALANCE
+from app.layout_manager import LayoutManager, LayoutVersion
 from app.transaction_data import transactions_for_account
 
 DEMO_USERNAME = "demo_user"
@@ -16,8 +21,56 @@ SESSION_COOKIE = "mock_bank_session"
 SESSION_MAX_AGE = 3600
 SESSION_SALT = "mock-bank-session-v1"
 
-app = FastAPI(openapi_url=None)
 templates = Jinja2Templates(directory=Path(__file__).resolve().parent / "templates")
+pages = APIRouter()
+
+
+class LocalAdminRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            peer = request.client
+            try:
+                is_local = peer is not None and ip_address(peer.host).is_loopback
+            except ValueError:
+                is_local = False
+
+            if not is_local:
+                raise HTTPException(status_code=403, detail="Layout administration is local only")
+            return await handler(request)
+
+        return handle
+
+
+class LayoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: LayoutVersion
+
+
+admin = APIRouter(prefix="/admin", route_class=LocalAdminRoute)
+
+
+@admin.get("/layout")
+async def get_layout(request: Request) -> dict[str, LayoutVersion]:
+    return {"version": request.app.state.layout_manager.current_version()}
+
+
+@admin.put("/layout")
+async def set_layout(request: Request, layout: LayoutRequest) -> dict[str, LayoutVersion]:
+    return {"version": request.app.state.layout_manager.set_version(layout.version)}
+
+
+def render_page(
+    request: Request,
+    page: str,
+    context: dict[str, object] | None = None,
+    *,
+    status_code: int = 200,
+) -> HTMLResponse:
+    version = request.app.state.layout_manager.current_version()
+    return templates.TemplateResponse(request, f"{version}/{page}.html", context, status_code)
 
 
 def session_serializer() -> URLSafeTimedSerializer | None:
@@ -39,35 +92,35 @@ def has_valid_session(request: Request) -> bool:
         return False
 
 
-@app.get("/health")
+@pages.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "UP", "service": "mock-bank"}
 
 
-@app.get("/login", response_class=HTMLResponse)
+@pages.get("/login", response_class=HTMLResponse)
 async def login(request: Request) -> HTMLResponse:
-    return templates.TemplateResponse(request, "v1/login.html")
+    return render_page(request, "login")
 
 
-@app.post("/login", response_class=HTMLResponse)
+@pages.post("/login", response_class=HTMLResponse)
 async def submit_login(
     request: Request,
     username: Annotated[str, Form()] = "",
     password: Annotated[str, Form()] = "",
 ) -> Response:
     if (username, password) != (DEMO_USERNAME, DEMO_PASSWORD):
-        return templates.TemplateResponse(
+        return render_page(
             request,
-            "v1/login.html",
+            "login",
             {"error": "Invalid username or password."},
             status_code=401,
         )
 
     serializer = session_serializer()
     if serializer is None:
-        return templates.TemplateResponse(
+        return render_page(
             request,
-            "v1/login.html",
+            "login",
             {"error": "Sign-in is temporarily unavailable."},
             status_code=503,
         )
@@ -88,19 +141,19 @@ async def submit_login(
     return response
 
 
-@app.get("/accounts", response_class=HTMLResponse)
+@pages.get("/accounts", response_class=HTMLResponse)
 async def accounts(request: Request) -> Response:
     if not has_valid_session(request):
         return RedirectResponse("/login", status_code=303)
 
-    return templates.TemplateResponse(
+    return render_page(
         request,
-        "v1/accounts.html",
+        "accounts",
         {"accounts": ACCOUNTS, "total_balance": TOTAL_BALANCE, "currency": CURRENCY},
     )
 
 
-@app.get("/accounts/{account_id}/transactions", response_class=HTMLResponse)
+@pages.get("/accounts/{account_id}/transactions", response_class=HTMLResponse)
 async def transactions(request: Request, account_id: str) -> Response:
     if not has_valid_session(request):
         return RedirectResponse("/login", status_code=303)
@@ -109,8 +162,19 @@ async def transactions(request: Request, account_id: str) -> Response:
     if account is None:
         raise HTTPException(status_code=404, detail="Account not found")
 
-    return templates.TemplateResponse(
+    return render_page(
         request,
-        "v1/transactions.html",
+        "transactions",
         {"account": account, "transactions": transactions_for_account(account_id)},
     )
+
+
+def create_app() -> FastAPI:
+    application = FastAPI(openapi_url=None)
+    application.state.layout_manager = LayoutManager()
+    application.include_router(pages)
+    application.include_router(admin)
+    return application
+
+
+app = create_app()

@@ -9,7 +9,7 @@ From the repository root, run:
 ```sh
 cd mock-bank
 export MOCK_BANK_SESSION_SECRET="$(uv run --locked --no-dev python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-uv run --locked --no-dev uvicorn app.main:app --host 127.0.0.1 --port 8081
+uv run --locked --no-dev uvicorn app.main:app --host 127.0.0.1 --port 8081 --workers 1 --no-proxy-headers
 ```
 
 Open `http://127.0.0.1:8081/login` and sign in with the synthetic username `demo_user` and password `demo_password`. A successful sign-in redirects to `/accounts`, which shows synthetic checking and savings accounts and their combined USD balance. Each account links to its own five transactions, listed newest first alongside the current balance. Invalid credentials return HTTP 401. Without a session signing secret, valid credentials return HTTP 503.
@@ -32,9 +32,21 @@ From `mock-bank`, run:
 uv run --locked pytest -W error
 ```
 
-## Layout V1 to V2 selectors
+## Switch the active layout
 
-The live routes serve V1. The tests render V2 directly with the existing data. V2 uses the same URLs and the login form still sends the `username` and `password` fields.
+The server starts on V1 and keeps the active layout in memory in a single worker. Requests from loopback addresses can read or change the active version. The startup command disables proxy header processing so the server checks the connection's client address.
+
+```sh
+curl --fail --silent --show-error http://127.0.0.1:8081/admin/layout
+curl --fail --silent --show-error -X PUT -H 'Content-Type: application/json' \
+  -d '{"version":"v2"}' http://127.0.0.1:8081/admin/layout
+curl --fail --silent --show-error -X PUT -H 'Content-Type: application/json' \
+  -d '{"version":"v1"}' http://127.0.0.1:8081/admin/layout
+```
+
+Both methods return a JSON object containing the active `version`. Subsequent page requests use it with the same URLs, login fields, sessions, and banking data. Invalid requests return HTTP 422 and leave the active layout intact. Requests without a loopback client address receive HTTP 403. Restarting the process resets the layout to V1.
+
+## Layout V1 to V2 selectors
 
 ### Login
 
