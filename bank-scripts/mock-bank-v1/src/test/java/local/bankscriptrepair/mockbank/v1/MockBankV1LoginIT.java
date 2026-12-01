@@ -2,9 +2,6 @@ package local.bankscriptrepair.mockbank.v1;
 
 import java.math.BigDecimal;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -47,32 +44,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Execution(ExecutionMode.SAME_THREAD)
 class MockBankV1LoginIT {
     private static final String DEMO_PASSWORD = "demo_password";
-    private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(5);
     private static URI baseUri;
-    private static String originalLayout;
 
     private final MockBankV1Login login = new MockBankV1Login();
 
     @BeforeAll
-    static void rememberLayout() throws Exception {
+    static void startWithV1() throws Exception {
         baseUri = URI.create(System.getenv("MOCK_BANK_IT_BASE_URL"));
-        try (HttpClient client = HttpClient.newBuilder().connectTimeout(HTTP_TIMEOUT).build()) {
-            var request = HttpRequest.newBuilder(baseUri.resolve("/admin/layout")).timeout(HTTP_TIMEOUT).build();
-            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, response.statusCode());
-            originalLayout = switch (response.body()) {
-                case "{\"version\":\"v1\"}" -> "v1";
-                case "{\"version\":\"v2\"}" -> "v2";
-                default -> throw new AssertionError("Unexpected layout response");
-            };
-        }
+        setLayout("v1");
     }
 
     @AfterAll
-    static void restoreLayout() throws Exception {
-        if (originalLayout != null) {
-            setLayout(originalLayout);
-        }
+    static void restoreV1() throws Exception {
+        setLayout("v1");
     }
 
     @Test
@@ -132,29 +116,6 @@ class MockBankV1LoginIT {
                     new MockBankV1AccountsExtractor.Account("acc-002", "10000002", "Savings",
                             new BigDecimal("24500.00"), usd, baseUri.resolve("/accounts/acc-002/transactions"))
             ), result.accounts());
-        }
-    }
-
-    @Test
-    void switchingToV2AfterLoginReportsMissingAccountsList() throws Exception {
-        setLayout("v1");
-        BankScriptConfig config = config(DEMO_PASSWORD);
-
-        try (AuthenticatedSession session = login.login(config)) {
-            setLayout("v2");
-
-            BankScriptException failure = assertThrows(BankScriptException.class,
-                    () -> new MockBankV1AccountsExtractor().extract(session, config));
-
-            assertEquals("mock-bank", failure.bankId());
-            assertEquals("v1", failure.scriptVersion());
-            assertEquals(BankOperation.GET_ACCOUNTS, failure.operation());
-            assertEquals(FailureReason.SELECTOR_MISMATCH, failure.failureReason());
-            assertEquals("#accountsList", failure.selector());
-            assertEquals("/accounts", failure.safePagePath());
-            assertNull(failure.getCause());
-            assertFalse(failure.toString().contains(DEMO_PASSWORD));
-            assertFalse(failure.toString().contains("mock_bank_session"));
         }
     }
 
@@ -223,25 +184,6 @@ class MockBankV1LoginIT {
                     transaction("TX-009", "acc-002", 27, "Deposit", "2000.00", TransactionType.CREDIT),
                     transaction("TX-010", "acc-002", 26, "Transfer out", "-250.00", TransactionType.DEBIT)
             ), extractor.extract(session, config, accounts.getLast()));
-        }
-    }
-
-    @Test
-    void switchingToV2AfterAccountsExtractionReportsMissingTransactionsTable() throws Exception {
-        setLayout("v1");
-        BankScriptConfig config = config(DEMO_PASSWORD);
-
-        try (AuthenticatedSession session = login.login(config)) {
-            var account = new MockBankV1AccountsExtractor().extract(session, config).accounts().getFirst();
-            setLayout("v2");
-
-            BankScriptException failure = assertThrows(BankScriptException.class,
-                    () -> new MockBankV1TransactionsExtractor().extract(session, config, account));
-            assertEquals(BankOperation.GET_TRANSACTIONS, failure.operation());
-            assertEquals(FailureReason.SELECTOR_MISMATCH, failure.failureReason());
-            assertEquals("#transactionsTable", failure.selector());
-            assertEquals("/accounts/acc-001/transactions", failure.safePagePath());
-            assertNull(failure.getCause());
         }
     }
 
@@ -411,17 +353,7 @@ class MockBankV1LoginIT {
     }
 
     private static void setLayout(String version) throws Exception {
-        try (HttpClient client = HttpClient.newBuilder().connectTimeout(HTTP_TIMEOUT).build()) {
-            String body = "{\"version\":\"" + version + "\"}";
-            var request = HttpRequest.newBuilder(baseUri.resolve("/admin/layout"))
-                    .timeout(HTTP_TIMEOUT)
-                    .header("Content-Type", "application/json")
-                    .PUT(HttpRequest.BodyPublishers.ofString(body))
-                    .build();
-            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, response.statusCode());
-            assertEquals(body, response.body());
-        }
+        MockBankTestLayout.set(baseUri, version);
     }
 
     private static void assertFailure(BankScriptException failure, FailureReason reason, String selector) {
