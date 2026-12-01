@@ -41,6 +41,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "itsdangerous" },
     { name = "jinja2" },
+    { name = "pydantic" },
     { name = "python-multipart" },
     { name = "uvicorn" },
 ]
@@ -56,6 +57,7 @@ requires-dist = [
     { name = "fastapi" },
     { name = "itsdangerous" },
     { name = "jinja2" },
+    { name = "pydantic" },
     { name = "python-multipart" },
     { name = "uvicorn" },
 ]

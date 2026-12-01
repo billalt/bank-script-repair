@@ -1,10 +1,13 @@
 import os
+import re
 from collections.abc import Callable, Coroutine
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, FastAPI, Form, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from fastapi.templating import Jinja2Templates
@@ -20,6 +23,8 @@ DEMO_PASSWORD = "demo_password"
 SESSION_COOKIE = "mock_bank_session"
 SESSION_MAX_AGE = 3600
 SESSION_SALT = "mock-bank-session-v1"
+NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+ADMIN_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?", re.ASCII | re.IGNORECASE)
 
 templates = Jinja2Templates(directory=Path(__file__).resolve().parent / "templates")
 pages = APIRouter()
@@ -37,8 +42,25 @@ class LocalAdminRoute(APIRoute):
                 is_local = False
 
             if not is_local:
-                raise HTTPException(status_code=403, detail="Layout administration is local only")
-            return await handler(request)
+                raise HTTPException(
+                    status_code=403, detail="Layout administration is local only", headers=NO_STORE_HEADERS
+                )
+
+            hosts = request.headers.getlist("host")
+            host = ADMIN_HOST.fullmatch(hosts[0]) if len(hosts) == 1 else None
+            if host is None or (host[1] is not None and not 1 <= int(host[1]) <= 65535):
+                raise HTTPException(
+                    status_code=403, detail="Invalid layout administration host", headers=NO_STORE_HEADERS
+                )
+
+            try:
+                response = await handler(request)
+            except RequestValidationError as error:
+                response = await request_validation_exception_handler(request, error)
+            except HTTPException as error:
+                response = await http_exception_handler(request, error)
+            response.headers.update(NO_STORE_HEADERS)
+            return response
 
         return handle
 
@@ -70,7 +92,9 @@ def render_page(
     status_code: int = 200,
 ) -> HTMLResponse:
     version = request.app.state.layout_manager.current_version()
-    return templates.TemplateResponse(request, f"{version}/{page}.html", context, status_code)
+    return templates.TemplateResponse(
+        request, f"{version}/{page}.html", context, status_code=status_code, headers=NO_STORE_HEADERS
+    )
 
 
 def session_serializer() -> URLSafeTimedSerializer | None:

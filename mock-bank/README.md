@@ -34,7 +34,7 @@ uv run --locked pytest -W error
 
 ## Switch the active layout
 
-The server starts on V1 and keeps the active layout in memory in a single worker. Requests from loopback addresses can read or change the active version. The startup command disables proxy header processing so the server checks the connection's client address.
+The server starts on V1 and keeps the active layout in memory in a single worker. Admin requests require a loopback client address and a Host header of `localhost`, `127.0.0.1`, or `[::1]`, optionally with a port from 1 to 65535. The startup command disables proxy header processing so the server checks the connection's client address. Reverse proxies must never expose `/admin/layout`.
 
 ```sh
 curl --fail --silent --show-error http://127.0.0.1:8081/admin/layout
@@ -44,7 +44,13 @@ curl --fail --silent --show-error -X PUT -H 'Content-Type: application/json' \
   -d '{"version":"v1"}' http://127.0.0.1:8081/admin/layout
 ```
 
-Both methods return a JSON object containing the active `version`. Subsequent page requests use it with the same URLs, login fields, sessions, and banking data. Invalid requests return HTTP 422 and leave the active layout intact. Requests without a loopback client address receive HTTP 403. Restarting the process resets the layout to V1.
+Both methods return a JSON object containing the active `version`. Subsequent page requests use it with the same URLs, login fields, sessions, and banking data. Invalid request bodies return HTTP 422 and leave the active layout intact. Admin requests with a disallowed client address or Host receive HTTP 403. Restarting the process resets the layout to V1.
+
+## Simulator limitations
+
+- The active layout is shared by every session in a worker. Run layout-switching scenarios sequentially, or start a separate Mock Bank process on a different loopback port for each concurrent scenario.
+- The service uses one synthetic demo user and fixed account and transaction fixtures. The displayed balances and transactions are read-only.
+- The Java NGWI Simulator is a Maven scaffold. The Python tests verify the HTTP and selector contracts. Java scraper integration and end-to-end verification are pending.
 
 ## Layout V1 to V2 selectors
 
