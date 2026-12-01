@@ -6,6 +6,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.LocalDate;
 import java.util.Currency;
 import java.util.List;
 
@@ -15,6 +16,8 @@ import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
 import local.bankscriptrepair.bankscript.api.FailureReason;
+import local.bankscriptrepair.bankscript.api.Transaction;
+import local.bankscriptrepair.bankscript.api.TransactionType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -183,6 +186,60 @@ class MockBankV1LoginIT {
             var result = new MockBankV1AccountsExtractor().extract(session, config);
             assertEquals("00001234", result.accounts().getFirst().accountNumber());
         }
+    }
+
+    @Test
+    void extractsAllTenTransactionsFromBothAccountsInPageOrder() throws Exception {
+        setLayout("v1");
+        BankScriptConfig config = config(DEMO_PASSWORD);
+
+        try (AuthenticatedSession session = login.login(config)) {
+            var accounts = new MockBankV1AccountsExtractor().extract(session, config).accounts();
+            var extractor = new MockBankV1TransactionsExtractor();
+
+            var checking = extractor.extract(session, config, accounts.getFirst());
+            assertEquals(List.of(
+                    transaction("TX-001", "acc-001", 30, "Salary", "5000.00", TransactionType.CREDIT),
+                    transaction("TX-002", "acc-001", 29, "Supermarket", "-150.50", TransactionType.DEBIT),
+                    transaction("TX-003", "acc-001", 28, "Electricity", "-120.00", TransactionType.DEBIT),
+                    transaction("TX-004", "acc-001", 27, "Restaurant", "-85.00", TransactionType.DEBIT),
+                    transaction("TX-005", "acc-001", 26, "Transfer received", "500.00", TransactionType.CREDIT)
+            ), checking);
+            assertThrows(UnsupportedOperationException.class, checking::clear);
+
+            assertEquals(List.of(
+                    transaction("TX-006", "acc-002", 30, "Monthly savings", "1000.00", TransactionType.CREDIT),
+                    transaction("TX-007", "acc-002", 29, "Interest payment", "50.00", TransactionType.CREDIT),
+                    transaction("TX-008", "acc-002", 28, "Transfer out", "-300.00", TransactionType.DEBIT),
+                    transaction("TX-009", "acc-002", 27, "Deposit", "2000.00", TransactionType.CREDIT),
+                    transaction("TX-010", "acc-002", 26, "Transfer out", "-250.00", TransactionType.DEBIT)
+            ), extractor.extract(session, config, accounts.getLast()));
+        }
+    }
+
+    @Test
+    void switchingToV2AfterAccountsExtractionReportsMissingTransactionsTable() throws Exception {
+        setLayout("v1");
+        BankScriptConfig config = config(DEMO_PASSWORD);
+
+        try (AuthenticatedSession session = login.login(config)) {
+            var account = new MockBankV1AccountsExtractor().extract(session, config).accounts().getFirst();
+            setLayout("v2");
+
+            BankScriptException failure = assertThrows(BankScriptException.class,
+                    () -> new MockBankV1TransactionsExtractor().extract(session, config, account));
+            assertEquals(BankOperation.GET_TRANSACTIONS, failure.operation());
+            assertEquals(FailureReason.SELECTOR_MISMATCH, failure.failureReason());
+            assertEquals("#transactionsTable", failure.selector());
+            assertEquals("/accounts/acc-001/transactions", failure.safePagePath());
+            assertNull(failure.getCause());
+        }
+    }
+
+    private static Transaction transaction(String id, String accountId, int day, String description,
+                                           String amount, TransactionType type) {
+        return new Transaction(id, accountId, LocalDate.of(2026, 11, day), description,
+                new BigDecimal(amount), Currency.getInstance("USD"), type);
     }
 
     private static void assertInvalidAccountData(AuthenticatedSession session, BankScriptConfig config, String selector) {

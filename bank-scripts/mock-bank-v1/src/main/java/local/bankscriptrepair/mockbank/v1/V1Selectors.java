@@ -15,6 +15,20 @@ final class V1Selectors {
     static final String TRANSACTIONS_LINK = ".transactions-link";
     static final String TOTAL_BALANCE = "#totalBalance";
 
+    static final String TRANSACTIONS_TABLE = "#transactionsTable";
+    static final String TRANSACTIONS_TABLE_ELEMENT = "table" + TRANSACTIONS_TABLE;
+    static final String TRANSACTIONS_BODY = ":scope > tbody";
+    static final String TRANSACTIONS_BODY_CHILD = ":scope > *";
+    static final String TRANSACTIONS_ACCOUNT_NUMBER = "#accountNumber";
+    static final String TRANSACTION_ROW = ".transaction-row";
+    static final String TRANSACTION_BODY_ROW = ":scope > tr" + TRANSACTION_ROW;
+    static final String TRANSACTION_ID = ".transaction-id";
+    static final String TRANSACTION_DATE = ".transaction-date";
+    static final String TRANSACTION_DESCRIPTION = ".transaction-description";
+    static final String TRANSACTION_AMOUNT = ".transaction-amount";
+    static final String TRANSACTION_TYPE = ".transaction-type";
+    static final String TRANSACTION_CURRENCY = ".transaction-currency";
+
     private V1Selectors() {
     }
 }

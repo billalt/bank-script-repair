@@ -5,5 +5,6 @@ public enum BankOperation {
     LOGIN,
     EXTRACT_ACCOUNTS,
     EXTRACT_TRANSACTIONS,
-    GET_ACCOUNTS
+    GET_ACCOUNTS,
+    GET_TRANSACTIONS
 }
