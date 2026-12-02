@@ -1,6 +1,8 @@
 package local.bankscriptrepair.mockbank.v1;
 
 import java.net.URI;
+import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Function;
@@ -54,9 +56,22 @@ final class MockBankV1Login {
             Page page;
             try {
                 // Keep protocol, child-process, and runtime debugging off while handling credentials.
-                playwright = Playwright.create(new Playwright.CreateOptions().setEnv(DRIVER_ENV));
-                browser = playwright.chromium().launch(new BrowserType.LaunchOptions()
-                        .setHeadless(true).setTimeout(config.launchTimeout().toMillis()));
+                var launch = new BrowserType.LaunchOptions()
+                        .setHeadless(true).setTimeout(config.launchTimeout().toMillis());
+                Map<String, String> driverEnvironment = DRIVER_ENV;
+                String launcher = System.getProperty("ngwi.worker.chromium.launcher");
+                if (launcher != null) {
+                    launch.setChromiumSandbox(true).setExecutablePath(Path.of(launcher));
+                    driverEnvironment = new HashMap<>(DRIVER_ENV);
+                    driverEnvironment.put("TMPDIR",
+                            Objects.requireNonNull(System.getProperty("playwright.driver.tmpdir")));
+                    driverEnvironment.put("NGWI_CHROMIUM_EXECUTABLE",
+                            Objects.requireNonNull(System.getProperty("ngwi.worker.chromium.executable")));
+                    driverEnvironment.put("NGWI_CHROMIUM_REGISTRATION",
+                            Objects.requireNonNull(System.getProperty("ngwi.worker.chromium.registration")));
+                }
+                playwright = Playwright.create(new Playwright.CreateOptions().setEnv(driverEnvironment));
+                browser = playwright.chromium().launch(launch);
                 context = browser.newContext(new Browser.NewContextOptions()
                         .setServiceWorkers(ServiceWorkerPolicy.BLOCK));
                 page = context.newPage();

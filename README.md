@@ -153,6 +153,10 @@ The automated suite also checks layout changes during extraction, session isolat
 MOCK_BANK_IT_BASE_URL=http://127.0.0.1:8081 ./mvnw -Pmock-bank-it clean verify
 ```
 
+On macOS, an unset or empty `PLAYWRIGHT_BROWSERS_PATH` uses Playwright's default cache at `~/Library/Caches/ms-playwright`. To use a custom cache, set the same absolute `PLAYWRIGHT_BROWSERS_PATH` for installation and testing. The pinned driver resolves relative paths against `INIT_CWD` when set, and otherwise against the current working directory. Maven commands can run in different module directories, so an absolute path is easier to share.
+
+The special value `PLAYWRIGHT_BROWSERS_PATH=0` uses `package/.local-browsers` inside the driver's installation. The cache must persist across JVMs. The worker fixture passes its absolute location to the driver loaded from the verified bundle. With the pinned Playwright CLI, run `install-driver` into a directory you own, set `PLAYWRIGHT_DRIVER_DIR` to its absolute path, then run the Chromium installation command and the tests with both variables set. The worker tests report the expected path and pinned revision if the headless shell is missing.
+
 Component 3 validation passed with **110 Java unit tests, 63 Java integration tests, and 71 Mock Bank Python tests**. The Python suite above ran with warnings treated as errors.
 
 ### Limitations deferred to Component 4
