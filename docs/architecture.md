@@ -4,7 +4,7 @@ Bank Script Repair is a local monorepo. The current Java 21 bank script runs sta
 
 ## Module responsibilities
 
-- `ngwi-simulator` is a Java 21 Spring Boot application bound to `127.0.0.1:8080`. Its HTTP surface currently consists of the status-only `GET /actuator/health` endpoint. Script execution and process isolation are planned.
+- `ngwi-simulator` is a Java 21 Spring Boot application bound to `127.0.0.1:8080`. Its HTTP surface currently consists of the status-only `GET /actuator/health` endpoint. It includes a local script registry library. Script execution and process isolation are planned.
 - `hintsdk` is the scaffold for future Java hint and diagnostic contracts.
 - `bank-scripts/bank-script-api` defines the `BankScript` interface, validated configuration, immutable banking snapshots, and structured failures. It has no production dependencies.
 - `bank-scripts/mock-bank-v1` implements the supported NGWI execution contract, `BankScript.run(BankScriptConfig)`, using Playwright and headless Chromium. Each run owns one authenticated session, extracts accounts and transactions using V1 selectors, and returns a complete snapshot or a structured failure. Login and session classes were intentionally made package-private. Extraction, navigation authorization, and cleanup stay inside the implementation. The standalone CLI writes snapshot JSON to stdout or failure JSON to stderr.
@@ -32,9 +32,34 @@ The macOS proof of concept used a temporary Python launcher to register the JVM 
 
 The proof of concept enabled Chromium sandboxing with the pinned Playwright and Chromium builds on the Apple Silicon test host. The renderer's Seatbelt policy denied a write that the main browser process was allowed to perform. The standalone bank script still uses Playwright's default launch settings. NGWI worker runs must explicitly enable sandboxing and verify it with the production launch path.
 
-The remaining acceptance checks cover the full bank script through the worker, a deadline measured from request admission, cleanup or recovery if the supervisor itself is killed, and process isolation between concurrent runs. Result transport and structured logs must preserve safe diagnostics and exclude credentials and session cookies. The Spring Boot scaffold does not run workers or expose a script execution endpoint.
+The remaining acceptance checks cover the full bank script through the worker, a deadline measured from request admission, cleanup or recovery if the supervisor itself is killed, and process isolation between concurrent runs. Result transport and structured logs must preserve safe diagnostics and exclude credentials and session cookies. The Spring Boot application currently exposes health only.
 
 The current navigation guard covers top-level navigation on the login, accounts, and temporary transaction pages. Subresource requests and separate popups are outside its scope. See the [Mock Bank V1 module README](../bank-scripts/mock-bank-v1/README.md) for startup and runtime details.
+
+## Bank script catalog
+
+The [sample catalog](../ngwi-simulator/config/bank-scripts.example.json) contains one Mock Bank V1 registration. A catalog lists banks, each with a unique `bankId`, one `defaultVersion`, and one or more scripts. Script versions are unique within a bank. Each script entry records its `scriptVersion`, fully qualified Java `implementationClass`, `artifactRevision`, `bundleLocation`, and lowercase SHA-256 `artifactDigest`. The schema contains artifact metadata only.
+
+Construct `BankScriptRegistry` with the catalog path and an existing artifact root. Bundle locations are relative to that root and reference existing directories. The registry rejects absolute paths, traversal segments, and symlink directories beneath the root. For an actual deployment, create the versioned bundle directory, replace the sample's placeholder digest, and keep the local catalog and artifacts under an operator-controlled location such as ignored `.local/`.
+
+The registry validates the whole JSON file on each resolution. Publish a new bundle in its own immutable revision directory, then atomically rename a complete replacement catalog over the old catalog on the same filesystem. New resolutions use the replacement and previously resolved registrations retain their original bundle path, revision, and digest. Keep old bundles available for active runs. An invalid replacement fails subsequent lookups without changing registrations already returned.
+
+### Bundle manifest and verification
+
+`artifactDigest` is the lowercase SHA-256 of the exact bytes of `bundle.sha256` in the bundle root. The manifest is UTF-8 without a BOM. Each line contains a lowercase 64-character SHA-256 digest of one JAR's bytes, two ASCII spaces, and its slash-separated path relative to the bundle root. Every line ends with LF, including the last line. Blank lines and comments are invalid. For example, these lines show the format with placeholder digests.
+
+```text
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  mock-bank-v1.jar
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lib/playwright.jar
+```
+
+List every script and dependency JAR in the bundle exactly once. Manifest order is classpath order for bundle entries. Worker-owned dependencies such as the shared `bank-script-api` belong to the worker runtime. Bundle classpath entries are limited to the verified JARs in the manifest. Wildcards, duplicate paths, and JAR manifest `Class-Path` entries that could add extra files are disallowed.
+
+Publish each artifact revision to a new directory. Keep the manifest and JARs immutable after publication, with the bundle root under trusted local operator control. An active run pins its revision, path, and digest from the selected registration. Retain that directory until the run can no longer use it.
+
+The future execution layer must verify `bundle.sha256` against the pinned catalog digest, reject invalid manifest entries, and verify every listed JAR before class loading. It must check that the manifest and each JAR are regular files inside the pinned bundle without symlinks, and load the same bytes it verified. A private verified copy can preserve that guarantee if the source directory's immutability cannot be assured. A missing file, invalid path, or digest mismatch must stop execution.
+
+The registry currently checks the digest format and bundle path. Manifest and JAR verification remain pending, and the registry is not yet wired into Spring Boot.
 
 ## Intended run flow
 

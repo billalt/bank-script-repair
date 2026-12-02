@@ -1,0 +1,17 @@
+{
+  "banks": [
+    {
+      "bankId": "mock-bank",
+      "defaultVersion": "v1",
+      "scripts": [
+        {
+          "scriptVersion": "v1",
+          "implementationClass": "local.bankscriptrepair.mockbank.v1.MockBankV1Script",
+          "artifactRevision": "example-1",
+          "bundleLocation": "mock-bank/v1/example-1",
+          "artifactDigest": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ]
+    }
+  ]
+}
