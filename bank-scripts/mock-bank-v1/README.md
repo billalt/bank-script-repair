@@ -1,12 +1,12 @@
 # Mock Bank V1 script
 
-`MockBankV1Login` signs in to the local Mock Bank V1 layout with headless Chromium. It returns an `AuthenticatedSession` that owns the Playwright resources. Use and close the session on the thread that opened it, preferably with try-with-resources.
+`BankScript.run(BankScriptConfig)` is the supported Java execution contract. `MockBankV1Script` implements it and owns one authenticated Playwright session per run, from login through cleanup. `MockBankV1Login` and `AuthenticatedSession` were intentionally made package-private. Direct callers of those classes must use the runner. The standalone CLI uses the same runner.
 
 `MockBankV1AccountsExtractor` uses that session to load the current accounts page and return the ordered accounts, displayed total, and validated transaction links as internal data. It reports failures as `BankOperation.GET_ACCOUNTS`. If Mock Bank switches to V2, the extractor reports `SELECTOR_MISMATCH` at `#accountsList`.
 
 `MockBankV1TransactionsExtractor` uses the same session and a validated account link to read transactions in page order. It checks the account number shown on the page and returns an immutable list, which can be empty. It reports failures as `BankOperation.GET_TRANSACTIONS` and identifies `#transactionsTable` when the page switches to V2.
 
-The navigation guard covers top-level navigation in the temporary transaction page. Subresource requests and separate popups are outside its scope.
+The navigation guard covers top-level navigation in the script's login, accounts, and temporary transaction pages. The script checks the login response and opens `/accounts` through the guard. Subresource requests and separate popups are outside its scope.
 
 ## Run the standalone script
 
@@ -30,6 +30,11 @@ export MOCK_BANK_PASSWORD='<demo password>'
 The optional environment variables `MOCK_BANK_LAUNCH_TIMEOUT_MS`, `MOCK_BANK_NAVIGATION_TIMEOUT_MS`, and `MOCK_BANK_SELECTOR_TIMEOUT_MS` default to `30000`, `10000`, and `3000`, respectively. Each accepts an integer from 1 through 120000.
 
 The Java entry point writes one complete JSON snapshot to stdout on exit code 0. Monetary values are JSON numbers, currencies are ISO codes, and dates use ISO format. On failure it writes a JSON diagnostic to stderr and leaves stdout empty. The Java process exits with code 1 on execution failure or 2 on invalid configuration. Maven can add a build failure message and reports its own nonzero exit code.
+
+A cleanup failure after successful execution produces a `CLEANUP` / `CLEANUP_FAILED` diagnostic
+and no snapshot. If execution already failed, its operation and reason are preserved. In
+both cases the Java exception and CLI diagnostic provide `cleanupFailures` with resource
+labels only, such as `PAGE` or `BROWSER_CONTEXT`.
 
 ## Playwright debug logging
 

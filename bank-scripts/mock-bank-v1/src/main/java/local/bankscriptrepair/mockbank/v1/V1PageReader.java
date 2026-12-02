@@ -32,17 +32,29 @@ final class V1PageReader {
         return selectorTimeout;
     }
 
-    void navigate(Page page, URI destination) throws BankScriptException {
+    void navigate(Page page, URI destination, V1NavigationGuard guard) throws BankScriptException {
         try {
+            verifyNavigation(guard);
+            guard.expectGet(destination);
             Response response = page.navigate(destination.toString(), new Page.NavigateOptions()
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED).setTimeout(navigationTimeout));
+            verifyNavigation(guard);
             if (response == null || response.status() != 200 || response.request().redirectedFrom() != null
                     || !BankUrls.matchesUrl(response.url(), destination) || !BankUrls.matchesUrl(page.url(), destination)) {
                 throw failure(FailureReason.NAVIGATION_FAILED, null);
             }
+            guard.checkForHtmlRefresh();
+            verifyNavigation(guard);
         } catch (TimeoutError error) {
+            verifyNavigation(guard);
             throw failure(FailureReason.TIMEOUT, null);
         } catch (PlaywrightException error) {
+            throw failure(FailureReason.NAVIGATION_FAILED, null);
+        }
+    }
+
+    void verifyNavigation(V1NavigationGuard guard) throws BankScriptException {
+        if (guard.blocked()) {
             throw failure(FailureReason.NAVIGATION_FAILED, null);
         }
     }
@@ -56,10 +68,17 @@ final class V1PageReader {
         } catch (TimeoutError error) {
             throw failure(FailureReason.TIMEOUT, selector);
         } catch (PlaywrightException error) {
-            throw failure(FailureReason.SELECTOR_MISMATCH, selector);
+            throw failure(FailureReason.NAVIGATION_FAILED, selector);
         } catch (IllegalArgumentException | DateTimeException error) {
             throw failure(FailureReason.INVALID_DATA, selector);
         }
+    }
+
+    void fill(Locator locator, String selector, String value) throws BankScriptException {
+        read(locator, selector, field -> {
+            field.fill(value, new Locator.FillOptions().setTimeout(selectorTimeout));
+            return null;
+        });
     }
 
     String text(Locator locator) {

@@ -43,24 +43,44 @@ final class MockBankV1AccountsExtractor {
         URI accountsUrl = config.baseUri().resolve(ACCOUNTS_PATH);
         Page page = session.page();
         var reader = new V1PageReader(BankOperation.GET_ACCOUNTS, ACCOUNTS_PATH, config);
-        reader.navigate(page, accountsUrl);
+        var guard = session.navigationGuard();
+        reader.navigate(page, accountsUrl, guard);
+        try {
+            return readAccounts(page, accountsUrl, reader);
+        } finally {
+            reader.verifyNavigation(guard);
+        }
+    }
 
-        List<Locator> rows = reader.read(page.locator(V1Selectors.ACCOUNTS_LIST), V1Selectors.ACCOUNTS_LIST,
-                list -> list.locator(V1Selectors.ACCOUNT_ITEM).all());
-        if (rows.isEmpty()) {
+    private static AccountsPage readAccounts(Page page, URI accountsUrl, V1PageReader reader)
+            throws BankScriptException {
+        Locator accountList = page.locator(V1Selectors.ACCOUNTS_LIST);
+        List<Locator> rows = reader.read(accountList, V1Selectors.ACCOUNTS_LIST,
+                list -> list.locator(V1Selectors.ACCOUNT_LIST_ROW).all());
+        int rowCount = reader.read(accountList, V1Selectors.ACCOUNTS_LIST,
+                list -> list.locator(V1Selectors.ACCOUNTS_LIST_CHILD).count());
+        if (rows.isEmpty() || rows.size() != rowCount) {
             throw reader.failure(FailureReason.SELECTOR_MISMATCH, V1Selectors.ACCOUNT_ITEM);
         }
         List<Account> accounts = new ArrayList<>(rows.size());
         Set<String> accountIds = new HashSet<>();
+        BigDecimal balanceSum = BigDecimal.ZERO;
         for (Locator row : rows) {
             Account account = extractAccount(reader, row, accountsUrl);
             if (!accountIds.add(account.accountId())) {
                 throw reader.failure(FailureReason.INVALID_DATA, V1Selectors.TRANSACTIONS_LINK);
             }
             accounts.add(account);
+            balanceSum = balanceSum.add(account.balance());
         }
         Total total = reader.read(page.locator(V1Selectors.TOTAL_BALANCE), V1Selectors.TOTAL_BALANCE,
                 locator -> parseTotal(reader.text(locator)));
+        if (accounts.stream().anyMatch(account -> !account.currency().equals(total.currency()))) {
+            throw reader.failure(FailureReason.INVALID_DATA, V1Selectors.ACCOUNT_CURRENCY);
+        }
+        if (total.balance().compareTo(balanceSum) != 0) {
+            throw reader.failure(FailureReason.INVALID_DATA, V1Selectors.TOTAL_BALANCE);
+        }
         return new AccountsPage(total.balance(), total.currency(), accounts);
     }
 

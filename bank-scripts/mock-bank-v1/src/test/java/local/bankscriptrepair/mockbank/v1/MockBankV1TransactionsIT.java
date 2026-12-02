@@ -154,7 +154,9 @@ class MockBankV1TransactionsIT {
                 assertFailure(session, config, account(config.baseUri().resolve(PATH)),
                         FailureReason.NAVIGATION_FAILED, null, PATH);
                 assertEquals(List.of(session.page()), session.context().pages());
-                assertEquals(200, session.page().navigate(config.baseUri().resolve("/accounts").toString()).status());
+                var accounts = config.baseUri().resolve("/accounts");
+                session.navigationGuard().expectGet(accounts);
+                assertEquals(200, session.page().navigate(accounts.toString()).status());
                 assertEquals(0, requests.get());
             });
         } finally {

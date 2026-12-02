@@ -15,16 +15,16 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class BankScriptExceptionTest {
     @Test
     void exposesStructuredFailureDetails() {
-        var error = new BankScriptException("mock-bank", "v1", BankOperation.EXTRACT_TRANSACTIONS,
+        var error = new BankScriptException("mock-bank", "v1", BankOperation.GET_TRANSACTIONS,
                 "#transactionsTable", FailureReason.SELECTOR_MISMATCH, "/accounts/acc-001/transactions");
 
         assertEquals("mock-bank", error.bankId());
         assertEquals("v1", error.scriptVersion());
-        assertEquals(BankOperation.EXTRACT_TRANSACTIONS, error.operation());
+        assertEquals(BankOperation.GET_TRANSACTIONS, error.operation());
         assertEquals("#transactionsTable", error.selector());
         assertEquals(FailureReason.SELECTOR_MISMATCH, error.failureReason());
         assertEquals("/accounts/acc-001/transactions", error.safePagePath());
-        assertEquals("EXTRACT_TRANSACTIONS failed (SELECTOR_MISMATCH)", error.getMessage());
+        assertEquals("GET_TRANSACTIONS failed (SELECTOR_MISMATCH)", error.getMessage());
     }
 
     @Test

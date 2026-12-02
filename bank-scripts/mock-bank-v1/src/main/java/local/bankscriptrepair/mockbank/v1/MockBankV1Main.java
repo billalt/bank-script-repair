@@ -57,8 +57,13 @@ public final class MockBankV1Main {
             output.println(JSON.toJson(script.run(config)));
             return 0;
         } catch (BankScriptException error) {
-            errors.println(JSON.toJson(new ScriptError(error.bankId(), error.scriptVersion(), error.operation(),
-                    error.selector(), error.failureReason(), error.safePagePath())));
+            var diagnostic = JSON.toJsonTree(new ScriptError(error.bankId(), error.scriptVersion(), error.operation(),
+                    error.selector(), error.failureReason(), error.safePagePath())).getAsJsonObject();
+            var cleanupFailures = error.cleanupFailures();
+            if (!cleanupFailures.isEmpty()) {
+                diagnostic.add("cleanupFailures", JSON.toJsonTree(cleanupFailures));
+            }
+            errors.println(JSON.toJson(diagnostic));
         } catch (RuntimeException error) {
             errors.println(JSON.toJson(new RunnerError("UNEXPECTED_ERROR", "Mock Bank script execution failed.")));
         }

@@ -9,16 +9,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-import com.microsoft.playwright.APIResponse;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.PlaywrightException;
-import com.microsoft.playwright.Request;
-import com.microsoft.playwright.Route;
 import com.microsoft.playwright.TimeoutError;
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
+import local.bankscriptrepair.bankscript.api.BankScriptException.CleanupResource;
 import local.bankscriptrepair.bankscript.api.FailureReason;
 import local.bankscriptrepair.bankscript.api.Transaction;
 import local.bankscriptrepair.bankscript.api.TransactionType;
@@ -31,14 +29,37 @@ final class MockBankV1TransactionsExtractor {
             throws BankScriptException {
         URI destination = validateDestination(account, config.baseUri());
         var reader = new V1PageReader(BankOperation.GET_TRANSACTIONS, destination.getRawPath(), config);
-        Page page = null;
+        Page page = openPage(session, reader);
+        var cleanup = new BrowserCleanup();
+        Throwable primary = null;
         try {
-            // Closing this page removes its guard before the shared session is reused.
-            page = session.context().newPage();
-            var guard = new NavigationGuard(page, destination, config.navigationTimeout().toMillis());
-            page.route("**/*", guard::intercept);
+            return extract(page, config, account, destination, reader, cleanup);
+        } catch (BankScriptException | RuntimeException | Error failure) {
+            primary = failure;
+            throw failure;
+        } finally {
+            // The session still owns the page if this close fails.
+            cleanup.attempt(CleanupResource.PAGE, page::close);
+            cleanup.finish(primary);
+        }
+    }
+
+    private static Page openPage(AuthenticatedSession session, V1PageReader reader) throws BankScriptException {
+        try {
+            return session.context().newPage();
+        } catch (TimeoutError error) {
+            throw reader.failure(FailureReason.TIMEOUT, null);
+        } catch (PlaywrightException error) {
+            throw reader.failure(FailureReason.NAVIGATION_FAILED, null);
+        }
+    }
+
+    private static List<Transaction> extract(Page page, BankScriptConfig config, Account account, URI destination,
+                                             V1PageReader reader, BrowserCleanup cleanup) throws BankScriptException {
+        try {
+            var guard = new V1NavigationGuard(page, config.navigationTimeout().toMillis(), cleanup);
             try {
-                reader.navigate(page, destination);
+                reader.navigate(page, destination, guard);
                 List<Transaction> transactions = readTransactions(page, reader, account);
                 if (guard.blocked() || !BankUrls.matchesUrl(page.url(), destination)) {
                     throw reader.failure(FailureReason.NAVIGATION_FAILED, null);
@@ -54,10 +75,6 @@ final class MockBankV1TransactionsExtractor {
             throw reader.failure(FailureReason.TIMEOUT, null);
         } catch (PlaywrightException error) {
             throw reader.failure(FailureReason.NAVIGATION_FAILED, null);
-        } finally {
-            if (page != null) {
-                closePage(page);
-            }
         }
     }
 
@@ -106,58 +123,6 @@ final class MockBankV1TransactionsExtractor {
         } catch (IllegalArgumentException error) {
             throw new BankScriptException("mock-bank", "v1", BankOperation.GET_TRANSACTIONS,
                     V1Selectors.TRANSACTIONS_LINK, FailureReason.INVALID_DATA, ACCOUNTS_PATH);
-        }
-    }
-
-    private static void closePage(Page page) {
-        try {
-            page.close();
-        } catch (PlaywrightException ignored) {
-            // The guard stays attached if the page is still open. The session owns the page.
-        }
-    }
-
-    private static final class NavigationGuard {
-        private final Page page;
-        private final URI destination;
-        private final long timeout;
-        private boolean started;
-        private boolean blocked;
-
-        NavigationGuard(Page page, URI destination, long timeout) {
-            this.page = page;
-            this.destination = destination;
-            this.timeout = timeout;
-        }
-
-        void intercept(Route route) {
-            Request request = route.request();
-            if (!request.isNavigationRequest() || !page.mainFrame().equals(request.frame())) {
-                route.resume();
-            } else if (!started && BankUrls.matchesUrl(request.url(), destination) && "GET".equals(request.method())) {
-                started = true;
-                fetchWithoutRedirects(route, timeout);
-            } else {
-                blocked = true;
-                route.abort();
-            }
-        }
-
-        boolean blocked() {
-            return blocked;
-        }
-    }
-
-    private static void fetchWithoutRedirects(Route route, long timeout) {
-        APIResponse response = route.fetch(new Route.FetchOptions().setMaxRedirects(0).setTimeout(timeout));
-        try {
-            if (response.status() >= 300 && response.status() < 400) {
-                route.fulfill(new Route.FulfillOptions().setStatus(502).setBody("Unexpected transactions redirect"));
-            } else {
-                route.fulfill(new Route.FulfillOptions().setResponse(response));
-            }
-        } finally {
-            response.dispose();
         }
     }
 

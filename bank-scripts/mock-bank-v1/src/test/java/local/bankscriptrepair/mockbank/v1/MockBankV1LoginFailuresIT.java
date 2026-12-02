@@ -15,6 +15,8 @@ import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
 import local.bankscriptrepair.bankscript.api.FailureReason;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -104,6 +106,83 @@ class MockBankV1LoginFailuresIT {
             }
         } finally {
             bank.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1, HTTP, 127.0.0.1", "1, REFRESH, 127.0.0.1", "1, HTML, 127.0.0.1", "1, SCRIPT, 127.0.0.1",
+            "2, HTTP, 127.0.0.1", "2, REFRESH, 127.0.0.1", "2, HTML, 127.0.0.1", "2, SCRIPT, 127.0.0.1",
+            "1, HTTP, localhost", "2, SCRIPT, localhost"})
+    void protectedNavigationIsBlockedBeforeReachingAnotherOrigin(int redirectAt, String kind, String host)
+            throws IOException {
+        AtomicInteger received = new AtomicInteger();
+        AtomicInteger authenticatedGets = new AtomicInteger();
+        HttpServer bank = fixture();
+        try {
+            HttpServer otherOrigin = fixture();
+            try {
+                otherOrigin.createContext("/", exchange -> {
+                    received.incrementAndGet();
+                    reply(exchange, 200, "Unexpected destination");
+                });
+                otherOrigin.start();
+                URI otherUrl = URI.create("http://" + host + ":" + otherOrigin.getAddress().getPort() + "/unexpected");
+                bank.createContext("/login", exchange -> {
+                    if (exchange.getRequestMethod().equals("POST")) {
+                        exchange.getResponseHeaders().set("Location", "/accounts");
+                        exchange.getResponseHeaders().set("Set-Cookie", "mock_bank_session=synthetic-session; Path=/");
+                        reply(exchange, 303, "");
+                    } else {
+                        reply(exchange, 200, FORM.formatted(""));
+                    }
+                });
+                bank.createContext("/accounts", exchange -> {
+                    String cookie = exchange.getRequestHeaders().getFirst("Cookie");
+                    if (cookie == null || !cookie.contains("mock_bank_session=synthetic-session")) {
+                        reply(exchange, 401, "Missing test session");
+                    } else if (authenticatedGets.incrementAndGet() == redirectAt) {
+                        redirectResponse(exchange, otherUrl, kind);
+                    } else {
+                        reply(exchange, 200, "<title>Fixture accounts</title>");
+                    }
+                });
+                bank.start();
+
+                var config = new BankScriptConfig(bankUri(bank.getAddress().getPort()), "synthetic-fixture-user", PASSWORD,
+                        Duration.ofSeconds(30), Duration.ofSeconds(5), Duration.ofSeconds(1));
+                var failure = assertThrows(BankScriptException.class, () -> new MockBankV1Script().run(config));
+
+                assertEquals(redirectAt == 1 ? BankOperation.LOGIN : BankOperation.GET_ACCOUNTS, failure.operation());
+                assertEquals(FailureReason.NAVIGATION_FAILED, failure.failureReason());
+                assertEquals("/accounts", failure.safePagePath());
+                assertNull(failure.selector());
+                assertNull(failure.getCause());
+                assertFalse(failure.toString().contains(PASSWORD));
+                assertFalse(failure.toString().contains("synthetic-session"));
+                assertEquals(redirectAt, authenticatedGets.get());
+                assertEquals(0, received.get());
+            } finally {
+                otherOrigin.stop(0);
+            }
+        } finally {
+            bank.stop(0);
+        }
+    }
+
+    private static void redirectResponse(HttpExchange exchange, URI destination, String kind) throws IOException {
+        switch (kind) {
+            case "HTTP" -> {
+                exchange.getResponseHeaders().set("Location", destination.toString());
+                reply(exchange, 302, "");
+            }
+            case "REFRESH" -> {
+                exchange.getResponseHeaders().set("Refresh", "0; url=" + destination);
+                reply(exchange, 200, "<title>Fixture accounts</title>");
+            }
+            case "HTML" -> reply(exchange, 200,
+                    "<meta http-equiv=\"refresh\" content=\"60; url=" + destination + "\">");
+            case "SCRIPT" -> reply(exchange, 200, "<script>window.location.assign('" + destination + "');</script>");
+            default -> throw new AssertionError("Unknown redirect fixture");
         }
     }
 

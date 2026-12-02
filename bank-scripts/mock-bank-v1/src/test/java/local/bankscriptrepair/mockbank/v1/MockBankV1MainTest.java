@@ -18,6 +18,7 @@ import com.microsoft.playwright.PlaywrightException;
 import local.bankscriptrepair.bankscript.api.AccountSnapshot;
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
+import local.bankscriptrepair.bankscript.api.BankScriptException.CleanupResource;
 import local.bankscriptrepair.bankscript.api.BankSnapshot;
 import local.bankscriptrepair.bankscript.api.FailureReason;
 import local.bankscriptrepair.bankscript.api.Transaction;
@@ -136,6 +137,35 @@ class MockBankV1MainTest {
         assertEquals("NAVIGATION_FAILED", json.get("failureReason").getAsString());
         assertEquals("/accounts/acc-001/transactions", json.get("safePagePath").getAsString());
         assertTrue(json.get("selector").isJsonNull());
+        assertFalse(json.has("cleanupFailures"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"CLEANUP, CLEANUP_FAILED", "GET_ACCOUNTS, SELECTOR_MISMATCH"})
+    void reportsOnlySafeCleanupDetails(BankOperation operation, FailureReason reason) {
+        int status = MockBankV1Main.run(ENV, config -> {
+            var cleanup = new BrowserCleanup();
+            cleanup.attempt(CleanupResource.BROWSER, () -> {
+                throw new PlaywrightException("raw-driver-output " + config.password() + " mock_bank_session");
+            });
+            if (operation == BankOperation.CLEANUP) {
+                cleanup.finish(null);
+                fail("Cleanup failure must prevent a successful snapshot");
+            }
+            var primary = new BankScriptException("mock-bank", "v1", operation, "#accountsList", reason, "/accounts");
+            cleanup.finish(primary);
+            throw primary;
+        }, stdout, stderr);
+
+        assertEquals(1, status);
+        assertEquals("", stdout());
+        var json = json(stderr());
+        assertEquals(operation.name(), json.get("operation").getAsString());
+        assertEquals(reason.name(), json.get("failureReason").getAsString());
+        assertEquals("[\"BROWSER\"]", json.getAsJsonArray("cleanupFailures").toString());
+        assertFalse(stderr().contains("raw-driver-output"));
+        assertFalse(stderr().contains(ENV.get("MOCK_BANK_PASSWORD")));
+        assertFalse(stderr().contains("mock_bank_session"));
     }
 
     @Test

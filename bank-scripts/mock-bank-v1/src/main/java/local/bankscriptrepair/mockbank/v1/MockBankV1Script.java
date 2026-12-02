@@ -15,7 +15,9 @@ public final class MockBankV1Script implements BankScript {
         var accountsExtractor = new MockBankV1AccountsExtractor();
         var transactionsExtractor = new MockBankV1TransactionsExtractor();
 
-        try (AuthenticatedSession session = new MockBankV1Login().login(config)) {
+        AuthenticatedSession session = new MockBankV1Login().login(config);
+        Throwable primary = null;
+        try {
             var accountsPage = accountsExtractor.extract(session, config);
             List<AccountSnapshot> accounts = new ArrayList<>(accountsPage.accounts().size());
             for (var account : accountsPage.accounts()) {
@@ -24,6 +26,11 @@ public final class MockBankV1Script implements BankScript {
                         account.balance(), account.currency(), transactions));
             }
             return new BankSnapshot(accountsPage.totalBalance(), accountsPage.currency(), accounts);
+        } catch (BankScriptException | RuntimeException | Error failure) {
+            primary = failure;
+            throw failure;
+        } finally {
+            session.closeAfter(primary);
         }
     }
 }

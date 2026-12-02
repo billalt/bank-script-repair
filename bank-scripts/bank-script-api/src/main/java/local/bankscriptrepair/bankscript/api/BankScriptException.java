@@ -1,6 +1,8 @@
 package local.bankscriptrepair.bankscript.api;
 
 import java.io.Serial;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.regex.Pattern;
 
@@ -18,6 +20,15 @@ public final class BankScriptException extends Exception {
     private final String selector;
     private final FailureReason failureReason;
     private final String safePagePath;
+    private final EnumSet<CleanupResource> cleanupFailures = EnumSet.noneOf(CleanupResource.class);
+
+    public enum CleanupResource {
+        ROUTE_RESPONSE,
+        PAGE,
+        BROWSER_CONTEXT,
+        BROWSER,
+        PLAYWRIGHT
+    }
 
     /**
      * Pass a selector defined by the script and a trusted root-relative route without sensitive
@@ -73,6 +84,15 @@ public final class BankScriptException extends Exception {
 
     public FailureReason failureReason() {
         return failureReason;
+    }
+
+    /** Adds a resource label without retaining the underlying exception. */
+    public void recordCleanupFailure(CleanupResource resource) {
+        cleanupFailures.add(resource);
+    }
+
+    public List<CleanupResource> cleanupFailures() {
+        return List.copyOf(cleanupFailures);
     }
 
     public String safePagePath() {
