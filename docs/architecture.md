@@ -4,7 +4,7 @@ Bank Script Repair is a local monorepo. The current Java 21 bank script runs sta
 
 ## Module responsibilities
 
-- `ngwi-simulator` is the Component 4 scaffold for executing synthetic scripts and reporting outcomes. It will own script execution and process isolation.
+- `ngwi-simulator` is a Java 21 Spring Boot application bound to `127.0.0.1:8080`. Its HTTP surface currently consists of the status-only `GET /actuator/health` endpoint. Script execution and process isolation are planned.
 - `hintsdk` is the scaffold for future Java hint and diagnostic contracts.
 - `bank-scripts/bank-script-api` defines the `BankScript` interface, validated configuration, immutable banking snapshots, and structured failures. It has no production dependencies.
 - `bank-scripts/mock-bank-v1` implements the supported NGWI execution contract, `BankScript.run(BankScriptConfig)`, using Playwright and headless Chromium. Each run owns one authenticated session, extracts accounts and transactions using V1 selectors, and returns a complete snapshot or a structured failure. Login and session classes were intentionally made package-private. Extraction, navigation authorization, and cleanup stay inside the implementation. The standalone CLI writes snapshot JSON to stdout or failure JSON to stderr.
@@ -24,9 +24,15 @@ A run that finishes extraction but encounters a cleanup failure returns `CLEANUP
 
 ## Component 4 scope
 
-The standalone script applies configured timeouts to Chromium launch, navigation and login network waits, and selector actions. Playwright Java does not offer configurable timeouts for driver creation, browser context or page creation, or synchronous shutdown. Those calls can therefore outlast the configured timeouts. Component 4 will enforce an overall execution deadline and isolate script runs in separate processes. On an abrupt driver pipe failure, Playwright can write a raw I/O stack trace directly to stderr. Component 4 will manage worker stdout and stderr separately from structured results.
+The approved design uses one fresh Java 21 worker JVM per accepted run and an overall monotonic deadline that starts at admission. A bounded concurrency limit rejects excess work. The worker will call `BankScript.run(BankScriptConfig)` and return validated structured results over a private per-run Unix-domain socket. Raw dependency stdout and stderr will be discarded by default. NGWI will log execution status, duration, failure reason, and cleanup outcome without including credentials, cookies, or raw exceptions.
 
-The current script inherits Playwright's default of running Chromium with its sandbox disabled. Chromium sandboxing on the NGWI deployment platform remains to be verified in Component 4.
+The standalone script bounds Chromium launch, navigation, and selector operations. Driver creation, browser context and page creation, and synchronous shutdown can outlast those timeouts. Playwright can also write directly to stderr if its driver pipe closes unexpectedly. The worker boundary places both the lifecycle deadline and dependency output handling under NGWI's control.
+
+The macOS proof of concept used a temporary Python launcher to register the JVM and Playwright driver group, plus Chromium's separate process group before browser execution. Targeted termination removed the groups after a stuck JVM and after crashes, including a live, detached Chromium with a reparented driver. A separate test browser stayed responsive throughout. No compiled native helper was required.
+
+The proof of concept enabled Chromium sandboxing with the pinned Playwright and Chromium builds on the Apple Silicon test host. The renderer's Seatbelt policy denied a write that the main browser process was allowed to perform. The standalone bank script still uses Playwright's default launch settings. NGWI worker runs must explicitly enable sandboxing and verify it with the production launch path.
+
+The remaining acceptance checks cover the full bank script through the worker, a deadline measured from request admission, cleanup or recovery if the supervisor itself is killed, and process isolation between concurrent runs. Result transport and structured logs must preserve safe diagnostics and exclude credentials and session cookies. The Spring Boot scaffold does not run workers or expose a script execution endpoint.
 
 The current navigation guard covers top-level navigation on the login, accounts, and temporary transaction pages. Subresource requests and separate popups are outside its scope. See the [Mock Bank V1 module README](../bank-scripts/mock-bank-v1/README.md) for startup and runtime details.
 
