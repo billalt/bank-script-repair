@@ -22,6 +22,21 @@ Bank Script Repair is a local monorepo. The current Java 21 bank script runs sta
 
 A run that finishes extraction but encounters a cleanup failure returns `CLEANUP` with reason `CLEANUP_FAILED` and produces no snapshot. If a structured script failure already exists, it retains its operation, reason, selector, and safe page path. The Java exception and CLI JSON can carry `cleanupFailures` in either case. It contains resource labels only, such as `PAGE` or `BROWSER_CONTEXT`. The CLI omits this field when no cleanup failure was recorded.
 
+## NGWI execution models
+
+A `RunRequest` carries a bank ID and optional script version. Omitting the version selects the catalog default. A `RunOutcome` identifies the run and the resolved bank, version, artifact revision, and digest. It includes a non-negative elapsed duration, serialized as an ISO-8601 duration.
+
+- `SUCCESS` carries one complete shared `BankSnapshot`. Monetary fields stay as `BigDecimal` and serialize as JSON numbers. Consumers that need exact amounts must parse them as decimals.
+- `SCRIPT_FAILURE` carries the selected script's operation, failure reason, optional selector and safe page path, and cleanup resource labels. A script-reported `TIMEOUT` reason remains a script failure.
+- `TIMEOUT` represents the overall simulator deadline and carries no result payload.
+- `INFRASTRUCTURE_FAILURE` carries a simulator failure code for artifact verification or worker launch, exit, result validation, or cleanup.
+
+Construct outcomes from the registration selected at admission. All four factories copy its artifact identity, which stays pinned if the catalog changes during a run. The future runner must return success only after the script returns a complete snapshot. Failed outcomes carry no snapshot.
+
+Use `ExecutionJson` to decode execution requests and outcomes. It rejects wrong JSON types, duplicate or unknown fields, trailing content, and absent or null required values. An omitted or null request version selects the catalog default. Optional payload fields are omitted when serialized.
+
+Diagnostics copy typed fields and unique cleanup labels. Exception objects, messages, causes, and traces are excluded. The log representations omit snapshots, account details, selectors, and page paths. Selector and path checks validate syntax only and cannot guarantee that a string is free of sensitive values. Publish only trusted diagnostic values. Selectors can use ID and class forms, including tag-qualified forms, and V1 scoped child forms.
+
 ## Component 4 scope
 
 The approved design uses one fresh Java 21 worker JVM per accepted run and an overall monotonic deadline that starts at admission. A bounded concurrency limit rejects excess work. The worker will call `BankScript.run(BankScriptConfig)` and return validated structured results over a private per-run Unix-domain socket. Raw dependency stdout and stderr will be discarded by default. NGWI will log execution status, duration, failure reason, and cleanup outcome without including credentials, cookies, or raw exceptions.

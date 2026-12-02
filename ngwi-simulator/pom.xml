@@ -28,6 +28,11 @@
 
     <dependencies>
         <dependency>
+            <groupId>local.bankscriptrepair</groupId>
+            <artifactId>bank-script-api</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-webmvc</artifactId>
         </dependency>
