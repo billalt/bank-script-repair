@@ -409,11 +409,12 @@ public final class RunSupervisor implements AutoCloseable {
         boolean interrupted = false;
         Deadline deadline = Deadline.after(cleanupTimeout);
         synchronized (gate) {
-            if (!closed) {
-                closed = true;
-                recovery.shutdownNow();
-                active.values().forEach(Thread::interrupt);
+            if (closed) {
+                return;
             }
+            closed = true;
+            recovery.shutdownNow();
+            active.values().forEach(Thread::interrupt);
             releaseWhenIdle();
             while (!journalClosed) {
                 try {

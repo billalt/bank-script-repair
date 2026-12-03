@@ -5,12 +5,16 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
 
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.context.event.EventListener;
 
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.ngwi.registry.BankScriptRegistry;
@@ -19,6 +23,22 @@ import local.bankscriptrepair.ngwi.supervision.RunSupervisor;
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(ApiConfiguration.Settings.class)
 class ApiConfiguration {
+    private final ApplicationContext context;
+    private final ObjectProvider<RunSupervisor> supervisors;
+
+    ApiConfiguration(ApplicationContext context, ObjectProvider<RunSupervisor> supervisors) {
+        this.context = context;
+        this.supervisors = supervisors;
+    }
+
+    @EventListener
+    void closeSupervisor(ContextClosedEvent event) {
+        // Start bounded worker cleanup before Spring waits for active HTTP requests.
+        if (event.getApplicationContext() == context) {
+            supervisors.ifAvailable(RunSupervisor::close);
+        }
+    }
+
     @Bean
     FilterRegistrationBean<LocalApiFilter> localApiFilter() {
         var registration = new FilterRegistrationBean<>(new LocalApiFilter());

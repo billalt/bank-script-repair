@@ -250,6 +250,26 @@ class SupervisorDockerIT {
         }
     }
 
+    @Test void applicationShutdownInterruptsAnAdmittedHttpRunBeforeGracefulDrain() throws Exception {
+        Path bundle = fixtureBundle(DeadlineScript.class);
+        try (var app = startApi(bundle.getParent(), settings);
+             var client = HttpClient.newHttpClient()) {
+            String scope = scope();
+            var pending = client.sendAsync(runRequest(apiBase(app), RUN_REQUEST, REQUEST_TIMEOUT),
+                    HttpResponse.BodyHandlers.ofString());
+            await(() -> {
+                for (String id : scopeContainers(scope)) {
+                    if (unchecked("exec", id, "test", "-f", DeadlineScript.READY_FILE).exit() == 0) return id;
+                }
+                return null;
+            });
+            assertTimeout(Duration.ofSeconds(12), app::close);
+            var outcome = outcome(pending.get(5, TimeUnit.SECONDS), 502);
+            assertEquals(RunStatus.INFRASTRUCTURE_FAILURE, outcome.status());
+            assertTrue(scopeContainers(scope).isEmpty());
+        }
+    }
+
     private Path fixtureBundle(Class<?> script) throws Exception {
         Path bundle = Files.createDirectory(temporary.resolve("fixture"));
         String implementation = script.getName();

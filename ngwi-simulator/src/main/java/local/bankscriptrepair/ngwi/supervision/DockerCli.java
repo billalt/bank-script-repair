@@ -178,8 +178,9 @@ final class DockerCli implements DockerEngine {
             }
             return null;
         });
-        Thread.startVirtualThread(reader);
-        Thread.startVirtualThread(writer);
+        // Java 21 process-pipe reads can pin a virtual-thread carrier while waiting for stdin.
+        Thread.ofPlatform().daemon().name("ngwi-docker-stdout").start(reader);
+        Thread.ofPlatform().daemon().name("ngwi-docker-stdin").start(writer);
         try {
             if (!process.waitFor(deadline.remaining(), TimeUnit.NANOSECONDS)) {
                 throw new TimeoutException();
