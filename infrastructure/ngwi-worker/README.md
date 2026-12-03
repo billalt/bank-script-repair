@@ -10,9 +10,37 @@ docker build --platform linux/arm64 --iidfile ngwi-worker/target/docker/image.id
 docker network create ngwi-worker
 ```
 
-Construct `RunSupervisor` with the local catalog registry and a `Configuration` containing the absolute Docker CLI path, Unix socket path, seccomp profile path, dedicated bridge network name, full image ID from `image.id`, and a private local journal directory. Set the execution and cleanup budgets. Admission defaults to two concurrent runs, and each container defaults to 1536 MiB of memory with no additional swap, two CPUs, 256 PIDs, and 128 MiB of private shared memory. To override them, pass a positive capacity and `new RunSupervisor.ResourceLimits(memoryMiB, cpus, pids, sharedMemoryMiB)` to `Configuration`. The `run` method takes a catalog request and a trusted bank configuration. Close the supervisor at application shutdown. No HTTP execution route is provided.
+## Configure the simulator HTTP API
 
-Memory must be at least 6 MiB. The PID and shared-memory limits must be positive, and shared memory cannot exceed the memory limit. Use a `BigDecimal` for CPU quotas from 0.01 to the number of CPUs available to the engine, with at most five decimal places of precision.
+Supply the following Spring Boot properties from local configuration and process environment. Keep credentials outside Git. The server (including the built-in health endpoint) binds to `127.0.0.1:8080` by default.
+
+```properties
+ngwi.catalog-path=/absolute/path/to/catalog.json
+ngwi.artifact-root=/absolute/path/to/artifacts
+ngwi.runtime.docker-executable=/absolute/path/to/docker
+ngwi.runtime.docker-socket=/absolute/path/to/docker.sock
+ngwi.runtime.seccomp-profile=/absolute/path/to/seccomp.json
+ngwi.runtime.network=ngwi-worker
+ngwi.runtime.image-id=sha256:<image-id-from-the-build>
+ngwi.runtime.journal-directory=/absolute/path/to/private-journal
+ngwi.banks.mock-bank.base-uri=https://mock-bank.example.test:8081
+ngwi.banks.mock-bank.username=${NGWI_BANK_USERNAME}
+ngwi.banks.mock-bank.password=${NGWI_BANK_PASSWORD}
+ngwi.banks.mock-bank.launch-timeout=15s
+ngwi.banks.mock-bank.navigation-timeout=15s
+ngwi.banks.mock-bank.selector-timeout=5s
+```
+
+The runtime defaults to two concurrent runs with a 45-second execution deadline and an eight-second cleanup budget. Each container defaults to 1536 MiB of memory with no additional swap, two CPUs, 256 PIDs, and 128 MiB of private shared memory. Override runtime settings with `ngwi.runtime.capacity`, `execution-timeout`, and `cleanup-timeout` under `ngwi.runtime`. To supply container overrides, set all four properties under `ngwi.runtime.resources`: `memory-mi-b`, `cpus`, `pids`, and `shared-memory-mi-b`.
+
+Memory must be at least 6 MiB. The PID and shared-memory limits must be positive, and shared memory cannot exceed the memory limit. Use CPU quotas from 0.01 to the number of CPUs available to the engine, with at most five decimal places of precision. The simulator closes its supervisor at shutdown.
+
+Example requests, using server-side credentials for the configured bank:
+
+```sh
+curl -fsS http://127.0.0.1:8080/api/v1/scripts
+curl -i -H 'Content-Type: application/json' -d '{"bankId":"mock-bank"}' http://127.0.0.1:8080/api/v1/runs
+```
 
 The seccomp file is the Playwright v1.65.1 profile with an ARM64-only `chroot` exception required by Chromium inside its user namespace. The outer container drops every capability and uses a non-root user. Avoid replacing the profile with an unconfined profile.
 

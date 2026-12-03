@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -60,6 +61,10 @@ class BankScriptRegistryTest {
                 root.resolve("mock-bank/v1/rev-1"), DIGEST), registry.resolve("mock-bank", "v1"));
         assertEquals("v2", registry.resolve("mock-bank").scriptVersion());
         assertEquals("rev-3", registry.resolve("another-bank").artifactRevision());
+        assertEquals(List.of(
+                new BankScriptRegistry.ScriptSummary("another-bank", "v1", "rev-3", DIGEST, true),
+                new BankScriptRegistry.ScriptSummary("mock-bank", "v1", "rev-1", DIGEST, false),
+                new BankScriptRegistry.ScriptSummary("mock-bank", "v2", "rev-2", DIGEST, true)), registry.list());
     }
 
     @Test

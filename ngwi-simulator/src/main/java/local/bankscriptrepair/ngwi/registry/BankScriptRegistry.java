@@ -3,6 +3,7 @@ package local.bankscriptrepair.ngwi.registry;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -56,6 +57,19 @@ public final class BankScriptRegistry {
     public ScriptRegistration resolve(String bankId) {
         return resolve(bankId, null);
     }
+
+    /** Exposes public catalog metadata from one validated snapshot. */
+    public List<ScriptSummary> list() {
+        return readCatalog().values().stream()
+                .flatMap(bank -> bank.versions().values().stream().map(script -> new ScriptSummary(script.bankId(),
+                        script.scriptVersion(), script.artifactRevision(), script.artifactDigest(),
+                        bank.defaultVersion().equals(script.scriptVersion()))))
+                .sorted(Comparator.comparing(ScriptSummary::bankId).thenComparing(ScriptSummary::scriptVersion))
+                .toList();
+    }
+
+    public record ScriptSummary(String bankId, String scriptVersion, String artifactRevision, String artifactDigest,
+                                boolean isDefault) {}
 
     /** A null version selects the bank's default. Each call reads one complete catalog snapshot. */
     public ScriptRegistration resolve(String bankId, String scriptVersion) {

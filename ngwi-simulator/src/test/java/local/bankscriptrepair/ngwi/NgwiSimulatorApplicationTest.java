@@ -42,6 +42,25 @@ class NgwiSimulatorApplicationTest {
         }
     }
 
+    @Test
+    void reportsApiUnavailableWithoutLocalConfiguration() throws Exception {
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            var scripts = get(client, "/api/v1/scripts");
+            assertEquals(503, scripts.statusCode());
+            assertEquals("no-store", scripts.headers().firstValue("Cache-Control").orElseThrow());
+            assertEquals("{\"code\":\"CATALOG_UNAVAILABLE\"}", scripts.body());
+
+            var run = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/v1/runs"))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"bankId\":\"mock-bank\"}"))
+                    .timeout(Duration.ofSeconds(3)).build();
+            var unavailable = client.send(run, HttpResponse.BodyHandlers.ofString());
+            assertEquals(503, unavailable.statusCode());
+            assertEquals("no-store", unavailable.headers().firstValue("Cache-Control").orElseThrow());
+            assertEquals("{\"code\":\"EXECUTION_UNAVAILABLE\"}", unavailable.body());
+        }
+    }
+
     private HttpResponse<String> get(HttpClient client, String path) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
                 .timeout(Duration.ofSeconds(3))

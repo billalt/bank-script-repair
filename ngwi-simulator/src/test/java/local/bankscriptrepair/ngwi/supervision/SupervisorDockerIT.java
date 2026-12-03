@@ -3,6 +3,9 @@ package local.bankscriptrepair.ngwi.supervision;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -11,6 +14,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
@@ -22,8 +26,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
 
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
+import local.bankscriptrepair.ngwi.NgwiSimulatorApplication;
+import local.bankscriptrepair.ngwi.execution.ExecutionJson;
 import local.bankscriptrepair.ngwi.execution.RunRequest;
 import local.bankscriptrepair.ngwi.execution.RunStatus;
 import local.bankscriptrepair.ngwi.registry.BankScriptRegistry;
@@ -44,6 +52,44 @@ class SupervisorDockerIT {
                 Path.of(required("NGWI_DOCKER_IT_SOCKET")), Path.of(required("NGWI_DOCKER_IT_SECCOMP")),
                 required("NGWI_DOCKER_IT_NETWORK"), required("NGWI_DOCKER_IT_IMAGE"), temporary.resolve("journal"),
                 Duration.ofSeconds(35), Duration.ofSeconds(8));
+    }
+
+    @Test void servesCatalogAndExecutesViaRestUsingConfiguredDocker() throws Exception {
+        try (var app = new SpringApplicationBuilder(NgwiSimulatorApplication.class).properties(Map.ofEntries(
+                Map.entry("ngwi.catalog-path", temporary.resolve("catalog.json").toString()),
+                Map.entry("ngwi.artifact-root", Path.of(required("NGWI_DOCKER_IT_BUNDLE")).toRealPath().getParent().toString()),
+                Map.entry("ngwi.runtime.docker-executable", settings.dockerExecutable().toString()),
+                Map.entry("ngwi.runtime.docker-socket", settings.dockerSocket().toString()),
+                Map.entry("ngwi.runtime.seccomp-profile", settings.seccompProfile().toString()),
+                Map.entry("ngwi.runtime.network", settings.network()),
+                Map.entry("ngwi.runtime.image-id", settings.imageId()),
+                Map.entry("ngwi.runtime.journal-directory", settings.journalDirectory().toString()),
+                Map.entry("ngwi.banks.mock-bank.base-uri", required("NGWI_DOCKER_IT_BANK_URL")),
+                Map.entry("ngwi.banks.mock-bank.username", "demo_user"),
+                Map.entry("ngwi.banks.mock-bank.password", "demo_password"),
+                Map.entry("ngwi.banks.mock-bank.launch-timeout", "15s"),
+                Map.entry("ngwi.banks.mock-bank.navigation-timeout", "15s"),
+                Map.entry("ngwi.banks.mock-bank.selector-timeout", "5s"))).run("--server.port=0");
+             var client = HttpClient.newHttpClient()) {
+            int port = ((WebServerApplicationContext) app).getWebServer().getPort();
+            var base = URI.create("http://127.0.0.1:" + port + "/api/v1/");
+            var scripts = client.send(HttpRequest.newBuilder(base.resolve("scripts")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, scripts.statusCode(), scripts::body);
+            assertTrue(scripts.body().contains("\"scriptVersion\":\"v1\""));
+
+            var response = client.send(HttpRequest.newBuilder(base.resolve("runs"))
+                    .header("Content-Type", "application/json").timeout(Duration.ofSeconds(45))
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"bankId\":\"mock-bank\"}")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, response.statusCode(), response::body);
+            assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
+            var outcome = ExecutionJson.decodeOutcome(response.body());
+            assertEquals(RunStatus.SUCCESS, outcome.status());
+            assertEquals(2, outcome.snapshot().accounts().size());
+            String scope = Files.readString(settings.journalDirectory().resolve("scope")).strip();
+            assertTrue(scopeContainers(scope).isEmpty());
+        }
     }
 
     private BankScriptRegistry registryFor(Path bundle, String implementationClass) throws Exception {

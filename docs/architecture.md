@@ -4,7 +4,7 @@ Bank Script Repair is a local monorepo. The current Java 21 bank script runs sta
 
 ## Module responsibilities
 
-- `ngwi-simulator` is a Java 21 Spring Boot application bound to `127.0.0.1:8080`. Its HTTP surface currently consists of the status-only `GET /actuator/health` endpoint. It includes the local script registry and in-process Docker run supervisor.
+- `ngwi-simulator` is a Java 21 Spring Boot application bound to `127.0.0.1:8080`. It exposes the local scripts and runs API alongside the status-only `GET /actuator/health` endpoint. It includes the local script registry and in-process Docker run supervisor.
 - `ngwi-worker` is a standalone Java 21 module that depends on the shared bank script API. It receives one private request, verifies and loads the pinned script bundle, runs the script, and sends a structured result after closing worker-owned resources. A small container relay launches the worker and forwards its result.
 - `hintsdk` is the scaffold for future Java hint and diagnostic contracts.
 - `bank-scripts/bank-script-api` defines the `BankScript` interface, validated configuration, immutable banking snapshots, and structured failures. It has no production dependencies.
@@ -38,6 +38,23 @@ Use `ExecutionJson` to decode execution requests and outcomes. It rejects wrong 
 
 Diagnostics copy typed fields and unique cleanup labels. Exception objects, messages, causes, and traces are excluded. The log representations omit snapshots, account details, selectors, and page paths. Selector and path checks validate syntax only and cannot guarantee that a string is free of sensitive values. Publish only trusted diagnostic values. Selectors can use ID and class forms, including tag-qualified forms, and V1 scoped child forms.
 
+## NGWI REST API
+
+`GET /api/v1/scripts` returns a JSON array sorted by bank ID and script version. Each entry includes `bankId`, `scriptVersion`, `artifactRevision`, `artifactDigest`, and `isDefault`. The registry builds this projection from one validated catalog read. Implementation class names and bundle paths stay internal.
+
+`POST /api/v1/runs` accepts UTF-8 `application/json` up to 4096 bytes. The body contains `bankId` and optionally `scriptVersion`. Omission or `null` selects the catalog default. Query parameters are rejected. The API uses the existing strict execution decoder. For an admitted request, it returns the existing `RunOutcome` synchronously after execution and cleanup handling.
+
+- `200` for `SUCCESS` or `SCRIPT_FAILURE`. Clients read the outcome's `status` to distinguish them.
+- `400` for an invalid request, including unsupported media types and charsets.
+- `404` for an unknown bank or script version.
+- `502` for a worker or infrastructure failure.
+- `503` when admission is full or the supervisor, catalog, or execution configuration is unavailable.
+- `504` when execution times out.
+
+Invalid, unknown, or unavailable requests carry a fixed error code.
+
+The API accepts loopback peers with a loopback Host header and ignores forwarded headers. Every API response uses `Cache-Control: no-store`. Execution credentials, bank URLs, and browser timeouts come from trusted server configuration selected by the resolved bank ID. The request can only select a published registration. The Docker CLI has an explicit endpoint and does not inherit the simulator environment. The simulator remains health-checkable when API configuration is absent. See the [Docker worker guide](../infrastructure/ngwi-worker/README.md) for API configuration.
+
 ## Component 4 scope
 
 Each admitted run gets one Linux ARM64 Docker container and one fresh Java 21 worker JVM. The in-process `RunSupervisor` rejects excess work without queuing and starts one monotonic deadline at admission. The deadline includes catalog resolution, setup, attached I/O, script execution, exit, and normal cleanup. Deadline expiry yields a payload-free `TIMEOUT`. Cleanup uses one bounded budget from the start of teardown. Normal cleanup is also capped by the execution deadline, and any continuation uses only the time left in the original cleanup budget. File operations use the local filesystem and are checked against the deadline when they return.
@@ -50,7 +67,7 @@ Cleanup stops the container, escalates to kill when required, verifies the stopp
 
 Docker's `OOMKilled` state on the verified container yields `WORKER_RESOURCE_EXHAUSTED` after cleanup, even if the worker sent a result frame. An overall deadline takes precedence as `TIMEOUT`. When the supervisor cannot verify cleanup, it reports cleanup failure within the execution budget and retains the admission slot for recovery. CPU throttling still counts against the same wall-clock deadline. Other exhaustion failures use the existing sanitized worker failure codes when Docker supplies no specific cause.
 
-Orderly shutdown stops admission, interrupts active runs, and gives cleanup a bounded grace period. The exclusive journal lease remains held while an active cleanup or recovery operation is still in progress. Deployment assumes a locally managed Docker engine, an operator-controlled image, network and journal, and trusted bank script bundles. The Docker socket stays on the simulator host. The Spring Boot HTTP surface consists of health only.
+Orderly shutdown stops admission, interrupts active runs, and gives cleanup a bounded grace period. The exclusive journal lease remains held while an active cleanup or recovery operation is still in progress. Deployment assumes a locally managed Docker engine, an operator-controlled image, network and journal, and trusted bank script bundles. The Docker socket stays on the simulator host.
 
 The worker image pins Linux ARM64 Playwright Chromium and Java 21. Docker starts UID/GID 1001 with all outer capabilities dropped, no new privileges, a private PID namespace, private IPC, private shared memory, a dedicated Docker bridge network, a read-only root filesystem, and a bounded executable tmpfs for staging. The worker has a read-only bundle mount. It has no Docker socket, host namespaces, privileged mode, or raw log driver. Chromium uses its own user namespace and renderer seccomp filters. The pinned Playwright seccomp profile adds an ARM64-only allowance for `chroot`. The kernel continues to require `CAP_SYS_CHROOT` in the calling namespace and the outer worker lacks that capability. Seccomp cannot inspect the pathname argument. See [worker image setup](../infrastructure/ngwi-worker/README.md).
 
@@ -83,7 +100,7 @@ Staging is limited to 256 MiB per JAR and 384 MiB across all runtime JARs in one
 
 The verifier returns an immutable ordered classpath of staged, read-only JARs. The loader uses those staged files only and retains the verified bundle for the class loader's lifetime. Changes to the published bundle after verification do not affect the staged bytes. The staging parent lives in the per-run container tmpfs. Docker removes it if the worker is terminated. Artifact publication assumes trusted operators and worker code.
 
-The registry checks only the catalog digest format and bundle path. The worker verifies the pinned bundle before execution. The in-process supervisor wires the registry to the worker. No execution endpoint is exposed.
+The registry checks only the catalog digest format and bundle path. The worker verifies the pinned bundle before execution. The REST API uses the registry and supervisor directly.
 
 ### Dynamic script loading
 

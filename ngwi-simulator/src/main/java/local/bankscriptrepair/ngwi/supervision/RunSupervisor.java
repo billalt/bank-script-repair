@@ -17,6 +17,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,7 +39,7 @@ import local.bankscriptrepair.ngwi.worker.protocol.WorkerResult;
 import static local.bankscriptrepair.ngwi.execution.InfrastructureFailureCode.*;
 import static local.bankscriptrepair.ngwi.supervision.RunJournal.Phase.REMOVING;
 
-/** In-process execution entry point. The application exposes no execution endpoint. */
+/** In-process entry point for synchronous worker execution. */
 public final class RunSupervisor implements AutoCloseable {
     public static final int DEFAULT_CAPACITY = 2;
     private static final Logger LOG = LoggerFactory.getLogger(RunSupervisor.class);
@@ -136,6 +137,12 @@ public final class RunSupervisor implements AutoCloseable {
 
     /** Empty indicates that admission is closed or all capacity is reserved. */
     public Optional<RunOutcome> run(RunRequest request, BankScriptConfig config) {
+        Objects.requireNonNull(config);
+        return runUsing(request, registration -> config);
+    }
+
+    /** Resolves trusted bank settings only after admission has pinned a registration. */
+    public Optional<RunOutcome> runUsing(RunRequest request, Function<ScriptRegistration, BankScriptConfig> config) {
         Objects.requireNonNull(request);
         Objects.requireNonNull(config);
         UUID run = UUID.randomUUID();
@@ -150,7 +157,7 @@ public final class RunSupervisor implements AutoCloseable {
         }
         try {
             ScriptRegistration registration = registry.resolve(request.bankId(), request.scriptVersion());
-            return Optional.of(execute(run, registration, config, deadline));
+            return Optional.of(execute(run, registration, Objects.requireNonNull(config.apply(registration)), deadline));
         } finally {
             synchronized (gate) {
                 active.remove(run);

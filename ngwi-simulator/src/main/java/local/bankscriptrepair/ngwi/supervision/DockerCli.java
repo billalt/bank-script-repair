@@ -157,8 +157,8 @@ final class DockerCli implements DockerEngine {
         var command = new ArrayList<>(List.of(executable.toString(), "--config", clientConfig.toString(), "--host", endpoint));
         command.addAll(Arrays.asList(arguments));
         var builder = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD);
-        builder.environment().remove("DOCKER_CONTEXT");
-        builder.environment().remove("DOCKER_HOST");
+        // The endpoint and client config are explicit. Keep server-side secrets out of the CLI environment.
+        builder.environment().clear();
         var process = builder.start();
         var reader = new FutureTask<>(() -> {
             try (var stream = process.getInputStream()) {

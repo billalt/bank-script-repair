@@ -5,10 +5,17 @@
 - **Component 1 · Project scaffold — complete.** Monorepo structure and local tooling established.
 - **Component 2 · Mock Bank — complete.** Synthetic fixtures, signed sessions, two layouts, and runtime layout switching.
 - **Component 3 · Java Bank Script — complete.** Shared API, Playwright login and extraction, standalone CLI, structured failures, and end-to-end tests.
-- **Component 4 · NGWI Simulator — in progress.** The Spring Boot health endpoint, versioned script registry, strict execution models, isolated Java worker, Docker process supervisor, concurrency control, and container resource limits are complete through Step 4.8.
+- **Component 4 · NGWI Simulator — in progress.** The Spring Boot health endpoint, versioned script registry, strict execution models, isolated Java worker, Docker process supervisor, concurrency control, container resource limits, and REST API are complete through Step 4.9.
 - **Later work.** Hint SDK diagnostics, snapshot capture and storage, the LangGraph repair workflow, and the dashboard.
 
-## Approved checkpoint · Step 4.8
+## Approved checkpoint · Step 4.9
+
+- `GET /api/v1/scripts` lists public catalog metadata. `POST /api/v1/runs` accepts only `bankId` and optional `scriptVersion` as strict UTF-8 JSON. Execution is synchronous and uses the existing admission gate and Docker supervisor. The health endpoint remains available without API configuration.
+- The final review corrected the run response mapping to `200` for success or script failure, `400` for invalid input, `404` for an unknown bank or version, `502` for worker or infrastructure failure, `503` for exhausted capacity or unavailable execution, and `504` for timeout. Regression coverage includes forwarded-header spoofing and readmission after verified cleanup.
+- The API requires loopback clients and Host headers, returns sanitized errors and `Cache-Control: no-store`, and resolves credentials from server configuration. The Docker CLI runs without the simulator's environment.
+- The focused gate passed **103 Java tests and four Docker integration tests**. The clean regression passed **369 Java unit tests, 71 Java integration tests, and 71 Mock Bank Python tests**, with no failures or skips. Docker daemon restart and host power-loss recovery remain untested.
+
+## Completed checkpoint · Step 4.8
 
 - Admission defaults to two concurrent runs and rejects excess requests immediately. Each container defaults to 1536 MiB RAM with no additional swap, two CPUs, 256 PIDs, and 128 MiB of private shared memory. The limits are configurable and validated before container creation.
 - Docker-confirmed OOM returns `WORKER_RESOURCE_EXHAUSTED` when cleanup is verified. Capacity remains reserved while cleanup is uncertain. Other exhaustion failures use the existing failure or timeout outcomes when Docker supplies no specific cause.
@@ -30,4 +37,4 @@
 
 ## Next step
 
-**Step 4.9** awaits approval to start.
+**Step 4.10** awaits approval to start.
