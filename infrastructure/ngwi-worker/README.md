@@ -46,7 +46,7 @@ The seccomp file is the Playwright v1.65.1 profile with an ARM64-only `chroot` e
 
 ## Docker acceptance tests
 
-Use a verified Mock Bank V1 bundle including its Playwright runtime JARs. Serve the synthetic Mock Bank over HTTPS at a URL reachable from the configured Docker network. If it uses a test CA, build a test-only image derived from the worker image that trusts the public test CA through `NODE_EXTRA_CA_CERTS`. Do not copy any signing keys into the image. Leave a renderer observation window during the initial GET to `/login` so the sandbox test can inspect its kernel status.
+Use a verified Mock Bank V1 bundle including its Playwright runtime JARs. Serve a dedicated synthetic Mock Bank instance over HTTPS at a URL reachable from the configured Docker network. The tests switch that same instance to layout V2 and restore V1 through its loopback-only admin endpoint. If it uses a test CA, build a test-only image derived from the worker image that trusts the public test CA through `NODE_EXTRA_CA_CERTS`. Set `NGWI_DOCKER_IT_BANK_CA` to the public CA certificate for the Java admin client when the loopback HTTPS endpoint uses that CA. Do not copy any signing keys into the image. Leave a renderer observation window during the initial GET to `/login` so the sandbox test can inspect its kernel status.
 
 Run the acceptance profile with the paths and settings for your test deployment.
 
@@ -58,5 +58,6 @@ export NGWI_DOCKER_IT_NETWORK=ngwi-worker
 export NGWI_DOCKER_IT_IMAGE="$(cat ngwi-worker/target/docker/image.id)"
 export NGWI_DOCKER_IT_BUNDLE=/absolute/path/to/published/mock-bank-bundle
 export NGWI_DOCKER_IT_BANK_URL=https://mock-bank.example.test:8081
+export NGWI_DOCKER_IT_BANK_ADMIN_URL=https://127.0.0.1:8081
 ./mvnw -pl ngwi-simulator -am -Pdocker-it verify
 ```

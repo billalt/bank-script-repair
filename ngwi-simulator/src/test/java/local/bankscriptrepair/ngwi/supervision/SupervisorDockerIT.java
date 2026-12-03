@@ -9,9 +9,12 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Currency;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -22,73 +25,117 @@ import java.util.concurrent.TimeUnit;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
+
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
 
-import local.bankscriptrepair.bankscript.api.BankScriptConfig;
+import local.bankscriptrepair.bankscript.api.BankOperation;
+import local.bankscriptrepair.bankscript.api.FailureReason;
 import local.bankscriptrepair.ngwi.NgwiSimulatorApplication;
 import local.bankscriptrepair.ngwi.execution.ExecutionJson;
-import local.bankscriptrepair.ngwi.execution.RunRequest;
+import local.bankscriptrepair.ngwi.execution.RunOutcome;
 import local.bankscriptrepair.ngwi.execution.RunStatus;
 import local.bankscriptrepair.ngwi.registry.BankScriptRegistry;
 
+import static local.bankscriptrepair.ngwi.execution.InfrastructureFailureCode.ARTIFACT_VERIFICATION_FAILED;
 import static local.bankscriptrepair.ngwi.execution.InfrastructureFailureCode.WORKER_RESOURCE_EXHAUSTED;
 import static org.junit.jupiter.api.Assertions.*;
 
 @EnabledIfEnvironmentVariable(named = "NGWI_DOCKER_IT_IMAGE", matches = "sha256:[0-9a-f]{64}")
 class SupervisorDockerIT {
+    private static final String BANK_USER = "demo_user";
+    private static final String BANK_PASSWORD = "demo_password";
+    private static final String RUN_REQUEST = "{\"bankId\":\"mock-bank\"}";
+    private static final String V1_SCRIPT = "local.bankscriptrepair.mockbank.v1.MockBankV1Script";
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(50);
     @TempDir Path temporary;
     private RunSupervisor.Configuration settings;
+    private Path bankBundle;
     private BankScriptRegistry registry;
 
     @BeforeEach void setup() throws Exception {
-        Path bundle = Path.of(required("NGWI_DOCKER_IT_BUNDLE")).toRealPath();
-        registry = registryFor(bundle, "local.bankscriptrepair.mockbank.v1.MockBankV1Script");
+        bankBundle = Path.of(required("NGWI_DOCKER_IT_BUNDLE")).toRealPath();
+        registry = registryFor(bankBundle, V1_SCRIPT);
         settings = new RunSupervisor.Configuration(Path.of(required("NGWI_DOCKER_IT_CLI")),
                 Path.of(required("NGWI_DOCKER_IT_SOCKET")), Path.of(required("NGWI_DOCKER_IT_SECCOMP")),
                 required("NGWI_DOCKER_IT_NETWORK"), required("NGWI_DOCKER_IT_IMAGE"), temporary.resolve("journal"),
                 Duration.ofSeconds(35), Duration.ofSeconds(8));
     }
 
-    @Test void servesCatalogAndExecutesViaRestUsingConfiguredDocker() throws Exception {
-        try (var app = new SpringApplicationBuilder(NgwiSimulatorApplication.class).properties(Map.ofEntries(
+    @AfterEach void removeLeftoverTestContainers() throws Exception {
+        Path scopeFile = temporary.resolve("journal/scope");
+        if (Files.isRegularFile(scopeFile)) {
+            var leftovers = scopeContainers(scope());
+            for (String id : leftovers) {
+                assertTrue(id.matches("[0-9a-f]{64}"));
+                command("container", "rm", "--force", "--volumes", id);
+            }
+            assertTrue(leftovers.isEmpty(), "Test scope leaked containers");
+        }
+    }
+
+    private ConfigurableApplicationContext startApi(Path artifactRoot, RunSupervisor.Configuration config) {
+        return new SpringApplicationBuilder(NgwiSimulatorApplication.class).properties(Map.ofEntries(
                 Map.entry("ngwi.catalog-path", temporary.resolve("catalog.json").toString()),
-                Map.entry("ngwi.artifact-root", Path.of(required("NGWI_DOCKER_IT_BUNDLE")).toRealPath().getParent().toString()),
-                Map.entry("ngwi.runtime.docker-executable", settings.dockerExecutable().toString()),
-                Map.entry("ngwi.runtime.docker-socket", settings.dockerSocket().toString()),
-                Map.entry("ngwi.runtime.seccomp-profile", settings.seccompProfile().toString()),
-                Map.entry("ngwi.runtime.network", settings.network()),
-                Map.entry("ngwi.runtime.image-id", settings.imageId()),
-                Map.entry("ngwi.runtime.journal-directory", settings.journalDirectory().toString()),
+                Map.entry("ngwi.artifact-root", artifactRoot.toString()),
+                Map.entry("ngwi.runtime.docker-executable", config.dockerExecutable().toString()),
+                Map.entry("ngwi.runtime.docker-socket", config.dockerSocket().toString()),
+                Map.entry("ngwi.runtime.seccomp-profile", config.seccompProfile().toString()),
+                Map.entry("ngwi.runtime.network", config.network()),
+                Map.entry("ngwi.runtime.image-id", config.imageId()),
+                Map.entry("ngwi.runtime.journal-directory", config.journalDirectory().toString()),
+                Map.entry("ngwi.runtime.capacity", config.capacity()),
+                Map.entry("ngwi.runtime.execution-timeout", config.executionTimeout().toString()),
+                Map.entry("ngwi.runtime.cleanup-timeout", config.cleanupTimeout().toString()),
+                Map.entry("ngwi.runtime.resources.memory-mi-b", config.resources().memoryMiB()),
+                Map.entry("ngwi.runtime.resources.cpus", config.resources().cpus()),
+                Map.entry("ngwi.runtime.resources.pids", config.resources().pids()),
+                Map.entry("ngwi.runtime.resources.shared-memory-mi-b", config.resources().sharedMemoryMiB()),
                 Map.entry("ngwi.banks.mock-bank.base-uri", required("NGWI_DOCKER_IT_BANK_URL")),
-                Map.entry("ngwi.banks.mock-bank.username", "demo_user"),
-                Map.entry("ngwi.banks.mock-bank.password", "demo_password"),
+                Map.entry("ngwi.banks.mock-bank.username", BANK_USER),
+                Map.entry("ngwi.banks.mock-bank.password", BANK_PASSWORD),
                 Map.entry("ngwi.banks.mock-bank.launch-timeout", "15s"),
                 Map.entry("ngwi.banks.mock-bank.navigation-timeout", "15s"),
                 Map.entry("ngwi.banks.mock-bank.selector-timeout", "5s"))).run("--server.port=0");
-             var client = HttpClient.newHttpClient()) {
-            int port = ((WebServerApplicationContext) app).getWebServer().getPort();
-            var base = URI.create("http://127.0.0.1:" + port + "/api/v1/");
-            var scripts = client.send(HttpRequest.newBuilder(base.resolve("scripts")).GET().build(),
-                    HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, scripts.statusCode(), scripts::body);
-            assertTrue(scripts.body().contains("\"scriptVersion\":\"v1\""));
+    }
 
-            var response = client.send(HttpRequest.newBuilder(base.resolve("runs"))
-                    .header("Content-Type", "application/json").timeout(Duration.ofSeconds(45))
-                    .POST(HttpRequest.BodyPublishers.ofString("{\"bankId\":\"mock-bank\"}")).build(),
-                    HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, response.statusCode(), response::body);
-            assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
-            var outcome = ExecutionJson.decodeOutcome(response.body());
-            assertEquals(RunStatus.SUCCESS, outcome.status());
-            assertEquals(2, outcome.snapshot().accounts().size());
-            String scope = Files.readString(settings.journalDirectory().resolve("scope")).strip();
-            assertTrue(scopeContainers(scope).isEmpty());
+    @Test void runsV1ThenReportsV2LoginFailureAndRecoversAfterRestoringV1() throws Exception {
+        try (var app = startApi(bankBundle.getParent(), settings);
+             var client = HttpClient.newHttpClient();
+             var admin = adminClient()) {
+            URI base = apiBase(app);
+            try {
+                setLayout(admin, "v1");
+                var scripts = client.send(HttpRequest.newBuilder(base.resolve("scripts")).timeout(REQUEST_TIMEOUT)
+                        .GET().build(), HttpResponse.BodyHandlers.ofString());
+                assertResponse(scripts, 200);
+                assertTrue(scripts.body().contains("\"scriptVersion\":\"v1\""));
+                var override = client.send(runRequest(base, "{\"bankId\":\"mock-bank\",\"password\":\""
+                        + BANK_PASSWORD + "\"}", REQUEST_TIMEOUT), HttpResponse.BodyHandlers.ofString());
+                assertResponse(override, 400);
+                assertTrue(scopeContainers(scope()).isEmpty());
+
+                assertSnapshot(run(client, base, 200));
+                assertTrue(scopeContainers(scope()).isEmpty());
+                setLayout(admin, "v2");
+                RunOutcome failure = run(client, base, 200);
+                assertEquals(RunStatus.SCRIPT_FAILURE, failure.status());
+                assertEquals(BankOperation.LOGIN, failure.scriptFailure().operation());
+                assertEquals(FailureReason.SELECTOR_MISMATCH, failure.scriptFailure().failureReason());
+                assertTrue(scopeContainers(scope()).isEmpty());
+            } finally {
+                setLayout(admin, "v1");
+            }
+            assertSnapshot(run(client, base, 200));
+            assertTrue(scopeContainers(scope()).isEmpty());
         }
     }
 
@@ -104,22 +151,20 @@ class SupervisorDockerIT {
     }
 
     @Test void concurrentSandboxedWorkersReturnSnapshotsAndRemoveTheirContainers() throws Exception {
-        var config = new BankScriptConfig(URI.create(required("NGWI_DOCKER_IT_BANK_URL")), "demo_user",
-                "demo_password", Duration.ofSeconds(15), Duration.ofSeconds(15), Duration.ofSeconds(5));
-        try (var supervisor = new RunSupervisor(registry, settings)) {
-            var first = runAsync(() -> supervisor.run(new RunRequest("mock-bank", null), config).orElseThrow());
-            var second = runAsync(() -> supervisor.run(new RunRequest("mock-bank", "v1"), config).orElseThrow());
-            String scope = Files.readString(settings.journalDirectory().resolve("scope")).strip();
+        try (var app = startApi(bankBundle.getParent(), settings);
+             var client = HttpClient.newHttpClient()) {
+            URI base = apiBase(app);
+            var first = client.sendAsync(runRequest(base, RUN_REQUEST, REQUEST_TIMEOUT), HttpResponse.BodyHandlers.ofString());
+            var second = client.sendAsync(runRequest(base, "{\"bankId\":\"mock-bank\",\"scriptVersion\":\"v1\"}",
+                    REQUEST_TIMEOUT), HttpResponse.BodyHandlers.ofString());
+            String scope = scope();
             List<String> containers = await(() -> {
                 var observed = scopeContainers(scope);
                 return observed.size() == 2 ? observed : null;
             });
-            assertTimeoutPreemptively(Duration.ofSeconds(1), () ->
-                    assertTrue(supervisor.run(new RunRequest("mock-bank", null), config).isEmpty()));
             for (String id : containers) {
                 String inspect = command("container", "inspect", id);
-                assertFalse(inspect.contains(config.password()));
-                assertFalse(inspect.contains(config.username()));
+                assertNoCredentials(inspect);
                 assertEquals("1001:1001 private none false", command("container", "inspect", "--format",
                         "{{.Config.User}} {{.HostConfig.IpcMode}} {{.HostConfig.LogConfig.Type}} {{.HostConfig.Privileged}}", id));
                 assertEquals("1610612736 1610612736 2000000000 256 134217728",
@@ -127,44 +172,99 @@ class SupervisorDockerIT {
                                 + "{{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}} {{.HostConfig.ShmSize}}", id));
                 await(() -> sandboxed(id) ? Boolean.TRUE : null);
             }
-            var a = first.get(35, TimeUnit.SECONDS);
-            var b = second.get(35, TimeUnit.SECONDS);
-            for (var outcome : List.of(a, b)) {
-                assertEquals(RunStatus.SUCCESS, outcome.status(), () -> outcome.toString());
-                assertEquals(2, outcome.snapshot().accounts().size());
-                assertEquals(10, outcome.snapshot().accounts().stream().mapToInt(account -> account.transactions().size()).sum());
-            }
+            var a = outcome(first.get(45, TimeUnit.SECONDS), 200);
+            var b = outcome(second.get(45, TimeUnit.SECONDS), 200);
+            assertSnapshot(a);
+            assertSnapshot(b);
             assertNotEquals(a.runId(), b.runId());
+            assertTrue(scopeContainers(scope).isEmpty());
+            assertSnapshot(run(client, base, 200));
             assertTrue(scopeContainers(scope).isEmpty());
         }
     }
 
     @Test void dockerOomReturnsResourceFailureAndRemovesTheContainer() throws Exception {
-        Path bundle = Files.createDirectory(temporary.resolve("oom-bundle"));
-        String implementation = MemoryExhaustionScript.class.getName();
+        Path bundle = fixtureBundle(MemoryExhaustionScript.class);
+        var limited = new RunSupervisor.Configuration(settings.dockerExecutable(), settings.dockerSocket(),
+                settings.seccompProfile(), settings.network(), settings.imageId(), settings.journalDirectory(),
+                1, settings.executionTimeout(), settings.cleanupTimeout(),
+                new RunSupervisor.ResourceLimits(192, new BigDecimal("1.5"), 96, 32));
+        try (var app = startApi(bundle.getParent(), limited);
+             var client = HttpClient.newHttpClient()) {
+            var result = run(client, apiBase(app), 502);
+            assertEquals(RunStatus.INFRASTRUCTURE_FAILURE, result.status());
+            assertEquals(WORKER_RESOURCE_EXHAUSTED, result.infrastructureFailure(), result::toString);
+            assertTrue(scopeContainers(scope()).isEmpty());
+        }
+    }
+
+    @Test void workerRejectsTamperedArtifactAndRestReturnsBadGateway() throws Exception {
+        Path bundle = fixtureBundle(DeadlineScript.class);
+        Files.writeString(bundle.resolve("fixture.jar"), "tampered after publication");
+        try (var app = startApi(bundle.getParent(), settings);
+             var client = HttpClient.newHttpClient()) {
+            var result = run(client, apiBase(app), 502);
+            assertEquals(RunStatus.INFRASTRUCTURE_FAILURE, result.status());
+            assertEquals(ARTIFACT_VERIFICATION_FAILED, result.infrastructureFailure());
+            assertTrue(scopeContainers(scope()).isEmpty());
+        }
+    }
+
+    @Test void concurrentDeadlinesRejectExcessRequestsAndReopenAdmissionAfterCleanup() throws Exception {
+        Path bundle = fixtureBundle(DeadlineScript.class);
+        var limited = new RunSupervisor.Configuration(settings.dockerExecutable(), settings.dockerSocket(),
+                settings.seccompProfile(), settings.network(), settings.imageId(), settings.journalDirectory(),
+                2, Duration.ofSeconds(15), settings.cleanupTimeout());
+        try (var app = startApi(bundle.getParent(), limited);
+             var client = HttpClient.newHttpClient()) {
+            URI base = apiBase(app);
+            String scope = scope();
+            var request = runRequest(base, RUN_REQUEST, REQUEST_TIMEOUT);
+            var first = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+            var second = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+            await(() -> {
+                var ids = scopeContainers(scope);
+                if (ids.size() != 2) return null;
+                for (String id : ids) {
+                    if (unchecked("exec", id, "test", "-f", DeadlineScript.READY_FILE).exit() != 0) return null;
+                }
+                return ids;
+            });
+            var rejected = client.send(runRequest(base, RUN_REQUEST, Duration.ofSeconds(1)),
+                    HttpResponse.BodyHandlers.ofString());
+            assertResponse(rejected, 503);
+            assertEquals("{\"code\":\"CAPACITY_UNAVAILABLE\"}", rejected.body());
+            assertFalse(first.isDone());
+            assertFalse(second.isDone());
+
+            var a = outcome(first.get(25, TimeUnit.SECONDS), 504);
+            var b = outcome(second.get(25, TimeUnit.SECONDS), 504);
+            assertEquals(RunStatus.TIMEOUT, a.status());
+            assertEquals(RunStatus.TIMEOUT, b.status());
+            assertNotEquals(a.runId(), b.runId());
+            assertTrue(scopeContainers(scope).isEmpty());
+            // Admission precedes registry resolution, so 404 proves a slot became available again.
+            var next = client.send(runRequest(base, "{\"bankId\":\"unknown\"}", REQUEST_TIMEOUT),
+                    HttpResponse.BodyHandlers.ofString());
+            assertResponse(next, 404);
+        }
+    }
+
+    private Path fixtureBundle(Class<?> script) throws Exception {
+        Path bundle = Files.createDirectory(temporary.resolve("fixture"));
+        String implementation = script.getName();
         String classFile = implementation.replace('.', '/') + ".class";
-        Path jar = bundle.resolve("pressure.jar");
+        Path jar = bundle.resolve("fixture.jar");
         try (var archive = new JarOutputStream(Files.newOutputStream(jar));
-             var contents = MemoryExhaustionScript.class.getResourceAsStream("/" + classFile)) {
+             var contents = script.getResourceAsStream("/" + classFile)) {
             archive.putNextEntry(new JarEntry(classFile));
             contents.transferTo(archive);
             archive.closeEntry();
         }
         String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(jar)));
-        Files.writeString(bundle.resolve("bundle.sha256"), digest + "  pressure.jar\n");
-        var config = new BankScriptConfig(URI.create("https://example.test"), "synthetic-user", "synthetic-password",
-                Duration.ofSeconds(1), Duration.ofSeconds(1), Duration.ofSeconds(1));
-        var limited = new RunSupervisor.Configuration(settings.dockerExecutable(), settings.dockerSocket(),
-                settings.seccompProfile(), settings.network(), settings.imageId(), settings.journalDirectory(),
-                1, settings.executionTimeout(), settings.cleanupTimeout(),
-                new RunSupervisor.ResourceLimits(192, new BigDecimal("1.5"), 96, 32));
-        try (var supervisor = new RunSupervisor(registryFor(bundle, implementation), limited)) {
-            var result = supervisor.run(new RunRequest("mock-bank", null), config).orElseThrow();
-            assertEquals(WORKER_RESOURCE_EXHAUSTED, result.infrastructureFailure(), result::toString);
-            assertNull(result.snapshot());
-            String scope = Files.readString(limited.journalDirectory().resolve("scope")).strip();
-            assertTrue(scopeContainers(scope).isEmpty());
-        }
+        Files.writeString(bundle.resolve("bundle.sha256"), digest + "  fixture.jar\n");
+        registryFor(bundle, implementation);
+        return bundle;
     }
 
     @Test void recoveryRemovesDetachedTermResistantDescendantsAndPreservesUnrelatedContainer() throws Exception {
@@ -219,6 +319,79 @@ class SupervisorDockerIT {
             }
             unchecked("container", "rm", "--force", unrelated);
         }
+    }
+
+    private static HttpClient adminClient() throws Exception {
+        var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5));
+        String ca = System.getenv("NGWI_DOCKER_IT_BANK_CA");
+        if (ca != null) {
+            var store = KeyStore.getInstance(KeyStore.getDefaultType());
+            store.load(null, null);
+            try (var input = Files.newInputStream(Path.of(ca))) {
+                store.setCertificateEntry("mock-bank", CertificateFactory.getInstance("X.509").generateCertificate(input));
+            }
+            var trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            trust.init(store);
+            var tls = SSLContext.getInstance("TLS");
+            tls.init(null, trust.getTrustManagers(), null);
+            client.sslContext(tls);
+        }
+        return client.build();
+    }
+
+    private static void setLayout(HttpClient client, String version) throws Exception {
+        URI admin = URI.create(required("NGWI_DOCKER_IT_BANK_ADMIN_URL"));
+        assertTrue(List.of("localhost", "127.0.0.1", "[::1]").contains(admin.getHost()),
+                "Mock Bank layout administration must be on loopback");
+        String body = "{\"version\":\"" + version + "\"}";
+        var request = HttpRequest.newBuilder(admin.resolve("/admin/layout")).timeout(Duration.ofSeconds(5))
+                .header("Content-Type", "application/json").PUT(HttpRequest.BodyPublishers.ofString(body)).build();
+        var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        assertResponse(response, 200);
+        assertEquals(body, response.body());
+    }
+
+    private static URI apiBase(ConfigurableApplicationContext app) {
+        int port = ((WebServerApplicationContext) app).getWebServer().getPort();
+        return URI.create("http://127.0.0.1:" + port + "/api/v1/");
+    }
+
+    private static HttpRequest runRequest(URI base, String body, Duration timeout) {
+        return HttpRequest.newBuilder(base.resolve("runs")).header("Content-Type", "application/json").timeout(timeout)
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+    }
+
+    private static RunOutcome run(HttpClient client, URI base, int status) throws Exception {
+        return outcome(client.send(runRequest(base, RUN_REQUEST, REQUEST_TIMEOUT), HttpResponse.BodyHandlers.ofString()),
+                status);
+    }
+
+    private static RunOutcome outcome(HttpResponse<String> response, int status) {
+        assertResponse(response, status);
+        return ExecutionJson.decodeOutcome(response.body());
+    }
+
+    private static void assertResponse(HttpResponse<String> response, int status) {
+        assertNoCredentials(response.body());
+        assertEquals(status, response.statusCode(), response::body);
+        assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
+    }
+
+    private static void assertNoCredentials(String text) {
+        assertFalse(text.contains(BANK_USER) || text.contains(BANK_PASSWORD), "Synthetic credentials were exposed");
+    }
+
+    private static void assertSnapshot(RunOutcome outcome) {
+        assertEquals(RunStatus.SUCCESS, outcome.status(), outcome::toString);
+        var snapshot = outcome.snapshot();
+        assertEquals(new BigDecimal("32950.50"), snapshot.totalBalance());
+        assertEquals(Currency.getInstance("USD"), snapshot.currency());
+        assertEquals(2, snapshot.accounts().size());
+        assertEquals(10, snapshot.accounts().stream().mapToInt(account -> account.transactions().size()).sum());
+    }
+
+    private String scope() throws IOException {
+        return UUID.fromString(Files.readString(settings.journalDirectory().resolve("scope")).strip()).toString();
     }
 
     private List<String> scopeContainers(String scope) throws Exception {
