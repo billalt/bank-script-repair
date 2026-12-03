@@ -5,10 +5,16 @@
 - **Component 1 · Project scaffold — complete.** Monorepo structure and local tooling established.
 - **Component 2 · Mock Bank — complete.** Synthetic fixtures, signed sessions, two layouts, and runtime layout switching.
 - **Component 3 · Java Bank Script — complete.** Shared API, Playwright login and extraction, standalone CLI, structured failures, and end-to-end tests.
-- **Component 4 · NGWI Simulator — in progress.** The Spring Boot health endpoint, versioned script registry, strict execution models, isolated Java worker, and Docker process supervisor are complete through Step 4.7.
+- **Component 4 · NGWI Simulator — in progress.** The Spring Boot health endpoint, versioned script registry, strict execution models, isolated Java worker, Docker process supervisor, concurrency control, and container resource limits are complete through Step 4.8.
 - **Later work.** Hint SDK diagnostics, snapshot capture and storage, the LangGraph repair workflow, and the dashboard.
 
-## Approved checkpoint · Step 4.7
+## Approved checkpoint · Step 4.8
+
+- Admission defaults to two concurrent runs and rejects excess requests immediately. Each container defaults to 1536 MiB RAM with no additional swap, two CPUs, 256 PIDs, and 128 MiB of private shared memory. The limits are configurable and validated before container creation.
+- Docker-confirmed OOM returns `WORKER_RESOURCE_EXHAUSTED` when cleanup is verified. Capacity remains reserved while cleanup is uncertain. Other exhaustion failures use the existing failure or timeout outcomes when Docker supplies no specific cause.
+- The final review passed 13 focused Java unit tests and three Docker integration tests. It also verified the default and custom memory, swap, CPU, PID, and shared-memory limits in the running Linux containers. The implementation regression passed **361 Java unit tests, 70 Java integration tests, and 71 Mock Bank Python tests**, with no failures or skips.
+
+## Completed checkpoint · Step 4.7
 
 - The supervisor runs one non-root Linux ARM64 container and one fresh Java 21 worker JVM per admitted run. It reuses pinned artifact verification and loading, the authenticated Unix-domain socket, and the worker protocol through a framed relay. The container uses private PID and IPC namespaces and keeps Chromium's renderer sandbox enabled. The HTTP surface remains health-only.
 - The supervisor persists launch intent before container creation and the full container ID before startup. It recovers late containers and abandoned runs by verified ownership and holds admission capacity until it confirms cleanup. A single monotonic deadline covers execution.
@@ -24,4 +30,4 @@
 
 ## Next step
 
-**Step 4.8** awaits approval to start.
+**Step 4.9** awaits approval to start.

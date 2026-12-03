@@ -24,7 +24,7 @@ interface DockerEngine {
 
     void remove(String id, Deadline deadline) throws IOException, InterruptedException, TimeoutException;
 
-    record Container(String id, String state) {
+    record Container(String id, String state, boolean oomKilled) {
         boolean stopped() {
             return "created".equals(state) || "exited".equals(state);
         }

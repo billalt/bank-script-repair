@@ -1,6 +1,7 @@
 package local.bankscriptrepair.ngwi.supervision;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -14,6 +15,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
+import local.bankscriptrepair.ngwi.supervision.RunSupervisor.ResourceLimits;
+
 final class DockerCli implements DockerEngine {
     private static final String LABEL = "local.ngwi.isolation.run";
     private static final int FRAME_LIMIT = 1024 * 1024 + Integer.BYTES;
@@ -23,8 +26,10 @@ final class DockerCli implements DockerEngine {
     private final Path seccomp;
     private final Path clientConfig;
     private final String network;
+    private final ResourceLimits resources;
 
-    DockerCli(Path executable, Path socket, Path seccomp, String network, Path clientConfig) {
+    DockerCli(Path executable, Path socket, Path seccomp, String network, Path clientConfig,
+              ResourceLimits resources) {
         this.executable = absolute(executable);
         this.endpoint = "unix://" + absolute(socket);
         this.seccomp = absolute(seccomp);
@@ -34,6 +39,7 @@ final class DockerCli implements DockerEngine {
             throw new IllegalArgumentException("Expected a dedicated Docker bridge network");
         }
         this.network = network;
+        this.resources = resources;
     }
 
     @Override
@@ -47,6 +53,13 @@ final class DockerCli implements DockerEngine {
 
     @Override
     public void verifyImage(String image, Deadline deadline) throws IOException, InterruptedException, TimeoutException {
+        String limitsFormat = "{{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsQuota}} {{.PidsLimit}} {{.NCPU}}";
+        String[] limits = text(deadline, "info", "--format", limitsFormat).strip().split(" ", -1);
+        if (limits.length != 5 || !"true".equals(limits[0]) || !"true".equals(limits[1])
+                || !"true".equals(limits[2]) || !"true".equals(limits[3]) || !limits[4].matches("[1-9][0-9]*")
+                || resources.cpus().compareTo(new BigDecimal(limits[4])) > 0) {
+            throw new IOException("Docker cannot enforce the configured worker limits");
+        }
         String format = "{{.Id}} {{.Os}}/{{.Architecture}}";
         if (!text(deadline, "image", "inspect", "--format", format, image).strip().equals(image + " linux/arm64")) {
             throw new IOException("Pinned worker image is unavailable for linux/arm64");
@@ -60,9 +73,12 @@ final class DockerCli implements DockerEngine {
     public String create(RunJournal.Entry entry, Path bundle, Deadline deadline)
             throws IOException, InterruptedException, TimeoutException {
         String mount = "type=bind,src=" + absolute(bundle) + ",dst=/bundle,readonly";
+        String memory = resources.memoryMiB() + "m";
         String id = text(deadline, "container", "create", "--name", entry.name(),
                 "--label", LABEL + "=" + entry.label(), "--platform", "linux/arm64", "--pull", "never",
-                "--interactive", "--user", "1001:1001", "--init", "--ipc", "private", "--shm-size", "128m",
+                "--interactive", "--user", "1001:1001", "--init", "--ipc", "private",
+                "--memory", memory, "--memory-swap", memory, "--cpus", resources.cpus().toPlainString(),
+                "--pids-limit", Integer.toString(resources.pids()), "--shm-size", resources.sharedMemoryMiB() + "m",
                 "--network", network, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "--security-opt", "seccomp=" + seccomp, "--log-driver", "none", "--restart", "no",
                 "--no-healthcheck", "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=768m,mode=1777",
@@ -91,14 +107,15 @@ final class DockerCli implements DockerEngine {
         String id = matches.getFirst();
         requireId(id);
         String format = "{{.Id}} {{.Name}} {{.Image}} {{index .Config.Labels \"" + LABEL
-                + "\"}} {{.State.Status}}";
+                + "\"}} {{.State.Status}} {{.State.OOMKilled}}";
         String[] fields = text(deadline, "container", "inspect", "--format", format, id).strip().split(" ", -1);
-        if (fields.length != 5 || !id.equals(fields[0]) || !("/" + entry.name()).equals(fields[1])
+        if (fields.length != 6 || !id.equals(fields[0]) || !("/" + entry.name()).equals(fields[1])
                 || !entry.image().equals(fields[2]) || !entry.label().equals(fields[3])
-                || (entry.containerId() != null && !entry.containerId().equals(id))) {
+                || (entry.containerId() != null && !entry.containerId().equals(id))
+                || (!"true".equals(fields[5]) && !"false".equals(fields[5]))) {
             throw new IOException("Container ownership verification failed");
         }
-        return Optional.of(new Container(id, fields[4]));
+        return Optional.of(new Container(id, fields[4], Boolean.parseBoolean(fields[5])));
     }
 
     private boolean listed(String filter, Deadline deadline) throws IOException, InterruptedException, TimeoutException {

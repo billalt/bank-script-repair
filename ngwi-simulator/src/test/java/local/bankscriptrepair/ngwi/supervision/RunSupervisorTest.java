@@ -3,6 +3,7 @@ package local.bankscriptrepair.ngwi.supervision;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -75,6 +76,49 @@ class RunSupervisorTest {
                     engine.stopDeadline.expires() - engine.stopDeadline.started());
             assertSame(engine.stopDeadline, engine.removeDeadline);
             assertEquals(0, records());
+        }
+    }
+
+    @Test void rejectsInvalidResourceLimits() {
+        var cpu = BigDecimal.valueOf(2);
+        assertThrows(IllegalArgumentException.class, () -> new RunSupervisor.ResourceLimits(5, cpu, 32, 1));
+        assertThrows(IllegalArgumentException.class, () -> new RunSupervisor.ResourceLimits(128, cpu, 0, 16));
+        assertThrows(IllegalArgumentException.class, () -> new RunSupervisor.ResourceLimits(128, cpu, 32, 0));
+        assertThrows(IllegalArgumentException.class, () -> new RunSupervisor.ResourceLimits(128, cpu, 32, 129));
+        assertThrows(IllegalArgumentException.class,
+                () -> new RunSupervisor.ResourceLimits(128, new BigDecimal("0.001"), 32, 16));
+        assertThrows(IllegalArgumentException.class,
+                () -> new RunSupervisor.ResourceLimits(128, new BigDecimal("1.000001"), 32, 16));
+        assertDoesNotThrow(() -> new RunSupervisor.ResourceLimits(128, new BigDecimal("1.000010"), 32, 16));
+        assertThrows(IllegalArgumentException.class, () -> new RunSupervisor.Configuration(null, null, null, null,
+                IMAGE, journal, 0, Duration.ofSeconds(5), Duration.ofSeconds(2)));
+    }
+
+    @Test void verifiedOomOverridesBothAttachFailureAndACompleteWorkerFrame() throws IOException {
+        engine.oomKilled = true;
+        try (var supervisor = supervisor(Duration.ofSeconds(5))) {
+            engine.failExchange = true;
+            var failedAttach = supervisor.run(REQUEST, CONFIG).orElseThrow();
+            assertEquals(WORKER_RESOURCE_EXHAUSTED, failedAttach.infrastructureFailure());
+            engine.failExchange = false;
+            var completeFrame = supervisor.run(REQUEST, CONFIG).orElseThrow();
+            assertEquals(WORKER_RESOURCE_EXHAUSTED, completeFrame.infrastructureFailure());
+            assertNull(completeFrame.snapshot());
+            assertEquals(0, records());
+        }
+    }
+
+    @Test void oomDoesNotReleaseAdmissionCapacityWhileRemovalIsUnverified() throws Exception {
+        engine.oomKilled = true;
+        engine.failExchange = true;
+        engine.failRemoval = true;
+        try (var supervisor = supervisor(Duration.ofSeconds(5))) {
+            assertEquals(PROCESS_CLEANUP_FAILED, supervisor.run(REQUEST, CONFIG).orElseThrow().infrastructureFailure());
+            assertEquals(1, records());
+            assertTrue(supervisor.run(REQUEST, CONFIG).isEmpty());
+            engine.failRemoval = false;
+            await(() -> engine.removed && records() == 0);
+            await(() -> supervisor.run(REQUEST, CONFIG).isPresent());
         }
     }
 
@@ -227,6 +271,8 @@ class RunSupervisorTest {
         private boolean ignoreStop;
         private boolean blockOnExchange;
         private boolean failExchange;
+        private boolean oomKilled;
+        private volatile boolean failRemoval;
         private boolean createLost;
         private boolean trailing;
         private boolean wrongRun;
@@ -260,7 +306,7 @@ class RunSupervisorTest {
         }
 
         @Override public Optional<Container> find(RunJournal.Entry entry, Deadline deadline) {
-            return Optional.ofNullable(state).map(value -> new Container(ID, value));
+            return Optional.ofNullable(state).map(value -> new Container(ID, value, oomKilled));
         }
 
         @Override public byte[] exchange(String id, byte[] frame, Deadline deadline)
@@ -301,10 +347,11 @@ class RunSupervisorTest {
             state = "exited";
         }
 
-        @Override public void remove(String id, Deadline deadline) {
+        @Override public void remove(String id, Deadline deadline) throws IOException {
             assertEquals(ID, id);
             removeDeadline = deadline;
-            assertTrue(new Container(id, state).stopped());
+            assertTrue(new Container(id, state, oomKilled).stopped());
+            if (failRemoval) throw new IOException();
             state = null;
             removed = true;
         }

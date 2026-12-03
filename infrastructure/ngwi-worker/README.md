@@ -10,7 +10,9 @@ docker build --platform linux/arm64 --iidfile ngwi-worker/target/docker/image.id
 docker network create ngwi-worker
 ```
 
-Construct `RunSupervisor` with the local catalog registry and a `Configuration` containing the absolute Docker CLI path, Unix socket path, seccomp profile path, dedicated bridge network name, full image ID from `image.id`, and a private local journal directory. Set the admission capacity and execution and cleanup budgets. The `run` method takes a catalog request and a trusted bank configuration. Close the supervisor at application shutdown. No HTTP execution route is provided.
+Construct `RunSupervisor` with the local catalog registry and a `Configuration` containing the absolute Docker CLI path, Unix socket path, seccomp profile path, dedicated bridge network name, full image ID from `image.id`, and a private local journal directory. Set the execution and cleanup budgets. Admission defaults to two concurrent runs, and each container defaults to 1536 MiB of memory with no additional swap, two CPUs, 256 PIDs, and 128 MiB of private shared memory. To override them, pass a positive capacity and `new RunSupervisor.ResourceLimits(memoryMiB, cpus, pids, sharedMemoryMiB)` to `Configuration`. The `run` method takes a catalog request and a trusted bank configuration. Close the supervisor at application shutdown. No HTTP execution route is provided.
+
+Memory must be at least 6 MiB. The PID and shared-memory limits must be positive, and shared memory cannot exceed the memory limit. Use a `BigDecimal` for CPU quotas from 0.01 to the number of CPUs available to the engine, with at most five decimal places of precision.
 
 The seccomp file is the Playwright v1.65.1 profile with an ARM64-only `chroot` exception required by Chromium inside its user namespace. The outer container drops every capability and uses a non-root user. Avoid replacing the profile with an unconfined profile.
 

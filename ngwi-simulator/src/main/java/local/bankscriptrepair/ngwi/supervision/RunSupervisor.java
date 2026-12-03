@@ -3,6 +3,7 @@ package local.bankscriptrepair.ngwi.supervision;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
@@ -39,6 +40,7 @@ import static local.bankscriptrepair.ngwi.supervision.RunJournal.Phase.REMOVING;
 
 /** In-process execution entry point. The application exposes no execution endpoint. */
 public final class RunSupervisor implements AutoCloseable {
+    public static final int DEFAULT_CAPACITY = 2;
     private static final Logger LOG = LoggerFactory.getLogger(RunSupervisor.class);
     private final BankScriptRegistry registry;
     private final DockerEngine docker;
@@ -60,12 +62,51 @@ public final class RunSupervisor implements AutoCloseable {
 
     public record Configuration(Path dockerExecutable, Path dockerSocket, Path seccompProfile, String network,
                                 String imageId, Path journalDirectory, int capacity,
-                                Duration executionTimeout, Duration cleanupTimeout) {}
+                                Duration executionTimeout, Duration cleanupTimeout, ResourceLimits resources) {
+        public Configuration {
+            if (capacity < 1) {
+                throw new IllegalArgumentException("Admission capacity must be positive");
+            }
+            Objects.requireNonNull(resources, "resources");
+        }
+
+        public Configuration(Path dockerExecutable, Path dockerSocket, Path seccompProfile, String network,
+                             String imageId, Path journalDirectory, Duration executionTimeout, Duration cleanupTimeout) {
+            this(dockerExecutable, dockerSocket, seccompProfile, network, imageId, journalDirectory,
+                    DEFAULT_CAPACITY, executionTimeout, cleanupTimeout);
+        }
+
+        public Configuration(Path dockerExecutable, Path dockerSocket, Path seccompProfile, String network,
+                             String imageId, Path journalDirectory, int capacity,
+                             Duration executionTimeout, Duration cleanupTimeout) {
+            this(dockerExecutable, dockerSocket, seccompProfile, network, imageId, journalDirectory,
+                    capacity, executionTimeout, cleanupTimeout, ResourceLimits.DEFAULT);
+        }
+    }
+
+    public record ResourceLimits(int memoryMiB, BigDecimal cpus, int pids, int sharedMemoryMiB) {
+        private static final BigDecimal MIN_CPUS = new BigDecimal("0.01");
+        private static final BigDecimal MAX_CPUS = BigDecimal.valueOf(Long.MAX_VALUE, 9);
+        // Docker converts --cpus to whole microseconds in a 100 ms CFS period.
+        private static final int CPU_QUOTA_SCALE = 5;
+        public static final ResourceLimits DEFAULT = new ResourceLimits(1536, BigDecimal.valueOf(2), 256, 128);
+
+        public ResourceLimits {
+            if (memoryMiB < 6 || pids < 1 || sharedMemoryMiB < 1 || sharedMemoryMiB > memoryMiB) {
+                throw new IllegalArgumentException("Invalid Docker memory, PID, or shared memory limit");
+            }
+            if (cpus == null || cpus.compareTo(MIN_CPUS) < 0 || cpus.compareTo(MAX_CPUS) > 0
+                    || cpus.stripTrailingZeros().scale() > CPU_QUOTA_SCALE) {
+                throw new IllegalArgumentException("Invalid Docker CPU limit");
+            }
+            cpus = cpus.stripTrailingZeros();
+        }
+    }
 
     public RunSupervisor(BankScriptRegistry registry, Configuration config) throws IOException {
         this(registry, new DockerCli(config.dockerExecutable(), config.dockerSocket(), config.seccompProfile(),
-                config.network(), config.journalDirectory()), config.imageId(), config.journalDirectory(), config.capacity(),
-                config.executionTimeout(), config.cleanupTimeout());
+                config.network(), config.journalDirectory(), config.resources()), config.imageId(),
+                config.journalDirectory(), config.capacity(), config.executionTimeout(), config.cleanupTimeout());
     }
 
     RunSupervisor(BankScriptRegistry registry, DockerEngine docker, String image, Path journalDirectory, int capacity,
@@ -144,14 +185,27 @@ public final class RunSupervisor implements AutoCloseable {
                 throw new IOException("Container already started");
             }
             failure = WORKER_EXITED_UNEXPECTEDLY;
-            byte[] response = docker.exchange(entry.containerId(), frame.toByteArray(), deadline);
-            requireEngine(entry, deadline);
-            if (!owned(entry, deadline).exited()) {
-                throw new IOException("Container did not exit");
+            byte[] response;
+            try {
+                response = docker.exchange(entry.containerId(), frame.toByteArray(), deadline);
+            } catch (IOException error) {
+                if (wasOomKilled(entry, deadline.capped(Duration.ofSeconds(1)))) {
+                    failure = WORKER_RESOURCE_EXHAUSTED;
+                }
+                throw error;
             }
-            failure = INVALID_WORKER_RESULT;
-            result = decode(request, response);
-            failure = null;
+            requireEngine(entry, deadline);
+            var container = owned(entry, deadline);
+            if (container.oomKilled()) {
+                failure = WORKER_RESOURCE_EXHAUSTED;
+            } else {
+                if (!container.exited()) {
+                    throw new IOException("Container did not exit");
+                }
+                failure = INVALID_WORKER_RESULT;
+                result = decode(request, response);
+                failure = null;
+            }
         } catch (WorkerProtocolException error) {
             failure = INVALID_WORKER_RESULT;
         } catch (TimeoutException error) {
@@ -242,6 +296,15 @@ public final class RunSupervisor implements AutoCloseable {
     private DockerEngine.Container owned(RunJournal.Entry entry, Deadline deadline)
             throws IOException, InterruptedException, TimeoutException {
         return docker.find(entry, deadline).orElseThrow(() -> new IOException("Container ownership is uncertain"));
+    }
+
+    private boolean wasOomKilled(RunJournal.Entry entry, Deadline deadline) throws InterruptedException {
+        try {
+            requireEngine(entry, deadline);
+            return owned(entry, deadline).oomKilled();
+        } catch (IOException | TimeoutException error) {
+            return false;
+        }
     }
 
     private boolean cleanup(UUID run, Deadline deadline) {

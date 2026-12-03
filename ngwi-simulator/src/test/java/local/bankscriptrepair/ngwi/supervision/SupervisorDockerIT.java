@@ -1,6 +1,7 @@
 package local.bankscriptrepair.ngwi.supervision;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,6 +15,8 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -25,6 +28,7 @@ import local.bankscriptrepair.ngwi.execution.RunRequest;
 import local.bankscriptrepair.ngwi.execution.RunStatus;
 import local.bankscriptrepair.ngwi.registry.BankScriptRegistry;
 
+import static local.bankscriptrepair.ngwi.execution.InfrastructureFailureCode.WORKER_RESOURCE_EXHAUSTED;
 import static org.junit.jupiter.api.Assertions.*;
 
 @EnabledIfEnvironmentVariable(named = "NGWI_DOCKER_IT_IMAGE", matches = "sha256:[0-9a-f]{64}")
@@ -35,18 +39,22 @@ class SupervisorDockerIT {
 
     @BeforeEach void setup() throws Exception {
         Path bundle = Path.of(required("NGWI_DOCKER_IT_BUNDLE")).toRealPath();
+        registry = registryFor(bundle, "local.bankscriptrepair.mockbank.v1.MockBankV1Script");
+        settings = new RunSupervisor.Configuration(Path.of(required("NGWI_DOCKER_IT_CLI")),
+                Path.of(required("NGWI_DOCKER_IT_SOCKET")), Path.of(required("NGWI_DOCKER_IT_SECCOMP")),
+                required("NGWI_DOCKER_IT_NETWORK"), required("NGWI_DOCKER_IT_IMAGE"), temporary.resolve("journal"),
+                Duration.ofSeconds(35), Duration.ofSeconds(8));
+    }
+
+    private BankScriptRegistry registryFor(Path bundle, String implementationClass) throws Exception {
         String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                 .digest(Files.readAllBytes(bundle.resolve("bundle.sha256"))));
         Path catalog = Files.writeString(temporary.resolve("catalog.json"), """
                 {"banks":[{"bankId":"mock-bank","defaultVersion":"v1","scripts":[{
-                "scriptVersion":"v1","implementationClass":"local.bankscriptrepair.mockbank.v1.MockBankV1Script",
+                "scriptVersion":"v1","implementationClass":"%s",
                 "artifactRevision":"integration","bundleLocation":"%s","artifactDigest":"%s"}]}]}
-                """.formatted(bundle.getFileName(), digest));
-        registry = new BankScriptRegistry(catalog, bundle.getParent());
-        settings = new RunSupervisor.Configuration(Path.of(required("NGWI_DOCKER_IT_CLI")),
-                Path.of(required("NGWI_DOCKER_IT_SOCKET")), Path.of(required("NGWI_DOCKER_IT_SECCOMP")),
-                required("NGWI_DOCKER_IT_NETWORK"), required("NGWI_DOCKER_IT_IMAGE"), temporary.resolve("journal"),
-                2, Duration.ofSeconds(35), Duration.ofSeconds(8));
+                """.formatted(implementationClass, bundle.getFileName(), digest));
+        return new BankScriptRegistry(catalog, bundle.getParent());
     }
 
     @Test void concurrentSandboxedWorkersReturnSnapshotsAndRemoveTheirContainers() throws Exception {
@@ -60,12 +68,17 @@ class SupervisorDockerIT {
                 var observed = scopeContainers(scope);
                 return observed.size() == 2 ? observed : null;
             });
+            assertTimeoutPreemptively(Duration.ofSeconds(1), () ->
+                    assertTrue(supervisor.run(new RunRequest("mock-bank", null), config).isEmpty()));
             for (String id : containers) {
                 String inspect = command("container", "inspect", id);
                 assertFalse(inspect.contains(config.password()));
                 assertFalse(inspect.contains(config.username()));
                 assertEquals("1001:1001 private none false", command("container", "inspect", "--format",
                         "{{.Config.User}} {{.HostConfig.IpcMode}} {{.HostConfig.LogConfig.Type}} {{.HostConfig.Privileged}}", id));
+                assertEquals("1610612736 1610612736 2000000000 256 134217728",
+                        command("container", "inspect", "--format", "{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} "
+                                + "{{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}} {{.HostConfig.ShmSize}}", id));
                 await(() -> sandboxed(id) ? Boolean.TRUE : null);
             }
             var a = first.get(35, TimeUnit.SECONDS);
@@ -76,6 +89,34 @@ class SupervisorDockerIT {
                 assertEquals(10, outcome.snapshot().accounts().stream().mapToInt(account -> account.transactions().size()).sum());
             }
             assertNotEquals(a.runId(), b.runId());
+            assertTrue(scopeContainers(scope).isEmpty());
+        }
+    }
+
+    @Test void dockerOomReturnsResourceFailureAndRemovesTheContainer() throws Exception {
+        Path bundle = Files.createDirectory(temporary.resolve("oom-bundle"));
+        String implementation = MemoryExhaustionScript.class.getName();
+        String classFile = implementation.replace('.', '/') + ".class";
+        Path jar = bundle.resolve("pressure.jar");
+        try (var archive = new JarOutputStream(Files.newOutputStream(jar));
+             var contents = MemoryExhaustionScript.class.getResourceAsStream("/" + classFile)) {
+            archive.putNextEntry(new JarEntry(classFile));
+            contents.transferTo(archive);
+            archive.closeEntry();
+        }
+        String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(jar)));
+        Files.writeString(bundle.resolve("bundle.sha256"), digest + "  pressure.jar\n");
+        var config = new BankScriptConfig(URI.create("https://example.test"), "synthetic-user", "synthetic-password",
+                Duration.ofSeconds(1), Duration.ofSeconds(1), Duration.ofSeconds(1));
+        var limited = new RunSupervisor.Configuration(settings.dockerExecutable(), settings.dockerSocket(),
+                settings.seccompProfile(), settings.network(), settings.imageId(), settings.journalDirectory(),
+                1, settings.executionTimeout(), settings.cleanupTimeout(),
+                new RunSupervisor.ResourceLimits(192, new BigDecimal("1.5"), 96, 32));
+        try (var supervisor = new RunSupervisor(registryFor(bundle, implementation), limited)) {
+            var result = supervisor.run(new RunRequest("mock-bank", null), config).orElseThrow();
+            assertEquals(WORKER_RESOURCE_EXHAUSTED, result.infrastructureFailure(), result::toString);
+            assertNull(result.snapshot());
+            String scope = Files.readString(limited.journalDirectory().resolve("scope")).strip();
             assertTrue(scopeContainers(scope).isEmpty());
         }
     }
