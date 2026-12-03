@@ -21,6 +21,7 @@ import org.springframework.context.event.EventListener;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Policy;
 import local.bankscriptrepair.ngwi.registry.BankScriptRegistry;
+import local.bankscriptrepair.ngwi.supervision.RedisSnapshotSampler;
 import local.bankscriptrepair.ngwi.supervision.RunSupervisor;
 
 @Configuration(proxyBeanMethods = false)
@@ -57,14 +58,30 @@ class ApiConfiguration {
 
     @Bean(destroyMethod = "close")
     @ConditionalOnProperty(prefix = "ngwi", name = {"catalog-path", "artifact-root", "runtime.image-id"})
-    RunSupervisor runSupervisor(BankScriptRegistry registry, Settings settings) throws IOException {
+    RunSupervisor runSupervisor(BankScriptRegistry registry, Settings settings,
+                                ObjectProvider<RedisSnapshotSampler> redisSampler) throws IOException {
         var runtime = settings.runtime();
         var evidence = runtime.evidence();
         if (evidence == null || !Boolean.TRUE.equals(evidence.enabled())) {
             return new RunSupervisor(registry, runtime.configuration());
         }
-        return new RunSupervisor(registry, runtime.configuration(), evidence.policy(),
-                evidence.successInterval() == null ? Duration.ofHours(1) : evidence.successInterval());
+        if (evidence.sampler() == Sampler.REDIS) {
+            return RunSupervisor.withSampler(registry, runtime.configuration(), evidence.policy(), redisSampler.getObject());
+        }
+        return new RunSupervisor(registry, runtime.configuration(), evidence.policy(), evidence.interval());
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnProperty(prefix = "ngwi.runtime.evidence", name = "enabled", havingValue = "true")
+    static class RedisSamplingConfiguration {
+        @Bean(destroyMethod = "close")
+        @ConditionalOnProperty(prefix = "ngwi.runtime.evidence", name = "sampler", havingValue = "redis")
+        RedisSnapshotSampler redisSnapshotSampler(Settings settings) {
+            var evidence = settings.runtime().evidence();
+            var redis = evidence.redis() == null
+                    ? new RedisSnapshotSampler.Settings(null, null, null, null, null) : evidence.redis();
+            return new RedisSnapshotSampler(redis, evidence.interval());
+        }
     }
 
     @ConfigurationProperties("ngwi")
@@ -86,8 +103,14 @@ class ApiConfiguration {
         }
     }
 
+    enum Sampler { IN_MEMORY, REDIS }
+
     record EvidenceSettings(Boolean enabled, Duration successInterval, String aliasKey, Set<String> trustedSelectors,
-                            Duration captureTimeout) {
+                            Duration captureTimeout, Sampler sampler, RedisSnapshotSampler.Settings redis) {
+        Duration interval() {
+            return successInterval == null ? Duration.ofHours(1) : successInterval;
+        }
+
         Policy policy() {
             if (aliasKey == null || !aliasKey.matches("[0-9a-fA-F]{64}")) {
                 throw new IllegalArgumentException("Snapshot evidence requires a 32-byte hex key");

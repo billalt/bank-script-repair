@@ -2,6 +2,8 @@ package local.bankscriptrepair.ngwi.supervision;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -92,7 +94,7 @@ class SupervisorDockerIT {
     }
 
     private ConfigurableApplicationContext startApi(Path artifactRoot, RunSupervisor.Configuration config,
-                                                    boolean evidence) {
+                                                    boolean evidence, String... additionalProperties) {
         var builder = new SpringApplicationBuilder(NgwiSimulatorApplication.class).properties(Map.ofEntries(
                 Map.entry("ngwi.catalog-path", temporary.resolve("catalog.json").toString()),
                 Map.entry("ngwi.artifact-root", artifactRoot.toString()),
@@ -120,7 +122,7 @@ class SupervisorDockerIT {
                     "ngwi.runtime.evidence.alias-key=" + "1".repeat(64),
                     "ngwi.runtime.evidence.trusted-selectors=loginForm,sign-in-form,accountsList,transactionsTable");
         }
-        return builder.run("--server.port=0");
+        return builder.properties(additionalProperties).run("--server.port=0");
     }
 
     @Test void runsV1ThenReportsV2LoginFailureAndRecoversAfterRestoringV1() throws Exception {
@@ -210,6 +212,38 @@ class SupervisorDockerIT {
                 assertEquals(1, failure.size());
                 assertEquals(Outcome.FAILURE, failure.getFirst().outcome());
                 assertTrue(failure.getFirst().sanitizedHtml().contains("sign-in-form"));
+                assertTrue(scopeContainers(scope()).isEmpty());
+            } finally {
+                setLayout(admin, "v1");
+            }
+        }
+    }
+
+    @Test void deliversFailureEvidenceDuringRedisOutageWithUnchangedRestResults() throws Exception {
+        Path bundle = fixtureBundle(HintSnapshotProbeScript.class, true);
+        registryFor(bundle, V1_SCRIPT);
+        // The socket accepts TCP handshakes but no Redis commands receive a reply.
+        try (var redisOutage = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+             var app = startApi(bundle.getParent(), settings, true, "ngwi.runtime.evidence.sampler=redis",
+                     "ngwi.runtime.evidence.redis.port=" + redisOutage.getLocalPort());
+             var client = HttpClient.newHttpClient();
+             var admin = adminClient()) {
+            var supervisor = app.getBean(RunSupervisor.class);
+            URI base = apiBase(app);
+            try {
+                setLayout(admin, "v1");
+                assertSnapshot(run(client, base, 200));
+                assertTrue(supervisor.drainSnapshots().isEmpty());
+
+                setLayout(admin, "v2");
+                var result = run(client, base, 200);
+                assertEquals(RunStatus.SCRIPT_FAILURE, result.status());
+                assertEquals(BankOperation.LOGIN, result.scriptFailure().operation());
+                assertEquals(FailureReason.SELECTOR_MISMATCH, result.scriptFailure().failureReason());
+                var evidence = supervisor.drainSnapshots();
+                assertEquals(1, evidence.size());
+                assertEquals(Outcome.FAILURE, evidence.getFirst().outcome());
+                assertTrue(evidence.getFirst().sanitizedHtml().contains("sign-in-form"));
                 assertTrue(scopeContainers(scope()).isEmpty());
             } finally {
                 setLayout(admin, "v1");

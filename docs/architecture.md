@@ -167,6 +167,20 @@ The secure path reuses the private Unix-domain socket between worker and relay a
 
 The final regression passed **532 tests** with no failures or skips. The Docker acceptance suite covers detached-element capture on pinned Chromium, redaction, concurrent success sampling, and failure evidence alongside unchanged banking outcomes.
 
+### Redis distributed success sampling
+
+Evidence remains disabled by default. When enabled, the in-memory sampler remains the default. Set `ngwi.runtime.evidence.sampler=redis` to share success sampling across simulators through a standalone Redis instance. The [local Compose service](../infrastructure/README.md#redis-sampling) binds to loopback and assumes trusted local clients. Under `ngwi.runtime.evidence.redis`, the defaults are `host=127.0.0.1`, `port=6380`, `namespace=local`, `connect-timeout=100ms`, and `command-timeout=75ms`. Simulators share sampling only when they use the same Redis instance and namespace.
+
+Spring Data Redis uses a shared Lettuce connection that initializes lazily. The simulator allows up to four active Redis command tasks without a task queue, and Lettuce caps pending requests at 16 per connection. The simulator caps aggregate Redis wait at 150 ms per admitted run, shares it across reservation and finalization, and preserves the evidence headroom on the existing execution deadline. The client rejects disconnected operations and disables replay on reconnect.
+
+The key contains a schema version, namespace, and SHA-256 of the length-delimited bank ID, script version, artifact digest, and operation. Redis stores only a pending owner token or a delivered marker. `SET NX PX` acquires a lease based on the remaining execution time plus the cleanup allowance. After verified worker cleanup and acceptance into the in-process handoff, a token-checked Lua script replaces the lease with a delivered marker and starts the success interval. A second token-checked script releases unused reservations. Repeated delivery cannot extend cooldown, and stale owners cannot alter a newer reservation. Only the host simulator connects to Redis.
+
+During an outage, unconfirmed reservations suppress success capture while confirmed reservations and failure capture remain eligible. The simulator does not retry ambiguous commands or fall back to local sampling. A lost reservation or release reply can leave a short lease until expiration. An ambiguous delivery leaves the accepted batch in the handoff and can leave either a lease or a cooldown in Redis. The in-process handoff and Redis update are separate, so a simulator crash can lose queued evidence while retaining its cooldown, or a failure before the update can allow duplicate sampling. Under the Compose memory limit, new writes can be rejected while banking and failure capture continue.
+
+The supported configuration uses a single standalone Redis instance. The acceptance test confirmed that graceful container recreation with the same AOF volume preserves a pending lease and a delivered cooldown, with their original expirations. Redis uses its own clock for expiry. Abrupt power loss with `appendfsync everysec`, volume loss, eviction if misconfigured, and asynchronous replica promotion can all lose sampling state and allow duplicates.
+
+The final regression passed **549 tests** with zero failures or skips. Redis acceptance covered concurrent acquisition, lease expiry, stale tokens, memory pressure, graceful AOF recovery, and dropped replies. The REST and Docker worker suite verified that a stalled Redis endpoint leaves banking results unchanged and still permits sanitized failure evidence.
+
 ## Future repair workflow
 
 The future snapshot service will retain sanitized run evidence. The AI platform will use that evidence to propose script changes, and the simulator will rerun the fixture against Mock Bank to assess the proposal. The dashboard will display the original run, repair, and verification outcome.

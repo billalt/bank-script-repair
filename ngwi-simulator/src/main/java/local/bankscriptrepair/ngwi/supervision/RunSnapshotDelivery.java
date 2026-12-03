@@ -19,12 +19,15 @@ import local.bankscriptrepair.ngwi.worker.protocol.WorkerResult;
 final class RunSnapshotDelivery implements AutoCloseable {
     private final Policy policy;
     private final SnapshotSampler sampler;
+    private final Duration cleanupTimeout;
     private final Predicate<List<HtmlSnapshot>> deliver;
     private final EnumMap<BankOperation, SnapshotSampler.Reservation> reservations = new EnumMap<>(BankOperation.class);
 
-    RunSnapshotDelivery(Policy policy, SnapshotSampler sampler, Predicate<List<HtmlSnapshot>> deliver) {
+    RunSnapshotDelivery(Policy policy, SnapshotSampler sampler, Duration cleanupTimeout,
+                        Predicate<List<HtmlSnapshot>> deliver) {
         this.policy = policy;
         this.sampler = sampler;
+        this.cleanupTimeout = cleanupTimeout;
         this.deliver = deliver;
     }
 
@@ -32,9 +35,15 @@ final class RunSnapshotDelivery implements AutoCloseable {
         if (policy == null || deadline.expired()) return request;
         try {
             var script = request.script();
+            var budget = new SnapshotSampler.Budget(deadline, cleanupTimeout, policy.headroom());
             for (BankOperation operation : SnapshotEvidence.OPERATIONS) {
+                if (deadline.expired() || Thread.currentThread().isInterrupted()) break;
                 var key = new SnapshotSampler.Key(script.bankId(), script.scriptVersion(), script.artifactDigest(), operation);
-                sampler.reserve(key).ifPresent(reservation -> reservations.put(operation, reservation));
+                try {
+                    sampler.reserve(key, budget).ifPresent(reservation -> reservations.put(operation, reservation));
+                } catch (RuntimeException ignored) {
+                    // Failure capture and previously acquired reservations remain usable.
+                }
             }
             var issuedAt = Instant.now();
             var remaining = Duration.ofNanos(deadline.remaining());
@@ -55,11 +64,17 @@ final class RunSnapshotDelivery implements AutoCloseable {
             for (var snapshot : snapshots) {
                 if (snapshot.outcome() == Outcome.SUCCESS) {
                     var reservation = reservations.get(snapshot.operation());
-                    if (reservation != null) reservation.delivered();
+                    if (reservation != null) {
+                        try {
+                            reservation.delivered();
+                        } catch (RuntimeException ignored) {
+                            // The handoff has accepted this evidence. The backend owns any ambiguous lease.
+                        }
+                    }
                 }
             }
         } catch (RuntimeException error) {
-            // Evidence delivery is optional. Uncommitted reservations are released on close.
+            // Evidence delivery is optional. Unused reservations are released on close.
         }
     }
 

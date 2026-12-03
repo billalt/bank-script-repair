@@ -7,7 +7,26 @@
 - **Component 3 · Java Bank Script — complete.** Shared API, Playwright login and extraction, standalone CLI, structured failures, and end-to-end tests.
 - **Component 4 · NGWI Simulator — complete.** The versioned script registry, strict execution models, isolated Java worker, Docker supervision and crash recovery, resource limits, loopback REST API, end-to-end tests, and final review are complete through Step 4.12.
 - **Component 5 · HintSDK — complete.** Optional HTML capture, browser-side sanitization, structural hashing, concurrent success sampling, authenticated worker IPC, and final review are complete.
+- **Component 6 · Redis distributed snapshot sampling — complete.** The optional sampler, acceptance tests, final review, and full regression are complete through Step 6.4.
 - **Later work.** Snapshot storage, the LangGraph repair workflow, and the dashboard.
+
+## Completed checkpoint · Component 6
+
+- The final review found no critical or high-severity issues and required no production changes. The diff audit found no added secrets, generated files, or temporary artifacts.
+- The final regression passed **549 tests** with zero failures or skips. This includes **393 Java unit tests, 85 Java integration tests** (eight real Redis tests and ten Docker acceptance tests), and **71 Mock Bank Python tests**.
+- The [README](../README.md#component-6--redis-distributed-snapshot-sampling) documents local configuration. The [architecture](architecture.md#redis-distributed-success-sampling) records lease ownership, wait bounds, and recovery behavior. Abrupt power loss and failover remain unverified. A crash can lose queued evidence independently of the Redis cooldown.
+
+## Checkpoint · Step 6.3
+
+- Verified AOF persistence across graceful Compose container recreation, rejection under `noeviction` pressure, token-safe release, concurrent reservations, and abandoned lease expiry.
+- Fault injection dropped Redis replies after reserve, delivery, and release had executed. The sampler reconnected without replaying the writes. Concurrent outage tests verified bounded callers and command-thread shutdown.
+- **19 focused tests passed**, including eight against real Redis and one through REST and Docker workers. During a Redis stall, banking outcomes remained unchanged and failure evidence reached the supervisor.
+
+## Checkpoint · Step 6.2
+
+- The opt-in Redis sampler uses deadline-derived leases and token-checked delivery and release. In-memory sampling remains the default. Redis outages preserve confirmed reservations and failure capture.
+- **40 focused Java tests passed**, including five against the pinned Redis service and one real REST and Docker worker test with a stalled Redis endpoint.
+- See the [architecture](architecture.md#redis-distributed-success-sampling) and [local Redis setup](../infrastructure/README.md#redis-sampling).
 
 ## Completed checkpoint · Component 5
 
@@ -63,4 +82,4 @@
 
 ## Next step
 
-**Component 6** awaits approval to start.
+**Component 7** awaits approval.

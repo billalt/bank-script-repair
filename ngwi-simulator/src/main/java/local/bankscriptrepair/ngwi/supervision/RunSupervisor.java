@@ -112,15 +112,26 @@ public final class RunSupervisor implements AutoCloseable {
     }
 
     public RunSupervisor(BankScriptRegistry registry, Configuration config) throws IOException {
-        this(registry, config, null, null);
+        this(registry, config, null, (SnapshotSampler) null);
     }
 
     public RunSupervisor(BankScriptRegistry registry, Configuration config, Policy evidence,
                          Duration successInterval) throws IOException {
+        this(registry, config, evidence,
+                evidence == null ? null : new InMemorySnapshotSampler(successInterval, 4096, System::nanoTime));
+    }
+
+    public static RunSupervisor withSampler(BankScriptRegistry registry, Configuration config, Policy evidence,
+                                            SnapshotSampler sampler) throws IOException {
+        return new RunSupervisor(registry, config, evidence, sampler);
+    }
+
+    private RunSupervisor(BankScriptRegistry registry, Configuration config, Policy evidence,
+                          SnapshotSampler sampler) throws IOException {
         this(registry, new DockerCli(config.dockerExecutable(), config.dockerSocket(), config.seccompProfile(),
                 config.network(), config.journalDirectory(), config.resources()), config.imageId(),
-                config.journalDirectory(), config.capacity(), config.executionTimeout(), config.cleanupTimeout(), evidence,
-                evidence == null ? null : new InMemorySnapshotSampler(successInterval, 4096, System::nanoTime));
+                config.journalDirectory(), config.capacity(), config.executionTimeout(), config.cleanupTimeout(),
+                evidence, sampler);
     }
 
     RunSupervisor(BankScriptRegistry registry, DockerEngine docker, String image, Path journalDirectory, int capacity,
@@ -143,7 +154,7 @@ public final class RunSupervisor implements AutoCloseable {
         this.executionTimeout = executionTimeout;
         this.cleanupTimeout = cleanupTimeout;
         this.evidencePolicy = evidence;
-        this.snapshotSampler = sampler;
+        this.snapshotSampler = evidence == null ? null : Objects.requireNonNull(sampler);
         journal = new RunJournal(journalDirectory);
         try {
             records = new ConcurrentHashMap<>(journal.readAll());
@@ -183,7 +194,7 @@ public final class RunSupervisor implements AutoCloseable {
             deadline = Deadline.after(executionTimeout);
             active.put(run, Thread.currentThread());
         }
-        try (var evidence = new RunSnapshotDelivery(evidencePolicy, snapshotSampler, evidenceInbox::offer)) {
+        try (var evidence = new RunSnapshotDelivery(evidencePolicy, snapshotSampler, cleanupTimeout, evidenceInbox::offer)) {
             ScriptRegistration registration = registry.resolve(request.bankId(), request.scriptVersion());
             return Optional.of(execute(run, registration, Objects.requireNonNull(config.apply(registration)), deadline, evidence));
         } finally {

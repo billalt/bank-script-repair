@@ -2,14 +2,14 @@
 
 A local development platform for simulating bank-script failures and evaluating future AI-assisted repairs against a mock bank and synthetic fixtures. The simulator targets Java 21. The AI platform targets Python 3.12 and will use LangGraph.
 
-Components 1–5 are complete. The NGWI Simulator runs the versioned Java bank script in an isolated Docker worker against the synthetic Mock Bank. HintSDK can collect sanitized HTML evidence from those runs. See the [architecture](docs/architecture.md) and [project progress](docs/progress.md).
+Components 1–6 are complete. The NGWI Simulator runs the versioned Java bank script in an isolated Docker worker against the synthetic Mock Bank. HintSDK can collect sanitized HTML evidence, and simulators can coordinate success sampling through Redis. See the [architecture](docs/architecture.md) and [project progress](docs/progress.md).
 
 ## Local prerequisites
 
 - JDK 21 for the bank script, simulator, and Hint SDK. Use the Maven Wrapper to run the pinned Maven version.
 - Python 3.12 and uv for the AI platform and mock bank. uv can select an existing Python 3.12 installation even when it is absent from `PATH`.
 - Git for version control.
-- A local Docker engine with Linux ARM64 support on a Unix socket for NGWI workers. Docker Compose and Node.js are for later components.
+- A local Docker engine with Linux ARM64 support on a Unix socket for NGWI workers. Docker Compose runs the optional local Redis service.
 
 ## Component 2 · Mock Bank
 
@@ -247,6 +247,29 @@ ngwi.runtime.evidence.success-interval=1h
 
 Success sampling is independent per bank, script version, artifact digest, and operation. Failures bypass sampling and take priority within the run budget. The worker returns sanitized projections through authenticated IPC. NGWI validates them, verifies container cleanup, and puts accepted snapshots in a bounded in-memory handoff for `RunSupervisor.drainSnapshots()`. REST responses retain their banking payloads.
 
-Capture is best effort. A stalled Playwright driver can consume time the scrape needs, and a crash before result delivery can lose evidence. Sampling and undrained evidence reset on simulator restart. A full handoff can drop a batch. See the [HintSDK architecture](docs/architecture.md#hintsdk-html-evidence).
+Capture is best effort. A stalled Playwright driver can consume time the scrape needs, and a crash before result delivery can lose evidence. In-memory sampling and undrained evidence reset on simulator restart. A full handoff can drop a batch. See the [HintSDK architecture](docs/architecture.md#hintsdk-html-evidence).
 
 The final regression passed **532 tests** with no failures or skips, including nine Docker acceptance tests. See the [Component 5 checkpoint](docs/progress.md#completed-checkpoint--component-5).
+
+## Component 6 · Redis distributed snapshot sampling
+
+The in-memory sampler remains the default. To share success sampling across simulator instances, enable [HintSDK evidence](#component-5--hintsdk), start the local Redis service, and add these settings to the ignored `.local/ngwi.properties` file.
+
+```sh
+docker compose -f infrastructure/compose.yaml up -d --wait redis
+```
+
+```properties
+ngwi.runtime.evidence.sampler=redis
+ngwi.runtime.evidence.redis.host=127.0.0.1
+ngwi.runtime.evidence.redis.port=6380
+ngwi.runtime.evidence.redis.namespace=local
+ngwi.runtime.evidence.redis.connect-timeout=100ms
+ngwi.runtime.evidence.redis.command-timeout=75ms
+```
+
+Simulators coordinate when they use the same Redis instance and namespace. Only the simulator connects to Redis. A success cooldown starts when the supervisor accepts the evidence, and defaults to one hour. Redis outages can suppress new success captures. Failure capture remains eligible, and Redis waits share a 150 ms cap within the run deadline.
+
+The pinned standalone service binds to loopback for trusted local use. It uses a persistent AOF volume with `everysec` flushing and a 64 MiB memory ceiling with `noeviction`. Graceful recreation preserves live sampling records. Abrupt power loss, Redis state loss, and failover can allow duplicates. Snapshot delivery and the Redis cooldown update are separate, so a simulator crash can also lose queued evidence while a cooldown survives. See the [Redis architecture](docs/architecture.md#redis-distributed-success-sampling) and [acceptance test setup](infrastructure/README.md#redis-sampling).
+
+The final regression passed **549 tests** with zero failures or skips, including eight real Redis tests and ten Docker acceptance tests. See the [Component 6 checkpoint](docs/progress.md#completed-checkpoint--component-6).

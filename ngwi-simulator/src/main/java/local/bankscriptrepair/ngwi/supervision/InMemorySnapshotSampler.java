@@ -23,7 +23,11 @@ final class InMemorySnapshotSampler implements SnapshotSampler {
         this.nanoTime = Objects.requireNonNull(nanoTime);
     }
 
-    @Override public synchronized Optional<Reservation> reserve(Key key) {
+    @Override public Optional<Reservation> reserve(Key key, Budget budget) {
+        return reserve(key);
+    }
+
+    synchronized Optional<Reservation> reserve(Key key) {
         Objects.requireNonNull(key);
         long now = nanoTime.getAsLong();
         entries.values().removeIf(entry -> entry.delivered && now - entry.deliveredAt >= intervalNanos);
