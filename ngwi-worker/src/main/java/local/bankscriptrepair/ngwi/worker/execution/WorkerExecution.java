@@ -22,14 +22,20 @@ import local.bankscriptrepair.ngwi.worker.protocol.WorkerResult;
 public final class WorkerExecution {
     private final Path runDirectory;
     private final Path chromium;
+    private final boolean container;
 
     public WorkerExecution(Path runDirectory, Path chromium) {
+        this(runDirectory, chromium, false);
+    }
+
+    public WorkerExecution(Path runDirectory, Path chromium, boolean container) {
         this.runDirectory = runDirectory;
         this.chromium = chromium;
+        this.container = container;
     }
 
     public WorkerResult execute(WorkerRequest request) {
-        try (var browserLauncher = ChromiumLauncher.prepare(runDirectory, chromium)) {
+        try (var browserLauncher = ChromiumLauncher.prepare(runDirectory, chromium, container)) {
             var bundle = new ArtifactVerifier().verify(Path.of(request.bundleLocation()),
                     request.script().artifactDigest(), runDirectory);
             try (var loaded = new BankScriptLoader().load(bundle, request.implementationClass())) {

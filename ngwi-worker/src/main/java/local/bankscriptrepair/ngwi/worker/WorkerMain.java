@@ -18,6 +18,7 @@ import local.bankscriptrepair.ngwi.worker.transport.WorkerSocket.Timeouts;
 /** Standalone entry point for one privately bootstrapped exchange. */
 public final class WorkerMain {
     private static final int BOOTSTRAP_VERSION = 1;
+    static final int CONTAINER_BOOTSTRAP = 2;
     private static final int FAILED_EXCHANGE = 2;
     private static final Timeouts TIMEOUTS = new Timeouts(
             Duration.ofSeconds(10), Duration.ofSeconds(10), Duration.ofSeconds(10));
@@ -35,7 +36,7 @@ public final class WorkerMain {
         }
         try {
             Bootstrap bootstrap = readBootstrap();
-            var execution = new WorkerExecution(bootstrap.runDirectory(), bootstrap.chromium());
+            var execution = new WorkerExecution(bootstrap.runDirectory(), bootstrap.chromium(), bootstrap.container());
             WorkerSocket.respond(bootstrap.endpoint(), new WorkerProtocol(), TIMEOUTS, execution::execute);
         } catch (IOException | RuntimeException | LinkageError error) {
             System.exit(FAILED_EXCHANGE);
@@ -44,7 +45,8 @@ public final class WorkerMain {
 
     private static Bootstrap readBootstrap() throws IOException {
         try (var input = new DataInputStream(System.in)) {
-            if (input.readUnsignedByte() != BOOTSTRAP_VERSION) {
+            int version = input.readUnsignedByte();
+            if (version != BOOTSTRAP_VERSION && version != CONTAINER_BOOTSTRAP) {
                 throw new IOException("Invalid worker bootstrap");
             }
             var endpoint = new Endpoint(Path.of(input.readUTF()), input.readUTF());
@@ -55,7 +57,7 @@ public final class WorkerMain {
                     || !isCanonical(chromium) || !Files.isRegularFile(chromium) || !Files.isExecutable(chromium)) {
                 throw new IOException("Invalid worker bootstrap");
             }
-            return new Bootstrap(endpoint, runDirectory, chromium);
+            return new Bootstrap(endpoint, runDirectory, chromium, version == CONTAINER_BOOTSTRAP);
         }
     }
 
@@ -63,6 +65,6 @@ public final class WorkerMain {
         return path.isAbsolute() && path.equals(path.toRealPath());
     }
 
-    private record Bootstrap(Endpoint endpoint, Path runDirectory, Path chromium) {
+    private record Bootstrap(Endpoint endpoint, Path runDirectory, Path chromium, boolean container) {
     }
 }

@@ -20,24 +20,27 @@ final class ChromiumLauncher implements AutoCloseable {
     private static final int MAX_PROCESS_TABLE_BYTES = 4 * 1024 * 1024;
     private final Path workspace;
     private final Path registration;
+    private final boolean container;
 
-    private ChromiumLauncher(Path workspace, Path registration) {
+    private ChromiumLauncher(Path workspace, Path registration, boolean container) {
         this.workspace = workspace;
         this.registration = registration;
+        this.container = container;
     }
 
-    static ChromiumLauncher prepare(Path directory, Path executable) throws IOException {
+    static ChromiumLauncher prepare(Path directory, Path executable, boolean container) throws IOException {
         Path registration = directory.resolve("chromium.pgid");
-        if (!Files.notExists(registration, LinkOption.NOFOLLOW_LINKS)) {
+        if (!container && !Files.notExists(registration, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Chromium registration already exists");
         }
         Path workspace = Files.createTempDirectory(directory, "playwright-",
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
-        var launcher = new ChromiumLauncher(workspace, registration);
+        var launcher = new ChromiumLauncher(workspace, registration, container);
         try {
             Path script = Files.createFile(workspace.resolve("launch-chromium"),
                     PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
-            try (var source = ChromiumLauncher.class.getResourceAsStream("chromium-launcher.sh");
+            try (var source = ChromiumLauncher.class.getResourceAsStream(
+                    container ? "container-chromium.sh" : "chromium-launcher.sh");
                     var target = Files.newOutputStream(script)) {
                 if (source == null) {
                     throw new IOException("Chromium launcher unavailable");
@@ -63,7 +66,7 @@ final class ChromiumLauncher implements AutoCloseable {
         System.clearProperty(DRIVER_DIRECTORY);
         try {
             // Playwright can return from close after warning that its native driver is still alive.
-            if (ProcessHandle.current().descendants().anyMatch(ProcessHandle::isAlive) || groupStillAlive()) {
+            if (ProcessHandle.current().descendants().anyMatch(ProcessHandle::isAlive) || (!container && groupStillAlive())) {
                 throw new CleanupFailure();
             }
             try (var paths = Files.walk(workspace)) {
