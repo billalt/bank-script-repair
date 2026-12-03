@@ -1,6 +1,6 @@
 # Architecture
 
-Bank Script Repair is a local monorepo. The current Java 21 bank script runs standalone against Mock Bank. The planned NGWI Simulator will provide a reproducible runtime for synthetic bank-script failures. A future Python 3.12 repair workflow will use LangGraph to analyze simulator diagnostics and captured snapshots.
+Bank Script Repair is a local monorepo. The Java 21 bank script can run standalone or through the NGWI Simulator, which reproduces bank-script failures against the synthetic Mock Bank. The Python 3.12 repair workflow and its use of simulator evidence are future work.
 
 ## Module responsibilities
 
@@ -13,9 +13,18 @@ Bank Script Repair is a local monorepo. The current Java 21 bank script runs sta
 - `ai-platform` owns future LangGraph workflows for analyzing run evidence and proposing script repairs. It consumes evidence through data contracts.
 - `snapshot-service` owns the capture, storage, and retrieval of synthetic run snapshots.
 - `dashboard` presents run outcomes, evidence, and proposed repairs through local service interfaces.
-- `infrastructure` owns local startup and service configuration.
-- `integration-tests` verifies behavior across module boundaries using synthetic fixtures.
+- `infrastructure/ngwi-worker` owns the pinned Linux ARM64 worker image, the Chromium seccomp profile, and the Docker setup guide.
+- The Java modules house their integration suites. The simulator's Docker acceptance profile drives the real REST API, Docker workers, and a dedicated synthetic Mock Bank. `integration-tests` is reserved for future cross-service tests.
 - `docs` records architecture and development conventions.
+
+## NGWI run flow
+
+1. A loopback client selects a bank and optional script version. Admission rejects requests immediately when no slot is available. An admitted run pins one catalog registration and resolves the bank settings from trusted server configuration.
+2. The supervisor starts one monotonic execution deadline at admission. It journals intent before creating one Docker container and persists the full container ID before startup. The relay starts a fresh Java worker and sends the request over an authenticated Unix-domain socket.
+3. The worker verifies and stages the pinned bundle, runs it against Mock Bank with sandboxed Chromium, and returns a structured result. The supervisor validates the result identity and verifies container removal before releasing the slot.
+4. The API maps the final outcome to HTTP. After a crash, recovery reconciles outstanding journal records by verified Docker identity and keeps capacity reserved while cleanup is uncertain.
+
+See the [local startup instructions](../README.md#start-ngwi-locally) and [Docker worker configuration](../infrastructure/ngwi-worker/README.md).
 
 ## Bank script diagnostics
 
@@ -55,11 +64,11 @@ Invalid, unknown, or unavailable requests carry a fixed error code.
 
 The API accepts loopback peers with a loopback Host header and ignores forwarded headers. Every API response uses `Cache-Control: no-store`. Execution credentials, bank URLs, and browser timeouts come from trusted server configuration selected by the resolved bank ID. The request can only select a published registration. The Docker CLI has an explicit endpoint and does not inherit the simulator environment. The simulator remains health-checkable when API configuration is absent. See the [Docker worker guide](../infrastructure/ngwi-worker/README.md) for API configuration.
 
-## Component 4 scope
+## Docker supervision and resource limits
 
 Each admitted run gets one Linux ARM64 Docker container and one fresh Java 21 worker JVM. The in-process `RunSupervisor` rejects excess work without queuing and starts one monotonic deadline at admission. The deadline includes catalog resolution, setup, attached I/O, script execution, exit, and normal cleanup. Deadline expiry yields a payload-free `TIMEOUT`. Cleanup uses one bounded budget from the start of teardown. Normal cleanup is also capped by the execution deadline, and any continuation uses only the time left in the original cleanup budget. File operations use the local filesystem and are checked against the deadline when they return.
 
-Admission defaults to two runs. `RunSupervisor.Configuration` can override the capacity and the per-container memory, CPU, PID, and shared-memory limits. The defaults are 1536 MiB of memory, two CPUs, 256 PIDs, and 128 MiB of private shared memory. Docker applies a hard memory limit with no additional swap allowance, a CPU quota, and a PID limit that counts processes and threads. The supervisor checks that the engine supports these limits before creating a container. The limits cap each container's resource use. The operator sizes the Docker host and chooses the admission capacity.
+Admission defaults to two runs. The configured execution deadline defaults to 45 seconds and the cleanup budget defaults to eight seconds. `RunSupervisor.Configuration` can override the capacity, both time budgets, and the per-container resource limits. Each container defaults to 1536 MiB of memory, two CPUs, 256 PIDs, and 128 MiB of private shared memory. Docker applies a hard memory limit with no additional swap allowance, a CPU quota, and a PID limit that counts processes and threads. The supervisor checks that the engine supports these limits before creating a container. The operator sizes the Docker host and chooses the admission capacity.
 
 The supervisor opens an exclusive lease on its private journal directory, discards unpublished journal temporary files, and reconciles existing records before admission opens. It fsyncs a launch intent before Docker create, then fsyncs the full container ID before Docker start. Intents carry a store UUID, run UUID, Docker engine ID, expected image ID, phase, and container ID when known. The simulator verifies the exact name, unique run label, image, and full ID through the same Docker engine before starting or cleaning up a container.
 
@@ -110,7 +119,7 @@ A loaded script handle keeps the loader and bundle open together. Close the hand
 
 ### Worker request and result protocol
 
-Both messages carry integer protocol version 1, a UUID run ID, and the pinned script identity (bank ID, script version, artifact revision, and artifact digest). A request adds the fully qualified implementation class, the absolute normalized bundle path resolved by the registry, and the trusted shared BankScriptConfig. A result carries exactly one payload for SUCCESS, SCRIPT_FAILURE, or WORKER_FAILURE. Success carries a complete shared BankSnapshot. Script failures carry typed operation and reason, optional trusted selector and page path, and cleanup resource labels. When a script throws an exception with a selector outside the wire format, the worker omits the selector and preserves the remaining diagnostic fields. The decoder rejects unsupported selectors supplied in a frame. Worker failures carry a fixed code for artifact verification, script loading, script execution, or cleanup. NGWI will correlate results against the admitted request's run ID and pinned identity and retains ownership of the final RunOutcome and the overall execution deadline.
+Both messages carry integer protocol version 1, a UUID run ID, and the pinned script identity (bank ID, script version, artifact revision, and artifact digest). A request adds the fully qualified implementation class, the in-container bundle path `/bundle`, and the trusted shared `BankScriptConfig`. A result carries exactly one payload for `SUCCESS`, `SCRIPT_FAILURE`, or `WORKER_FAILURE`. Success carries a complete shared `BankSnapshot`. Script failures carry typed operation and reason, optional trusted selector and page path, and cleanup resource labels. When a script throws an exception with a selector outside the wire format, the worker omits the selector and preserves the remaining diagnostic fields. The decoder rejects unsupported selectors supplied in a frame. Worker failures carry a fixed code for artifact verification, script loading, script execution, or cleanup. NGWI correlates the result with the admitted run ID and pinned identity and owns the final `RunOutcome` and execution deadline.
 
 A frame consists of a four-byte unsigned big-endian length followed by exactly that many bytes of UTF-8 JSON. The length excludes the header. Zero-length frames are invalid. The default payload limit is 1 MiB and callers can configure it from 1 byte through 16 MiB. The reader checks the length before allocating a payload buffer. The writer bounds buffered JSON before writing the header. The JSON codec rejects duplicate and unexpected fields, wrong JSON types, invalid values, unsupported versions, and extra JSON tokens. Enum values must be JSON strings that exactly match the declared names. Padded names, case changes, unknown names, and numeric representations return INVALID_MESSAGE. Timeouts and transaction dates use ISO-8601 strings, and amounts are JSON numbers that decode directly as BigDecimal. Numeric tokens may contain up to 1,000 characters, including signs, decimal points, and exponent notation. The encoder and decoder check this limit and use the same decimal parser to validate representability. Oversized tokens and unsupported decimals return INVALID_MESSAGE. The encoder validates before writing any frame bytes. Monetary values retain their exact BigDecimal precision and scale.
 
@@ -130,13 +139,16 @@ The container relay reads one request frame over Docker attach and launches `Wor
 
 The worker closes the script class loader and verified staging files, restores the thread context class loader, and removes the extracted Playwright workspace. Mock Bank V1 enables Chromium sandboxing in worker mode and its browser launcher rejects the no-sandbox flag. The container bootstrap uses a launcher that leaves process-group ownership to the private PID namespace. Bootstrap version 1 retains the existing macOS launch and cleanup checks for direct worker development tests. The standalone script CLI keeps its existing behavior. Production recovery uses Docker container IDs exclusively.
 
-## Intended run flow
+## Known limitations
 
-1. The simulator loads a fixture from `bank-scripts` and executes it against `mock-bank`.
-2. It emits diagnostics using `hintsdk` contracts. The snapshot service records the run evidence needed to reproduce the failure.
-3. The AI platform consumes run evidence and proposes a change to a synthetic script. The simulator reruns the fixture against the mock bank to assess the proposal.
-4. The dashboard displays the original run, proposed repair, and verification outcome.
+- The simulator is a loopback service for trusted local users. The Docker engine, worker image, catalog, script bundles, and journal are operator-controlled. The worker container isolates each run. The script loader uses verified bytes and assumes trusted script code.
+- The navigation guard covers top-level navigation on designated pages. Subresources and separate popups are outside its scope. Mock Bank layouts are shared by sessions within one Mock Bank process.
+- Docker daemon restart and host power-loss recovery remain unverified. An unresolved creation or ownership record keeps its admission slot reserved until reconciliation. Filesystem operations use a local filesystem and are checked against the deadline when they return.
 
-The root Maven reactor builds `hintsdk`, `ngwi-simulator`, `ngwi-worker`, `bank-script-api`, and `mock-bank-v1`. The Maven Wrapper pins Maven, the parent POM pins the build plugins, and Maven Enforcer requires Java 21. The mock bank and AI platform are independent Python 3.12 projects managed with uv. The simulator will reach the mock bank through its local service interface.
+## Future repair workflow
+
+The planned Hint SDK and snapshot service will record run evidence. The AI platform will use that evidence to propose script changes, and the simulator will rerun the fixture against Mock Bank to assess the proposal. The dashboard will display the original run, repair, and verification outcome.
+
+The root Maven reactor builds `hintsdk`, `ngwi-simulator`, `ngwi-worker`, `bank-script-api`, and `mock-bank-v1`. The Maven Wrapper pins Maven, the parent POM pins the build plugins, and Maven Enforcer requires Java 21. Mock Bank and the AI platform are independent Python 3.12 projects managed with uv. NGWI workers reach Mock Bank through its service interface on the dedicated Docker network.
 
 The snapshot service, dashboard, and infrastructure can choose their build and runtime tooling when they gain an implementation. Store snapshots and other generated local data under `.local/` when those components are added.

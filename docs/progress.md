@@ -5,8 +5,19 @@
 - **Component 1 · Project scaffold — complete.** Monorepo structure and local tooling established.
 - **Component 2 · Mock Bank — complete.** Synthetic fixtures, signed sessions, two layouts, and runtime layout switching.
 - **Component 3 · Java Bank Script — complete.** Shared API, Playwright login and extraction, standalone CLI, structured failures, and end-to-end tests.
-- **Component 4 · NGWI Simulator — in progress.** The Spring Boot health endpoint, versioned script registry, strict execution models, isolated Java worker, Docker process supervisor, concurrency control, container resource limits, REST API, and end-to-end integration tests are complete through Step 4.10.
+- **Component 4 · NGWI Simulator — complete.** The versioned script registry, strict execution models, isolated Java worker, Docker supervision and crash recovery, resource limits, loopback REST API, end-to-end tests, and final review are complete through Step 4.12.
 - **Later work.** Hint SDK diagnostics, snapshot capture and storage, the LangGraph repair workflow, and the dashboard.
+
+## Completed checkpoint · Step 4.12
+
+- The [README](../README.md#component-4--ngwi-simulator) documents local startup, bundle publication, and API calls. The [architecture](architecture.md) records the final execution flow, isolation, resource limits, and recovery behavior.
+- The final clean regression passed **515 tests** with no failures or skips. The total includes **370 Java unit tests, 74 Java integration tests** (including seven Docker acceptance tests), and **71 Mock Bank Python tests**.
+- Docker daemon restart and host power-loss recovery remain unverified. Unresolved ownership or cleanup retains the admission slot. The simulator assumes trusted local callers and trusted script bundles.
+
+## Completed checkpoint · Step 4.11
+
+- The final review fixed Docker pipe blocking on a single Java 21 virtual-thread carrier and moved worker interruption and bounded cleanup before Spring's HTTP drain. Focused regression passed 104 Java tests and one Docker integration test.
+- The worker and API models duplicate validation for trusted diagnostic fields. This remains a minor maintainability finding.
 
 ## Completed checkpoint · Step 4.10
 
@@ -43,4 +54,4 @@
 
 ## Next step
 
-**Step 4.11** awaits approval to start.
+**Component 5** awaits approval to start.

@@ -2,14 +2,14 @@
 
 A local development platform for simulating bank-script failures and evaluating future AI-assisted repairs against a mock bank and synthetic fixtures. The simulator targets Java 21. The AI platform targets Python 3.12 and will use LangGraph.
 
-Component 2 (Mock Bank) and Component 3 (Java Bank Script) are complete. The NGWI Simulator is the next component. See [Architecture](docs/architecture.md) for module boundaries and the intended run flow.
+Components 1–4 are complete. The NGWI Simulator runs the versioned Java bank script in an isolated Docker worker against the synthetic Mock Bank. See the [architecture](docs/architecture.md) and [project progress](docs/progress.md).
 
 ## Local prerequisites
 
 - JDK 21 for the bank script, simulator, and Hint SDK. Use the Maven Wrapper to run the pinned Maven version.
 - Python 3.12 and uv for the AI platform and mock bank. uv can select an existing Python 3.12 installation even when it is absent from `PATH`.
 - Git for version control.
-- Docker with Compose and Node.js for future local services and dashboard development.
+- A local Docker engine with Linux ARM64 support on a Unix socket for NGWI workers. Docker Compose and Node.js are for later components.
 
 ## Component 2 · Mock Bank
 
@@ -68,11 +68,10 @@ uv run --locked pytest -W error
 
 Component 2 completion validation on Python 3.12.12 passed with **71 tests and zero warnings**. The suite covers authentication, session continuity, both layouts, synthetic data, admin validation, and concurrent layout access.
 
-### Known simulator limitations
+### Mock Bank limitations
 
 - Mock Bank serves one synthetic user and fixed, read-only account and transaction fixtures.
 - The active layout is shared within a single worker. Run switching scenarios sequentially or use separate Mock Bank processes on different loopback ports. Restarting the server resets the layout to V1.
-- The standalone Java bank script has cross-language integration tests against Mock Bank. The NGWI Simulator remains a Maven scaffold.
 
 ## Component 3 · Java Bank Script
 
@@ -104,7 +103,7 @@ The Java CLI returns exit code 0 and writes one complete snapshot as JSON to std
 
 ### Supported Java API
 
-Use `MockBankV1Script` through the `BankScript` interface. NGWI will use this execution contract.
+Use `MockBankV1Script` through the `BankScript` interface. NGWI uses this same execution contract.
 
 ```java
 BankSnapshot run(BankScriptConfig config) throws BankScriptException;
@@ -159,9 +158,75 @@ The special value `PLAYWRIGHT_BROWSERS_PATH=0` uses `package/.local-browsers` in
 
 Component 3 validation passed with **110 Java unit tests, 63 Java integration tests, and 71 Mock Bank Python tests**. The Python suite above ran with warnings treated as errors.
 
-### Limitations deferred to Component 4
+### Standalone CLI limitations
 
-- Playwright driver creation, browser context and page creation, and synchronous cleanup can outlast the configured timeouts. The NGWI Simulator will enforce an overall deadline and run scripts in isolated worker processes.
-- An abrupt driver pipe failure can write a raw I/O stack trace directly to stderr. Isolated workers will manage stdout and stderr separately from structured results.
-- Chromium inherits Playwright's default of disabled sandboxing. Sandbox support still needs verification on the NGWI deployment platform.
+- Playwright startup and synchronous cleanup can outlast the standalone timeouts. An abrupt driver pipe failure can write a raw trace to stderr.
+- The standalone CLI uses Playwright's default Chromium sandbox setting. NGWI enables and tests Chromium's renderer sandbox in its Docker worker.
 - The navigation guard protects top-level navigation on the script's login, accounts, and transaction pages. Subresources and separate popups are outside its scope. Use the standalone script with a trusted, dedicated Mock Bank instance.
+
+## Component 4 · NGWI Simulator
+
+`ngwi-simulator` owns the REST API, script catalog, admission, and Docker lifecycle. `ngwi-worker` verifies and loads the selected artifact and executes it using the shared `bank-script-api`. Each admitted run gets its own non-root container with private PID and IPC namespaces and sandboxed Chromium. The simulator supplies credentials through the private worker exchange and returns a snapshot or structured failure after cleanup handling.
+
+### Start NGWI locally
+
+1. Start a dedicated Mock Bank over HTTPS on an address reachable from the worker network. The certificate must match the hostname used by the container. On Docker Desktop, that hostname can be `host.docker.internal`. With a development CA, use a test-only worker image that trusts the public CA certificate. Keep the server key on the host. See the [Docker worker guide](infrastructure/ngwi-worker/README.md).
+
+   ```sh
+   cd mock-bank
+   export MOCK_BANK_SESSION_SECRET="$(uv run --locked --no-dev python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+   uv run --locked --no-dev uvicorn app.main:app --host 127.0.0.1 --port 8081 \
+     --workers 1 --no-proxy-headers \
+     --ssl-certfile /absolute/path/to/server.crt --ssl-keyfile /absolute/path/to/server.key
+   ```
+
+   The loopback bind shown is for Docker Desktop. On a native Linux host, choose a test address reachable from the dedicated bridge. Keep `/admin/layout` on the loopback interface and out of reverse proxy routes.
+
+2. Build the pinned worker image and create the Docker bridge using the [worker build commands](infrastructure/ngwi-worker/README.md#docker-worker). From the repository root, publish the Mock Bank script bundle and copy the example catalog on a first run.
+
+   ```sh
+   bundle="$PWD/.local/artifacts/mock-bank/v1/example-1"
+   mkdir -p "$bundle/lib"
+   ./mvnw -pl bank-scripts/mock-bank-v1 -am -DskipTests install
+   ./mvnw -pl bank-scripts/mock-bank-v1 \
+     org.apache.maven.plugins:maven-dependency-plugin:3.10.0:copy-dependencies \
+     -DincludeScope=runtime -DexcludeArtifactIds=bank-script-api -DoutputDirectory="$bundle/lib"
+   cp bank-scripts/mock-bank-v1/target/mock-bank-v1-0.1.0-SNAPSHOT.jar "$bundle/"
+   (cd "$bundle" && shasum -a 256 mock-bank-v1-0.1.0-SNAPSHOT.jar lib/*.jar > bundle.sha256)
+   shasum -a 256 "$bundle/bundle.sha256"
+   cp ngwi-simulator/config/bank-scripts.example.json .local/catalog.json
+   ```
+
+   On Linux, `sha256sum` can replace `shasum -a 256`. Set `artifactDigest` in `.local/catalog.json` to the hash printed for `bundle.sha256`. Publish subsequent revisions to new directories.
+
+3. Copy the [Spring settings example](infrastructure/ngwi-worker/README.md#configure-the-simulator-http-api) into `.local/ngwi.properties` and set the absolute paths, image ID, and worker-reachable bank URL. Point the catalog and artifact root at `.local/catalog.json` and `.local/artifacts`. Supply `NGWI_BANK_USERNAME` and `NGWI_BANK_PASSWORD` in the simulator's environment using the synthetic demo account. Start the simulator from the repository root.
+
+   ```sh
+   ./mvnw -pl ngwi-simulator -am -DskipTests package
+   java -jar ngwi-simulator/target/ngwi-simulator-0.1.0-SNAPSHOT.jar \
+     --spring.config.additional-location="file:$PWD/.local/ngwi.properties"
+   ```
+
+### Call the API
+
+```sh
+curl -fsS http://127.0.0.1:8080/actuator/health
+curl -fsS http://127.0.0.1:8080/api/v1/scripts
+curl -i -H 'Content-Type: application/json' \
+  -d '{"bankId":"mock-bank","scriptVersion":"v1"}' http://127.0.0.1:8080/api/v1/runs
+```
+
+Omit `scriptVersion` to use the catalog default. Runs are synchronous and HTTP `200` can contain either `SUCCESS` or `SCRIPT_FAILURE`. Read the outcome's `status`. See the [full status mapping](docs/architecture.md#ngwi-rest-api).
+
+### Limits and validation
+
+- Admission defaults to two concurrent runs. Excess requests get HTTP `503` immediately. Each worker defaults to 1536 MiB of memory with no extra swap, two CPUs, 256 PIDs, and 128 MiB of shared memory. The default execution deadline is 45 seconds and the bounded cleanup budget is eight seconds. The [worker guide](infrastructure/ngwi-worker/README.md#configure-the-simulator-http-api) lists the overrides.
+- The API is local-only and assumes trusted local users, scripts, and a managed Docker engine. An unresolved container record holds an admission slot until ownership and cleanup can be verified. Docker daemon restart and host power-loss recovery remain unverified.
+- The final regression passed **515 tests** with no failures or skips. It includes 370 Java unit tests, 74 Java integration tests, and 71 Mock Bank Python tests. See the [Docker acceptance setup](infrastructure/ngwi-worker/README.md#docker-acceptance-tests) and [final checkpoint](docs/progress.md#completed-checkpoint--step-412).
+
+To repeat the full regression, configure `MOCK_BANK_IT_BASE_URL` for a dedicated local HTTP Mock Bank and the `NGWI_DOCKER_IT_*` settings for a separate HTTPS instance. Both profiles switch layouts.
+
+```sh
+./mvnw -Pmock-bank-it,docker-it clean verify
+(cd mock-bank && uv run --locked pytest -W error)
+```
