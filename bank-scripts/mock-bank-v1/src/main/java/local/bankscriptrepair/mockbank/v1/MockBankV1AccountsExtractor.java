@@ -12,6 +12,8 @@ import java.util.regex.Pattern;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import local.bankscriptrepair.bankscript.api.BankOperation;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
 import local.bankscriptrepair.bankscript.api.FailureReason;
@@ -22,6 +24,15 @@ final class MockBankV1AccountsExtractor {
     private static final Pattern ACCOUNT_NUMBER = Pattern.compile("[0-9]+");
     private static final Pattern AMOUNT = Pattern.compile("-?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\\.[0-9]{2}");
     private static final Pattern TRANSACTIONS_PATH = Pattern.compile("/accounts/([A-Za-z0-9_-]+)/transactions");
+    private final PlaywrightSnapshotCapture capture;
+
+    MockBankV1AccountsExtractor() {
+        this(PlaywrightSnapshotCapture.DISABLED);
+    }
+
+    MockBankV1AccountsExtractor(PlaywrightSnapshotCapture capture) {
+        this.capture = capture;
+    }
 
     record AccountsPage(BigDecimal totalBalance, Currency currency, List<Account> accounts) {
         AccountsPage {
@@ -44,12 +55,26 @@ final class MockBankV1AccountsExtractor {
         Page page = session.page();
         var reader = new V1PageReader(BankOperation.GET_ACCOUNTS, ACCOUNTS_PATH, config);
         var guard = session.navigationGuard();
-        reader.navigate(page, accountsUrl, guard);
+        long previousGeneration = capture.generation(page);
         try {
-            return readAccounts(page, accountsUrl, reader);
-        } finally {
-            reader.verifyNavigation(guard);
+            reader.navigate(page, accountsUrl, guard);
+            AccountsPage result;
+            try {
+                result = readAccounts(page, accountsUrl, reader);
+            } finally {
+                reader.verifyNavigation(guard);
+            }
+            observe(page, previousGeneration, accountsUrl, Outcome.SUCCESS);
+            return result;
+        } catch (BankScriptException | RuntimeException failure) {
+            observe(page, previousGeneration, accountsUrl, Outcome.FAILURE);
+            throw failure;
         }
+    }
+
+    private void observe(Page page, long previousGeneration, URI accountsUrl, Outcome outcome) {
+        PlaywrightSnapshotCapture.complete(capture.stage(page, previousGeneration, accountsUrl, BankOperation.GET_ACCOUNTS,
+                PageRole.ACCOUNTS, outcome), outcome);
     }
 
     private static AccountsPage readAccounts(Page page, URI accountsUrl, V1PageReader reader)

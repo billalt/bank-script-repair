@@ -11,12 +11,14 @@ import java.util.ServiceConfigurationError;
 
 import local.bankscriptrepair.bankscript.api.BankScript;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
+import local.bankscriptrepair.hintsdk.HtmlSnapshotCollector;
 import local.bankscriptrepair.ngwi.worker.artifact.ArtifactVerificationException;
 import local.bankscriptrepair.ngwi.worker.artifact.ArtifactVerifier;
 import local.bankscriptrepair.ngwi.worker.loading.BankScriptLoader;
 import local.bankscriptrepair.ngwi.worker.loading.BankScriptLoadingException;
 import local.bankscriptrepair.ngwi.worker.protocol.WorkerRequest;
 import local.bankscriptrepair.ngwi.worker.protocol.WorkerResult;
+import local.bankscriptrepair.ngwi.worker.protocol.SnapshotEvidence;
 
 /** Runs inside one dedicated worker JVM whose bootstrap paths came from the launcher. */
 public final class WorkerExecution {
@@ -61,14 +63,29 @@ public final class WorkerExecution {
         Thread thread = Thread.currentThread();
         ClassLoader previous = thread.getContextClassLoader();
         thread.setContextClassLoader(script.getClass().getClassLoader());
+        var collector = collector(request);
+        WorkerResult result;
         try {
-            return WorkerResult.success(request, script.run(request.config()));
+            var snapshot = collector == null ? script.run(request.config()) : script.run(request.config(), collector);
+            result = WorkerResult.success(request, snapshot);
         } catch (BankScriptException failure) {
-            return WorkerResult.scriptFailure(request, failure);
+            result = WorkerResult.scriptFailure(request, failure);
         } catch (RuntimeException | LinkageError | ServiceConfigurationError | AssertionError error) {
-            return WorkerResult.workerFailure(request, SCRIPT_EXECUTION_FAILED);
+            result = WorkerResult.workerFailure(request, SCRIPT_EXECUTION_FAILED);
         } finally {
             thread.setContextClassLoader(previous);
+        }
+        return collector == null ? result : result.withEvidence(SnapshotEvidence.encode(request, collector.captures()));
+    }
+
+    private static HtmlSnapshotCollector collector(WorkerRequest request) {
+        var plan = request.evidence();
+        if (plan == null) return null;
+        try {
+            return new HtmlSnapshotCollector(SnapshotEvidence.identity(request), plan.policy(), plan.workerTimeLeft(),
+                    plan.successes());
+        } catch (RuntimeException | LinkageError error) {
+            return null;
         }
     }
 }

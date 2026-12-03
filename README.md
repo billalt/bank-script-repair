@@ -2,7 +2,7 @@
 
 A local development platform for simulating bank-script failures and evaluating future AI-assisted repairs against a mock bank and synthetic fixtures. The simulator targets Java 21. The AI platform targets Python 3.12 and will use LangGraph.
 
-Components 1–4 are complete. The NGWI Simulator runs the versioned Java bank script in an isolated Docker worker against the synthetic Mock Bank. See the [architecture](docs/architecture.md) and [project progress](docs/progress.md).
+Components 1–5 are complete. The NGWI Simulator runs the versioned Java bank script in an isolated Docker worker against the synthetic Mock Bank. HintSDK can collect sanitized HTML evidence from those runs. See the [architecture](docs/architecture.md) and [project progress](docs/progress.md).
 
 ## Local prerequisites
 
@@ -222,7 +222,7 @@ Omit `scriptVersion` to use the catalog default. Runs are synchronous and HTTP `
 
 - Admission defaults to two concurrent runs. Excess requests get HTTP `503` immediately. Each worker defaults to 1536 MiB of memory with no extra swap, two CPUs, 256 PIDs, and 128 MiB of shared memory. The default execution deadline is 45 seconds and the bounded cleanup budget is eight seconds. The [worker guide](infrastructure/ngwi-worker/README.md#configure-the-simulator-http-api) lists the overrides.
 - The API is local-only and assumes trusted local users, scripts, and a managed Docker engine. An unresolved container record holds an admission slot until ownership and cleanup can be verified. Docker daemon restart and host power-loss recovery remain unverified.
-- The final regression passed **515 tests** with no failures or skips. It includes 370 Java unit tests, 74 Java integration tests, and 71 Mock Bank Python tests. See the [Docker acceptance setup](infrastructure/ngwi-worker/README.md#docker-acceptance-tests) and [final checkpoint](docs/progress.md#completed-checkpoint--step-412).
+- Component 4 passed **515 tests** with no failures or skips. See the [Docker acceptance setup](infrastructure/ngwi-worker/README.md#docker-acceptance-tests) and [Component 4 checkpoint](docs/progress.md#completed-checkpoint--step-412).
 
 To repeat the full regression, configure `MOCK_BANK_IT_BASE_URL` for a dedicated local HTTP Mock Bank and the `NGWI_DOCKER_IT_*` settings for a separate HTTPS instance. Both profiles switch layouts.
 
@@ -230,3 +230,23 @@ To repeat the full regression, configure `MOCK_BANK_IT_BASE_URL` for a dedicated
 ./mvnw -Pmock-bank-it,docker-it clean verify
 (cd mock-bank && uv run --locked pytest -W error)
 ```
+
+## Component 5 · HintSDK
+
+HintSDK captures HTML evidence at login, accounts, and transaction operation hooks before the relevant page closes. It captures the login form before navigation to accounts. An isolated Playwright selector strips text, values, URLs, and active content in Chromium. It preserves reviewed selector literals and uses keyed aliases for other eligible tokens. Java validates the sanitized structure and computes its SHA-256 hash.
+
+Evidence is **disabled by default**. Before enabling it, rebuild the worker image and publish the script bundle from the same release as the simulator using the [local setup](#start-ngwi-locally). Update the pinned image ID and catalog digest. Put the following settings in the ignored `.local/ngwi.properties` file. Supply `NGWI_EVIDENCE_ALIAS_KEY` separately as a stable, private 32-byte hex key.
+
+```properties
+ngwi.runtime.evidence.enabled=true
+ngwi.runtime.evidence.alias-key=${NGWI_EVIDENCE_ALIAS_KEY}
+ngwi.runtime.evidence.trusted-selectors=loginForm,sign-in-form,accountsList,transactionsTable
+ngwi.runtime.evidence.capture-timeout=100ms
+ngwi.runtime.evidence.success-interval=1h
+```
+
+Success sampling is independent per bank, script version, artifact digest, and operation. Failures bypass sampling and take priority within the run budget. The worker returns sanitized projections through authenticated IPC. NGWI validates them, verifies container cleanup, and puts accepted snapshots in a bounded in-memory handoff for `RunSupervisor.drainSnapshots()`. REST responses retain their banking payloads.
+
+Capture is best effort. A stalled Playwright driver can consume time the scrape needs, and a crash before result delivery can lose evidence. Sampling and undrained evidence reset on simulator restart. A full handoff can drop a batch. See the [HintSDK architecture](docs/architecture.md#hintsdk-html-evidence).
+
+The final regression passed **532 tests** with no failures or skips, including nine Docker acceptance tests. See the [Component 5 checkpoint](docs/progress.md#completed-checkpoint--component-5).

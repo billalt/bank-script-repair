@@ -92,7 +92,7 @@ class WorkerExecutionIT {
         var manifest = new StringBuilder();
         ClassLoader tests = WorkerExecutionIT.class.getClassLoader();
         var jars = new ArrayList<Path>();
-        for (String name : List.of(SCRIPT_CLASS, "com.microsoft.playwright.Playwright",
+        for (String name : List.of(SCRIPT_CLASS, "local.bankscriptrepair.hintsdk.DomSanitizer", "com.microsoft.playwright.Playwright",
                 "com.microsoft.playwright.impl.driver.Driver", "com.google.gson.Gson",
                 "org.jspecify.annotations.Nullable")) {
             jars.add(location(Class.forName(name, false, tests)));
@@ -275,7 +275,8 @@ class WorkerExecutionIT {
         Process process = null;
         try {
             socket = WorkerSocket.open();
-            String classpath = Arrays.stream(new Class<?>[]{WorkerMain.class, BankScript.class, JsonMapper.class,
+            String classpath = Arrays.stream(new Class<?>[]{WorkerMain.class, BankScript.class,
+                            local.bankscriptrepair.hintsdk.HtmlSnapshotCollector.class, JsonMapper.class,
                             JsonParser.class, JsonInclude.class})
                     .map(WorkerExecutionIT::location).distinct().map(Path::toString)
                     .collect(Collectors.joining(java.io.File.pathSeparator));

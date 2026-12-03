@@ -7,11 +7,13 @@ import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -23,6 +25,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.Policy;
+import local.bankscriptrepair.hintsdk.HtmlSnapshot;
 import local.bankscriptrepair.ngwi.execution.InfrastructureFailureCode;
 import local.bankscriptrepair.ngwi.execution.RunOutcome;
 import local.bankscriptrepair.ngwi.execution.RunRequest;
@@ -51,6 +55,9 @@ public final class RunSupervisor implements AutoCloseable {
     private final int capacity;
     private final Duration executionTimeout;
     private final Duration cleanupTimeout;
+    private final Policy evidencePolicy;
+    private final SnapshotSampler snapshotSampler;
+    private final ArrayBlockingQueue<List<HtmlSnapshot>> evidenceInbox = new ArrayBlockingQueue<>(16);
     private final WorkerProtocol protocol = new WorkerProtocol();
     private final Object gate = new Object();
     private final Map<UUID, Thread> active = new HashMap<>();
@@ -105,13 +112,25 @@ public final class RunSupervisor implements AutoCloseable {
     }
 
     public RunSupervisor(BankScriptRegistry registry, Configuration config) throws IOException {
+        this(registry, config, null, null);
+    }
+
+    public RunSupervisor(BankScriptRegistry registry, Configuration config, Policy evidence,
+                         Duration successInterval) throws IOException {
         this(registry, new DockerCli(config.dockerExecutable(), config.dockerSocket(), config.seccompProfile(),
                 config.network(), config.journalDirectory(), config.resources()), config.imageId(),
-                config.journalDirectory(), config.capacity(), config.executionTimeout(), config.cleanupTimeout());
+                config.journalDirectory(), config.capacity(), config.executionTimeout(), config.cleanupTimeout(), evidence,
+                evidence == null ? null : new InMemorySnapshotSampler(successInterval, 4096, System::nanoTime));
     }
 
     RunSupervisor(BankScriptRegistry registry, DockerEngine docker, String image, Path journalDirectory, int capacity,
                   Duration executionTimeout, Duration cleanupTimeout) throws IOException {
+        this(registry, docker, image, journalDirectory, capacity, executionTimeout, cleanupTimeout, null, null);
+    }
+
+    RunSupervisor(BankScriptRegistry registry, DockerEngine docker, String image, Path journalDirectory, int capacity,
+                  Duration executionTimeout, Duration cleanupTimeout, Policy evidence, SnapshotSampler sampler)
+            throws IOException {
         this.registry = Objects.requireNonNull(registry);
         this.docker = Objects.requireNonNull(docker);
         if (image == null || !image.matches("sha256:[0-9a-f]{64}") || capacity < 1) {
@@ -123,6 +142,8 @@ public final class RunSupervisor implements AutoCloseable {
         this.capacity = capacity;
         this.executionTimeout = executionTimeout;
         this.cleanupTimeout = cleanupTimeout;
+        this.evidencePolicy = evidence;
+        this.snapshotSampler = sampler;
         journal = new RunJournal(journalDirectory);
         try {
             records = new ConcurrentHashMap<>(journal.readAll());
@@ -133,6 +154,13 @@ public final class RunSupervisor implements AutoCloseable {
             journal.close();
             throw error;
         }
+    }
+
+    /** In-process handoff only. The REST API does not expose HTML evidence. */
+    public List<HtmlSnapshot> drainSnapshots() {
+        var batches = new ArrayList<List<HtmlSnapshot>>();
+        evidenceInbox.drainTo(batches);
+        return batches.stream().flatMap(List::stream).toList();
     }
 
     /** Empty indicates that admission is closed or all capacity is reserved. */
@@ -155,9 +183,9 @@ public final class RunSupervisor implements AutoCloseable {
             deadline = Deadline.after(executionTimeout);
             active.put(run, Thread.currentThread());
         }
-        try {
+        try (var evidence = new RunSnapshotDelivery(evidencePolicy, snapshotSampler, evidenceInbox::offer)) {
             ScriptRegistration registration = registry.resolve(request.bankId(), request.scriptVersion());
-            return Optional.of(execute(run, registration, Objects.requireNonNull(config.apply(registration)), deadline));
+            return Optional.of(execute(run, registration, Objects.requireNonNull(config.apply(registration)), deadline, evidence));
         } finally {
             synchronized (gate) {
                 active.remove(run);
@@ -166,16 +194,18 @@ public final class RunSupervisor implements AutoCloseable {
         }
     }
 
-    private RunOutcome execute(UUID run, ScriptRegistration registration, BankScriptConfig config, Deadline deadline) {
+    private RunOutcome execute(UUID run, ScriptRegistration registration, BankScriptConfig config, Deadline deadline,
+                               RunSnapshotDelivery evidence) {
         InfrastructureFailureCode failure = WORKER_START_FAILED;
         WorkerResult result = null;
+        WorkerRequest request = null;
         boolean timedOut = false;
         boolean interrupted = false;
         boolean verified = true;
         try {
             var identity = new ScriptIdentity(registration.bankId(), registration.scriptVersion(),
                     registration.artifactRevision(), registration.artifactDigest());
-            var request = new WorkerRequest(WorkerRequest.PROTOCOL_VERSION, run, identity,
+            request = new WorkerRequest(WorkerRequest.PROTOCOL_VERSION, run, identity,
                     registration.implementationClass(), "/bundle", config);
             var frame = new ByteArrayOutputStream();
             protocol.writeRequest(frame, request);
@@ -192,6 +222,17 @@ public final class RunSupervisor implements AutoCloseable {
                 throw new IOException("Container already started");
             }
             failure = WORKER_EXITED_UNEXPECTEDLY;
+            var planned = evidence.plan(request, deadline);
+            if (planned != request) {
+                try {
+                    var evidenceFrame = new ByteArrayOutputStream();
+                    protocol.writeRequest(evidenceFrame, planned);
+                    frame = evidenceFrame;
+                    request = planned;
+                } catch (WorkerProtocolException optionalFailure) {
+                    evidence.close();
+                }
+            }
             byte[] response;
             try {
                 response = docker.exchange(entry.containerId(), frame.toByteArray(), deadline);
@@ -252,6 +293,7 @@ public final class RunSupervisor implements AutoCloseable {
                     failure == null ? WORKER_EXITED_UNEXPECTEDLY : failure);
         } else {
             outcome = outcome(run, registration, elapsed, result);
+            evidence.accept(request, result, deadline);
         }
         LOG.info("Worker completed run={} status={} elapsed={} failure={} cleanupVerified={}", run, outcome.status(),
                 elapsed, outcome.scriptFailure() == null ? outcome.infrastructureFailure()

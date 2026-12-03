@@ -26,6 +26,8 @@ import java.util.UUID;
 import java.util.function.Function;
 
 import local.bankscriptrepair.bankscript.api.BankOperation;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.bankscript.api.BankScriptException.CleanupResource;
 import local.bankscriptrepair.bankscript.api.FailureReason;
 import local.bankscriptrepair.bankscript.api.TransactionType;
@@ -56,7 +58,15 @@ public final class WorkerProtocol {
 
     static final int MAX_NUMERIC_TOKEN_CHARS = 1_000;
 
-    private static final JsonMapper JSON = JsonMapper.builder(JsonFactory.builder()
+    // Result evidence is an opaque string. Wrong-shaped evidence can contain numbers, so defer the
+    // stricter numeric limit to validation of the core fields. The outer frame is still size-bounded.
+    private static final JsonFactory RESULT_FRAMES = JsonFactory.builder()
+            .streamReadConstraints(StreamReadConstraints.builder().maxNumberLength(MAX_MESSAGE_BYTES).build())
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .disable(StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION)
+            .build();
+
+    static final JsonMapper JSON = JsonMapper.builder(JsonFactory.builder()
                     .streamReadConstraints(StreamReadConstraints.builder()
                             .maxNumberLength(MAX_NUMERIC_TOKEN_CHARS)
                             .build())
@@ -85,6 +95,8 @@ public final class WorkerProtocol {
                     .addDeserializer(Status.class, exactEnum(Status.class))
                     .addDeserializer(WorkerFailureCode.class, exactEnum(WorkerFailureCode.class))
                     .addDeserializer(BankOperation.class, exactEnum(BankOperation.class))
+                    .addDeserializer(Outcome.class, exactEnum(Outcome.class))
+                    .addDeserializer(PageRole.class, exactEnum(PageRole.class))
                     .addDeserializer(FailureReason.class, exactEnum(FailureReason.class))
                     .addDeserializer(CleanupResource.class, exactEnum(CleanupResource.class))
                     .addDeserializer(TransactionType.class, exactEnum(TransactionType.class)))
@@ -116,7 +128,24 @@ public final class WorkerProtocol {
     }
 
     public void writeResult(OutputStream output, WorkerResult result) throws WorkerProtocolException {
-        write(output, result);
+        try {
+            write(output, result);
+        } catch (WorkerProtocolException error) {
+            if (result == null || result.evidence() == null || error.code() == IO_ERROR) throw error;
+            if (error.code() == MESSAGE_TOO_LARGE) {
+                String failures = SnapshotEvidence.failureOnly(result.evidence());
+                if (failures != null) {
+                    try {
+                        write(output, result.withEvidence(failures));
+                        return;
+                    } catch (WorkerProtocolException retry) {
+                        if (retry.code() == IO_ERROR) throw retry;
+                    }
+                }
+            }
+            // The encoder buffers before writing. Fall back to the core result if evidence cannot fit.
+            write(output, result.withEvidence(null));
+        }
     }
 
     private <T> T read(InputStream input, Class<T> type) throws WorkerProtocolException {
@@ -141,17 +170,24 @@ public final class WorkerProtocol {
         }
         try {
             String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
-            try (JsonParser parser = JSON.createParser(json)) {
-                validateNumericTokens(parser);
+            boolean resultFrame = type == WorkerResult.class;
+            try (JsonParser parser = createFrameParser(json, resultFrame)) {
+                validateNumericTokens(parser, resultFrame);
             }
-            T value = JSON.readValue(json, type);
-            if (value != null) {
-                return value;
+            try (JsonParser parser = createFrameParser(json, resultFrame)) {
+                T value = JSON.readValue(parser, type);
+                if (value != null) {
+                    return value;
+                }
             }
         } catch (CharacterCodingException | JacksonException error) {
             // Parser errors may include credentials, banking data, or other sensitive fields.
         }
         throw new WorkerProtocolException(INVALID_MESSAGE);
+    }
+
+    private static JsonParser createFrameParser(String json, boolean resultFrame) {
+        return resultFrame ? RESULT_FRAMES.createParser(json) : JSON.createParser(json);
     }
 
     private void write(OutputStream output, Object value) throws WorkerProtocolException {
@@ -164,7 +200,7 @@ public final class WorkerProtocol {
             JSON.writeValue(buffer, value);
             payload = buffer.bytes.toByteArray();
             try (JsonParser parser = JSON.createParser(payload)) {
-                validateNumericTokens(parser);
+                validateNumericTokens(parser, false);
             }
         } catch (JacksonException error) {
             throw new WorkerProtocolException(buffer.exceeded ? MESSAGE_TOO_LARGE : INVALID_MESSAGE);
@@ -177,8 +213,15 @@ public final class WorkerProtocol {
         }
     }
 
-    private static void validateNumericTokens(JsonParser parser) throws WorkerProtocolException {
+    private static void validateNumericTokens(JsonParser parser, boolean resultFrame) throws WorkerProtocolException {
         for (JsonToken token; (token = parser.nextToken()) != null;) {
+            if (resultFrame && token == JsonToken.PROPERTY_NAME && "evidence".equals(parser.currentName())
+                    && parser.streamReadContext().getParent().inRoot()) {
+                // This top-level field is not part of the bank result. Its decoder accepts only strings.
+                parser.nextToken();
+                parser.skipChildren();
+                continue;
+            }
             if (token.isNumeric() && parser.getStringLength() > MAX_NUMERIC_TOKEN_CHARS) {
                 throw new WorkerProtocolException(INVALID_MESSAGE);
             }

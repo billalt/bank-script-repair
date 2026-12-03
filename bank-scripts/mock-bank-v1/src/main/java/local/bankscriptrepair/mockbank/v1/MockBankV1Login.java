@@ -19,6 +19,9 @@ import com.microsoft.playwright.Route;
 import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.options.ServiceWorkerPolicy;
 import local.bankscriptrepair.bankscript.api.BankOperation;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.Pending;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
 import local.bankscriptrepair.bankscript.api.FailureReason;
@@ -39,6 +42,16 @@ final class MockBankV1Login {
             "NODE_DEBUG_NATIVE", "",
             "NODE_OPTIONS", "",
             "SSLKEYLOGFILE", "");
+
+    private final PlaywrightSnapshotCapture capture;
+
+    MockBankV1Login() {
+        this(PlaywrightSnapshotCapture.DISABLED);
+    }
+
+    MockBankV1Login(PlaywrightSnapshotCapture capture) {
+        this.capture = capture;
+    }
 
     AuthenticatedSession login(BankScriptConfig config) throws BankScriptException {
         Objects.requireNonNull(config, "config");
@@ -71,10 +84,12 @@ final class MockBankV1Login {
                             Objects.requireNonNull(System.getProperty("ngwi.worker.chromium.registration")));
                 }
                 playwright = Playwright.create(new Playwright.CreateOptions().setEnv(driverEnvironment));
+                capture.register(playwright);
                 browser = playwright.chromium().launch(launch);
                 context = browser.newContext(new Browser.NewContextOptions()
                         .setServiceWorkers(ServiceWorkerPolicy.BLOCK));
                 page = context.newPage();
+                capture.track(page);
                 context.setDefaultTimeout(config.selectorTimeout().toMillis());
                 context.setDefaultNavigationTimeout(config.navigationTimeout().toMillis());
             } catch (TimeoutError error) {
@@ -94,10 +109,12 @@ final class MockBankV1Login {
         }
     }
 
-    private static V1NavigationGuard signIn(Page page, BankScriptConfig config, BrowserCleanup cleanup)
+    private V1NavigationGuard signIn(Page page, BankScriptConfig config, BrowserCleanup cleanup)
             throws BankScriptException {
         URI loginUrl = config.baseUri().resolve(LOGIN_PATH);
         URI accountsUrl = config.baseUri().resolve(ACCOUNTS_PATH);
+        long previousGeneration = capture.generation(page);
+        Pending evidence = null;
         try {
             var guard = new V1NavigationGuard(page, config.navigationTimeout().toMillis(), cleanup);
             var reader = new V1PageReader(BankOperation.LOGIN, LOGIN_PATH, config);
@@ -121,13 +138,27 @@ final class MockBankV1Login {
                 throw failure(FailureReason.NAVIGATION_FAILED, V1Selectors.LOGIN_BUTTON, LOGIN_PATH);
             }
 
+            evidence = capture.stage(page, previousGeneration, loginUrl, BankOperation.LOGIN, PageRole.LOGIN_FORM);
             new V1PageReader(BankOperation.LOGIN, ACCOUNTS_PATH, config).navigate(page, accountsUrl, guard);
+            PlaywrightSnapshotCapture.complete(evidence, Outcome.SUCCESS);
             return guard;
         } catch (TimeoutError error) {
+            recordLoginFailure(page, previousGeneration, loginUrl, evidence);
             throw failure(FailureReason.TIMEOUT, null, LOGIN_PATH);
         } catch (PlaywrightException error) {
+            recordLoginFailure(page, previousGeneration, loginUrl, evidence);
             throw failure(FailureReason.NAVIGATION_FAILED, null, LOGIN_PATH);
+        } catch (BankScriptException | RuntimeException error) {
+            recordLoginFailure(page, previousGeneration, loginUrl, evidence);
+            throw error;
         }
+    }
+
+    private void recordLoginFailure(Page page, long previousGeneration, URI loginUrl, Pending evidence) {
+        PlaywrightSnapshotCapture.complete(evidence == null || evidence == Pending.NONE
+                ? capture.stage(page, previousGeneration, loginUrl, BankOperation.LOGIN, PageRole.LOGIN_FORM,
+                    Outcome.FAILURE) : evidence,
+                Outcome.FAILURE);
     }
 
     private static Response submit(Page page, Locator button, URI loginUrl, URI accountsUrl, BankScriptConfig config,

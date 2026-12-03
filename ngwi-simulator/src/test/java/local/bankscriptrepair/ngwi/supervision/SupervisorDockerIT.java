@@ -18,6 +18,7 @@ import java.util.Currency;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
@@ -38,7 +39,11 @@ import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
 
 import local.bankscriptrepair.bankscript.api.BankOperation;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.FailureReason;
+import local.bankscriptrepair.hintsdk.HtmlSnapshotCollector;
+import local.bankscriptrepair.mockbank.v1.HintSnapshotProbeScript;
+import local.bankscriptrepair.mockbank.v1.MockBankV1Script;
 import local.bankscriptrepair.ngwi.NgwiSimulatorApplication;
 import local.bankscriptrepair.ngwi.execution.ExecutionJson;
 import local.bankscriptrepair.ngwi.execution.RunOutcome;
@@ -83,7 +88,12 @@ class SupervisorDockerIT {
     }
 
     private ConfigurableApplicationContext startApi(Path artifactRoot, RunSupervisor.Configuration config) {
-        return new SpringApplicationBuilder(NgwiSimulatorApplication.class).properties(Map.ofEntries(
+        return startApi(artifactRoot, config, false);
+    }
+
+    private ConfigurableApplicationContext startApi(Path artifactRoot, RunSupervisor.Configuration config,
+                                                    boolean evidence) {
+        var builder = new SpringApplicationBuilder(NgwiSimulatorApplication.class).properties(Map.ofEntries(
                 Map.entry("ngwi.catalog-path", temporary.resolve("catalog.json").toString()),
                 Map.entry("ngwi.artifact-root", artifactRoot.toString()),
                 Map.entry("ngwi.runtime.docker-executable", config.dockerExecutable().toString()),
@@ -104,7 +114,13 @@ class SupervisorDockerIT {
                 Map.entry("ngwi.banks.mock-bank.password", BANK_PASSWORD),
                 Map.entry("ngwi.banks.mock-bank.launch-timeout", "15s"),
                 Map.entry("ngwi.banks.mock-bank.navigation-timeout", "15s"),
-                Map.entry("ngwi.banks.mock-bank.selector-timeout", "5s"))).run("--server.port=0");
+                Map.entry("ngwi.banks.mock-bank.selector-timeout", "5s")));
+        if (evidence) {
+            builder.properties("ngwi.runtime.evidence.enabled=true",
+                    "ngwi.runtime.evidence.alias-key=" + "1".repeat(64),
+                    "ngwi.runtime.evidence.trusted-selectors=loginForm,sign-in-form,accountsList,transactionsTable");
+        }
+        return builder.run("--server.port=0");
     }
 
     @Test void runsV1ThenReportsV2LoginFailureAndRecoversAfterRestoringV1() throws Exception {
@@ -136,6 +152,68 @@ class SupervisorDockerIT {
             }
             assertSnapshot(run(client, base, 200));
             assertTrue(scopeContainers(scope()).isEmpty());
+        }
+    }
+
+    @Test void collectsSanitizedEvidenceInsidePinnedWorkerWithoutChangingRunOutcome() throws Exception {
+        Path bundle = fixtureBundle(HintSnapshotProbeScript.class, true);
+        try (var app = startApi(bundle.getParent(), settings);
+             var client = HttpClient.newHttpClient();
+             var admin = adminClient()) {
+            URI base = apiBase(app);
+            try {
+                setLayout(admin, "v1");
+                assertSnapshot(run(client, base, 200));
+                setLayout(admin, "v2");
+                var result = run(client, base, 200);
+                assertEquals(RunStatus.SCRIPT_FAILURE, result.status(), result::toString);
+                assertEquals(BankOperation.LOGIN, result.scriptFailure().operation());
+                assertEquals(FailureReason.SELECTOR_MISMATCH, result.scriptFailure().failureReason());
+                assertTrue(scopeContainers(scope()).isEmpty());
+            } finally {
+                setLayout(admin, "v1");
+            }
+        }
+    }
+
+    @Test void deliversSampledSuccessesAndUnsampledFailuresThroughWorkerIpc() throws Exception {
+        Path bundle = fixtureBundle(HintSnapshotProbeScript.class, true);
+        registryFor(bundle, V1_SCRIPT);
+        try (var app = startApi(bundle.getParent(), settings, true);
+             var client = HttpClient.newHttpClient();
+             var admin = adminClient()) {
+            var supervisor = app.getBean(RunSupervisor.class);
+            URI base = apiBase(app);
+            try {
+                setLayout(admin, "v1");
+                var request = runRequest(base, RUN_REQUEST, REQUEST_TIMEOUT);
+                var first = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+                var second = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+                String scope = scope();
+                await(() -> scopeContainers(scope).size() == 2 ? Boolean.TRUE : null);
+                assertSnapshot(outcome(first.get(45, TimeUnit.SECONDS), 200));
+                assertSnapshot(outcome(second.get(45, TimeUnit.SECONDS), 200));
+                var success = supervisor.drainSnapshots();
+                assertEquals(3, success.size());
+                assertTrue(success.stream().allMatch(snapshot -> snapshot.outcome() == Outcome.SUCCESS));
+                assertEquals(Set.of(BankOperation.LOGIN, BankOperation.GET_ACCOUNTS, BankOperation.GET_TRANSACTIONS),
+                        Set.copyOf(success.stream().map(snapshot -> snapshot.operation()).toList()));
+                assertTrue(success.stream().anyMatch(snapshot -> snapshot.operation() == BankOperation.LOGIN
+                        && snapshot.sanitizedHtml().contains("loginForm")));
+                assertSnapshot(run(client, base, 200));
+                assertTrue(supervisor.drainSnapshots().isEmpty());
+                setLayout(admin, "v2");
+                var result = run(client, base, 200);
+                assertEquals(RunStatus.SCRIPT_FAILURE, result.status());
+                assertEquals(FailureReason.SELECTOR_MISMATCH, result.scriptFailure().failureReason());
+                var failure = supervisor.drainSnapshots();
+                assertEquals(1, failure.size());
+                assertEquals(Outcome.FAILURE, failure.getFirst().outcome());
+                assertTrue(failure.getFirst().sanitizedHtml().contains("sign-in-form"));
+                assertTrue(scopeContainers(scope()).isEmpty());
+            } finally {
+                setLayout(admin, "v1");
+            }
         }
     }
 
@@ -271,6 +349,10 @@ class SupervisorDockerIT {
     }
 
     private Path fixtureBundle(Class<?> script) throws Exception {
+        return fixtureBundle(script, false);
+    }
+
+    private Path fixtureBundle(Class<?> script, boolean includeMockBank) throws Exception {
         Path bundle = Files.createDirectory(temporary.resolve("fixture"));
         String implementation = script.getName();
         String classFile = implementation.replace('.', '/') + ".class";
@@ -281,10 +363,40 @@ class SupervisorDockerIT {
             contents.transferTo(archive);
             archive.closeEntry();
         }
-        String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(jar)));
-        Files.writeString(bundle.resolve("bundle.sha256"), digest + "  fixture.jar\n");
+        if (includeMockBank) {
+            Path mockBankJar = moduleJar(MockBankV1Script.class);
+            Path sdkJar = moduleJar(HtmlSnapshotCollector.class);
+            try (var paths = Files.walk(bankBundle)) {
+                for (Path dependency : paths.filter(path -> path.getFileName().toString().endsWith(".jar")).toList()) {
+                    if (!dependency.getFileName().equals(mockBankJar.getFileName())
+                            && !dependency.getFileName().equals(sdkJar.getFileName())) {
+                        Files.copy(dependency, bundle.resolve(dependency.getFileName()));
+                    }
+                }
+            }
+            Files.copy(mockBankJar, bundle.resolve(mockBankJar.getFileName()));
+            Files.copy(sdkJar, bundle.resolve(sdkJar.getFileName()));
+        }
+        var manifest = new StringBuilder();
+        try (var paths = Files.list(bundle)) {
+            for (var entry : paths.sorted().toList()) {
+                var digest = MessageDigest.getInstance("SHA-256");
+                try (var data = new java.security.DigestInputStream(Files.newInputStream(entry), digest)) {
+                    data.transferTo(java.io.OutputStream.nullOutputStream());
+                }
+                manifest.append(HexFormat.of().formatHex(digest.digest())).append("  ")
+                        .append(entry.getFileName()).append('\n');
+            }
+        }
+        Files.writeString(bundle.resolve("bundle.sha256"), manifest);
         registryFor(bundle, implementation);
         return bundle;
+    }
+
+    private static Path moduleJar(Class<?> type) throws Exception {
+        Path jar = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        assertTrue(Files.isRegularFile(jar), "Run the Docker acceptance profile via Maven verify");
+        return jar;
     }
 
     @Test void recoveryRemovesDetachedTermResistantDescendantsAndPreservesUnrelatedContainer() throws Exception {

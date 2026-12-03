@@ -7,6 +7,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import tools.jackson.databind.annotation.JsonDeserialize;
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
 import local.bankscriptrepair.bankscript.api.BankScriptException.CleanupResource;
@@ -22,7 +23,18 @@ public record WorkerResult(
         Status status,
         BankSnapshot snapshot,
         ScriptFailure scriptFailure,
-        WorkerFailureCode workerFailureCode) {
+        WorkerFailureCode workerFailureCode,
+        @JsonDeserialize(using = SnapshotEvidence.OptionalField.class) String evidence) {
+
+    public WorkerResult(int protocolVersion, UUID runId, ScriptIdentity script, Status status,
+                        BankSnapshot snapshot, ScriptFailure scriptFailure, WorkerFailureCode workerFailureCode) {
+        this(protocolVersion, runId, script, status, snapshot, scriptFailure, workerFailureCode, null);
+    }
+
+    public WorkerResult withEvidence(String evidence) {
+        return new WorkerResult(protocolVersion, runId, script, status, snapshot, scriptFailure, workerFailureCode,
+                evidence);
+    }
 
     public enum Status {
         SUCCESS,

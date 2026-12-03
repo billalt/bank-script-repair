@@ -4,4 +4,9 @@ package local.bankscriptrepair.bankscript.api;
 @FunctionalInterface
 public interface BankScript {
     BankSnapshot run(BankScriptConfig config) throws BankScriptException;
+
+    /** Existing scripts can ignore optional HTML evidence. */
+    default BankSnapshot run(BankScriptConfig config, BankOperationObserver observer) throws BankScriptException {
+        return run(config);
+    }
 }

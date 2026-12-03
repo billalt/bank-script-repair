@@ -9,6 +9,7 @@ import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 
 import local.bankscriptrepair.ngwi.worker.protocol.WorkerProtocol;
+import local.bankscriptrepair.ngwi.worker.protocol.SnapshotEvidence;
 import local.bankscriptrepair.ngwi.worker.transport.WorkerSocket;
 
 /** The container's attached streams carry one frame in each direction. */
@@ -60,6 +61,9 @@ public final class ContainerRelay {
             var result = socket.exchange(request, codec, timeouts);
             if (!worker.waitFor(4, TimeUnit.SECONDS) || worker.exitValue() != 0) {
                 throw new IOException("Worker exit failed");
+            }
+            if (result.evidence() != null && SnapshotEvidence.decode(request, result).isEmpty()) {
+                result = result.withEvidence(null);
             }
             codec.writeResult(System.out, result);
             System.out.flush();

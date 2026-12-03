@@ -3,7 +3,9 @@ package local.bankscriptrepair.ngwi.api;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.Map;
+import java.util.Set;
 
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -17,6 +19,7 @@ import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.context.event.EventListener;
 
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.Policy;
 import local.bankscriptrepair.ngwi.registry.BankScriptRegistry;
 import local.bankscriptrepair.ngwi.supervision.RunSupervisor;
 
@@ -55,7 +58,13 @@ class ApiConfiguration {
     @Bean(destroyMethod = "close")
     @ConditionalOnProperty(prefix = "ngwi", name = {"catalog-path", "artifact-root", "runtime.image-id"})
     RunSupervisor runSupervisor(BankScriptRegistry registry, Settings settings) throws IOException {
-        return new RunSupervisor(registry, settings.runtime().configuration());
+        var runtime = settings.runtime();
+        var evidence = runtime.evidence();
+        if (evidence == null || !Boolean.TRUE.equals(evidence.enabled())) {
+            return new RunSupervisor(registry, runtime.configuration());
+        }
+        return new RunSupervisor(registry, runtime.configuration(), evidence.policy(),
+                evidence.successInterval() == null ? Duration.ofHours(1) : evidence.successInterval());
     }
 
     @ConfigurationProperties("ngwi")
@@ -67,13 +76,31 @@ class ApiConfiguration {
 
     record RuntimeSettings(Path dockerExecutable, Path dockerSocket, Path seccompProfile, String network,
                            String imageId, Path journalDirectory, Integer capacity, Duration executionTimeout,
-                           Duration cleanupTimeout, RunSupervisor.ResourceLimits resources) {
+                           Duration cleanupTimeout, RunSupervisor.ResourceLimits resources, EvidenceSettings evidence) {
         RunSupervisor.Configuration configuration() {
             return new RunSupervisor.Configuration(dockerExecutable, dockerSocket, seccompProfile, network, imageId,
                     journalDirectory, capacity == null ? RunSupervisor.DEFAULT_CAPACITY : capacity,
                     executionTimeout == null ? Duration.ofSeconds(45) : executionTimeout,
                     cleanupTimeout == null ? Duration.ofSeconds(8) : cleanupTimeout,
                     resources == null ? RunSupervisor.ResourceLimits.DEFAULT : resources);
+        }
+    }
+
+    record EvidenceSettings(Boolean enabled, Duration successInterval, String aliasKey, Set<String> trustedSelectors,
+                            Duration captureTimeout) {
+        Policy policy() {
+            if (aliasKey == null || !aliasKey.matches("[0-9a-fA-F]{64}")) {
+                throw new IllegalArgumentException("Snapshot evidence requires a 32-byte hex key");
+            }
+            var defaults = Policy.defaults(trustedSelectors == null ? Set.of() : trustedSelectors,
+                    HexFormat.of().parseHex(aliasKey));
+            return captureTimeout == null ? defaults : new Policy(captureTimeout, defaults.headroom(),
+                    defaults.maxNodes(), defaults.maxDepth(), defaults.maxSnapshotBytes(), defaults.maxRunBytes(),
+                    defaults.trustedSelectors(), defaults.aliasKey());
+        }
+
+        @Override public String toString() {
+            return "EvidenceSettings[enabled=" + enabled + "]";
         }
     }
 }

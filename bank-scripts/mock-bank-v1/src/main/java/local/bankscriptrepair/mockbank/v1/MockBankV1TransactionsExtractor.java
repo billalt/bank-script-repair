@@ -14,6 +14,8 @@ import com.microsoft.playwright.Page;
 import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.TimeoutError;
 import local.bankscriptrepair.bankscript.api.BankOperation;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
 import local.bankscriptrepair.bankscript.api.BankScriptException.CleanupResource;
@@ -25,23 +27,43 @@ import local.bankscriptrepair.mockbank.v1.MockBankV1AccountsExtractor.Account;
 import static local.bankscriptrepair.mockbank.v1.BankUrls.ACCOUNTS_PATH;
 
 final class MockBankV1TransactionsExtractor {
+    private final PlaywrightSnapshotCapture capture;
+
+    MockBankV1TransactionsExtractor() {
+        this(PlaywrightSnapshotCapture.DISABLED);
+    }
+
+    MockBankV1TransactionsExtractor(PlaywrightSnapshotCapture capture) {
+        this.capture = capture;
+    }
+
     List<Transaction> extract(AuthenticatedSession session, BankScriptConfig config, Account account)
             throws BankScriptException {
         URI destination = validateDestination(account, config.baseUri());
         var reader = new V1PageReader(BankOperation.GET_TRANSACTIONS, destination.getRawPath(), config);
         Page page = openPage(session, reader);
+        capture.track(page);
         var cleanup = new BrowserCleanup();
         Throwable primary = null;
         try {
-            return extract(page, config, account, destination, reader, cleanup);
+            var result = extract(page, config, account, destination, reader, cleanup);
+            observe(page, destination, Outcome.SUCCESS);
+            return result;
         } catch (BankScriptException | RuntimeException | Error failure) {
             primary = failure;
+            if (!(failure instanceof Error)) observe(page, destination, Outcome.FAILURE);
             throw failure;
         } finally {
+            capture.forget(page);
             // The session still owns the page if this close fails.
             cleanup.attempt(CleanupResource.PAGE, page::close);
             cleanup.finish(primary);
         }
+    }
+
+    private void observe(Page page, URI destination, Outcome outcome) {
+        PlaywrightSnapshotCapture.complete(capture.stage(page, 0, destination, BankOperation.GET_TRANSACTIONS,
+                PageRole.TRANSACTIONS, outcome), outcome);
     }
 
     private static Page openPage(AuthenticatedSession session, V1PageReader reader) throws BankScriptException {

@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import local.bankscriptrepair.bankscript.api.AccountSnapshot;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver;
 import local.bankscriptrepair.bankscript.api.BankScript;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankScriptException;
@@ -12,10 +13,16 @@ import local.bankscriptrepair.bankscript.api.BankSnapshot;
 public final class MockBankV1Script implements BankScript {
     @Override
     public BankSnapshot run(BankScriptConfig config) throws BankScriptException {
-        var accountsExtractor = new MockBankV1AccountsExtractor();
-        var transactionsExtractor = new MockBankV1TransactionsExtractor();
+        return run(config, BankOperationObserver.DISABLED);
+    }
 
-        AuthenticatedSession session = new MockBankV1Login().login(config);
+    @Override
+    public BankSnapshot run(BankScriptConfig config, BankOperationObserver observer) throws BankScriptException {
+        var capture = new PlaywrightSnapshotCapture(observer);
+        var accountsExtractor = new MockBankV1AccountsExtractor(capture);
+        var transactionsExtractor = new MockBankV1TransactionsExtractor(capture);
+
+        AuthenticatedSession session = new MockBankV1Login(capture).login(config);
         Throwable primary = null;
         try {
             var accountsPage = accountsExtractor.extract(session, config);

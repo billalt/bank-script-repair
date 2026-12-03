@@ -7,18 +7,26 @@ import java.util.UUID;
 
 import javax.lang.model.SourceVersion;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 
 /** A trusted request assembled by NGWI after resolving the catalog registration. */
+@JsonInclude(JsonInclude.Include.NON_NULL)
 public record WorkerRequest(
         int protocolVersion,
         UUID runId,
         ScriptIdentity script,
         String implementationClass,
         String bundleLocation,
-        BankScriptConfig config) {
+        BankScriptConfig config,
+        SnapshotEvidence.Plan evidence) {
 
     public static final int PROTOCOL_VERSION = 1;
+
+    public WorkerRequest(int protocolVersion, UUID runId, ScriptIdentity script, String implementationClass,
+                         String bundleLocation, BankScriptConfig config) {
+        this(protocolVersion, runId, script, implementationClass, bundleLocation, config, null);
+    }
 
     public WorkerRequest {
         requireProtocolVersion(protocolVersion);

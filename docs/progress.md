@@ -6,7 +6,16 @@
 - **Component 2 · Mock Bank — complete.** Synthetic fixtures, signed sessions, two layouts, and runtime layout switching.
 - **Component 3 · Java Bank Script — complete.** Shared API, Playwright login and extraction, standalone CLI, structured failures, and end-to-end tests.
 - **Component 4 · NGWI Simulator — complete.** The versioned script registry, strict execution models, isolated Java worker, Docker supervision and crash recovery, resource limits, loopback REST API, end-to-end tests, and final review are complete through Step 4.12.
-- **Later work.** Hint SDK diagnostics, snapshot capture and storage, the LangGraph repair workflow, and the dashboard.
+- **Component 5 · HintSDK — complete.** Optional HTML capture, browser-side sanitization, structural hashing, concurrent success sampling, authenticated worker IPC, and final review are complete.
+- **Later work.** Snapshot storage, the LangGraph repair workflow, and the dashboard.
+
+## Completed checkpoint · Component 5
+
+- Mock Bank V1 captures evidence at login, accounts, and transaction operation boundaries. The isolated selector preserves reviewed literals, aliases other eligible tokens with HMAC-SHA-256, and sends sanitized structure for Java validation and structural SHA-256 hashing.
+- The bounded in-memory sampler defaults to one success per bank, script version, artifact digest, and operation per hour after delivery. Failures bypass sampling. Authenticated IPC carries validated projections to a bounded host handoff after verified container cleanup. Evidence is opt-in and requires a matching worker image. REST responses retain their banking payloads.
+- Final review isolated malformed optional evidence from the banking result and retained failure evidence when the frame could fit it without success evidence.
+- The final regression passed **532 tests** with no failures or skips. This includes **385 Java unit tests, 76 Java integration tests** (nine Docker acceptance tests), and **71 Mock Bank Python tests**.
+- Playwright capture remains best effort during driver stalls. Worker crashes can lose undelivered evidence. The sampler and handoff reset on restart. See the [configuration](../README.md#component-5--hintsdk) and [architecture](architecture.md#hintsdk-html-evidence).
 
 ## Completed checkpoint · Step 4.12
 
@@ -54,4 +63,4 @@
 
 ## Next step
 
-**Component 5** awaits approval to start.
+**Component 6** awaits approval to start.
