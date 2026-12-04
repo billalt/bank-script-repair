@@ -1,0 +1,444 @@
+"""Focused tests for local automation that need neither Docker nor Maven."""
+import json
+from pathlib import Path
+import socket
+import tempfile
+import unittest
+from zipfile import ZipFile
+from unittest.mock import Mock, patch
+
+import dev
+
+import artifact
+from artifact import SCRIPT, prepare, publish, verify
+from dev import Stack
+
+
+class ArtifactTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.bundle = self.root / "bundle"
+        self.bundle.mkdir()
+        (self.bundle / "lib").mkdir()
+        self.catalog = self.root / "catalog.json"
+        self.catalog.write_text(json.dumps({"banks": [{"bankId": "other", "scripts": [{"scriptVersion": "v9"}]}]}))
+        self.script = self.bundle / "mock-bank-v1.jar"
+        self.write_script("first")
+
+    def write_script(self, contents):
+        with ZipFile(self.script, "w") as jar:
+            jar.writestr(SCRIPT.replace(".", "/") + ".class", contents)
+
+    def test_publish_is_idempotent_and_preserves_revisions_and_other_banks(self):
+        first = prepare(self.bundle)
+        path = publish(self.bundle, self.root / "artifacts", self.catalog)
+        catalog = self.catalog.stat().st_ino
+        self.assertEqual(path, publish(self.bundle, self.root / "artifacts", self.catalog))
+        self.assertEqual(catalog, self.catalog.stat().st_ino)
+        self.write_script("second")
+        second = prepare(self.bundle)
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(path, publish(self.bundle, self.root / "artifacts", self.catalog))
+        self.assertEqual(first, verify(path))
+        self.assertTrue(path.stat().st_mode & 0o005)
+        self.assertEqual("other", json.loads(self.catalog.read_text())["banks"][0]["bankId"])
+
+    def test_cached_revision_is_verified_once_and_must_match_expected_digest(self):
+        value = prepare(self.bundle)
+        revision = publish(self.bundle, self.root / "artifacts", self.catalog)
+        with patch.object(artifact, "verify", wraps=verify) as verify_once:
+            self.assertEqual(revision, publish(revision, self.root / "artifacts", self.catalog, expected=value))
+            verify_once.assert_called_once_with(revision)
+        with self.assertRaisesRegex(ValueError, "expected digest"):
+            publish(revision, self.root / "artifacts", self.catalog, expected="0" * 64)
+
+    def test_rejects_tampered_bundle_without_publishing(self):
+        prepare(self.bundle)
+        self.write_script("tampered")
+        original = self.catalog.read_bytes()
+        with self.assertRaises(ValueError):
+            publish(self.bundle, self.root / "artifacts", self.catalog)
+        self.assertEqual(original, self.catalog.read_bytes())
+        self.assertEqual([], list((self.root / "artifacts/mock-bank/v1").iterdir()))
+
+    def test_rejects_shared_api_classes(self):
+        library = self.bundle / "lib/dependency.jar"
+        with ZipFile(library, "w") as jar:
+            jar.writestr("local/bankscriptrepair/bankscript/api/BankScript.class", "shared")
+        with self.assertRaisesRegex(ValueError, "shared API"):
+            prepare(self.bundle)
+
+    def test_rejects_manifest_class_path(self):
+        with ZipFile(self.bundle / "lib/dependency.jar", "w") as jar:
+            jar.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nClass-Path: extra.jar\r\n")
+        with self.assertRaisesRegex(ValueError, "Class-Path"):
+            prepare(self.bundle)
+
+
+class LifecycleTest(unittest.TestCase):
+    def test_does_not_signal_unowned_listener(self):
+        with tempfile.TemporaryDirectory() as temp, socket.socket() as listener:
+            stack = Stack(Path(temp), "ngwi-dev-test")
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            stack.ports = {"bank": listener.getsockname()[1]}
+            with self.assertRaisesRegex(RuntimeError, "without a verified owner"):
+                stack.stop_service("bank")
+            with socket.create_connection(listener.getsockname(), timeout=1):
+                pass
+
+
+class ComposeTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.stack = Stack(Path(temp.name), "ngwi-dev-test")
+        self.stack.settings = {"owner": "test-owner"}
+        self.stack.env = {key: "fixture" for key in dev.SECRETS}
+        self.stack.ports = {name: defaults[0] for name, defaults in dev.PORTS.items()}
+        self.services = {
+            service: {"volumes": [{"type": "volume", "source": volume, "target": target, "volume": {}}]}
+            for service, (volume, target) in dev.DATA_MOUNTS.items()
+        }
+        for service, mapping in dev.PUBLISHED_PORTS.items():
+            self.services[service]["ports"] = [
+                {"target": target, "published": str(self.stack.ports[name]), "host_ip": "127.0.0.1", "protocol": "tcp"}
+                for target, name in mapping.items()
+            ]
+        self.services["postgres"]["environment"] = {
+            "POSTGRES_DB": "snapshots", "POSTGRES_USER": "fixture", "POSTGRES_PASSWORD": "fixture",
+        }
+        self.services["minio"]["environment"] = {
+            "MINIO_ROOT_USER": "fixture", "MINIO_ROOT_PASSWORD": "fixture",
+        }
+        self.model = {"services": self.services, "volumes": {
+            volume: {"name": f"{self.stack.project}_{volume}", "labels": {dev.LABEL: "test-owner"}}
+            for volume in dev.VOLUMES
+        }}
+        self.stack.compose = Mock(side_effect=self.compose)
+        self.stack.docker = Mock(side_effect=lambda *args, **options: json.dumps([
+            f"{key}={value}" for key, value in self.services[args[-1]]["environment"].items()
+        ]))
+        self.stack.ownership = Mock(return_value="test-owner")
+        self.stack.prepare_minio = Mock()
+
+    def compose(self, *args, **options):
+        command = args[0]
+        if command == "config":
+            return json.dumps(self.model)
+        if command == "ps":
+            return args[-1]
+        if command == "port":
+            port = {("redis", 6379): "redis", ("postgres", 5432): "postgres",
+                    ("minio", 9000): "minio", ("minio", 9001): "console"}[args[1:]]
+            return f"127.0.0.1:{self.stack.ports[port]}"
+        if args[-1] == "ping":
+            return "PONG"
+
+    def test_checks_stopped_containers_then_allows_compose_to_reconcile(self):
+        with patch.object(dev, "http", return_value=b""):
+            self.stack.infrastructure()
+        calls = [call.args for call in self.stack.compose.call_args_list]
+        up = next(call for call in calls if call[0] == "up")
+        self.assertNotIn("--no-recreate", up)
+        self.assertNotIn("--force-recreate", up)
+        for service in ("postgres", "minio"):
+            self.assertLess(calls.index(("ps", "--all", "--quiet", service)), calls.index(up))
+            self.assertGreater(calls.index(("ps", "--quiet", service)), calls.index(up))
+
+    def test_refuses_credential_drift_before_recreating_containers(self):
+        self.stack.docker.side_effect = None
+        self.stack.docker.return_value = json.dumps([
+            "POSTGRES_DB=snapshots", "POSTGRES_USER=fixture", "POSTGRES_PASSWORD=different",
+        ])
+        with self.assertRaisesRegex(RuntimeError, "container credentials differ"):
+            self.stack.infrastructure()
+        self.assertFalse(any(call.args[0] == "up" for call in self.stack.compose.call_args_list))
+
+    def test_refuses_non_loopback_binding_before_recreation(self):
+        self.services["redis"]["ports"][0]["host_ip"] = "0.0.0.0"
+        with self.assertRaisesRegex(RuntimeError, "persisted loopback bindings"):
+            self.stack.infrastructure()
+        self.assertFalse(any(call.args[0] == "up" for call in self.stack.compose.call_args_list))
+
+    def test_refuses_changed_volume_definition_or_mount_before_recreation(self):
+        for label in ("definition", "mount"):
+            with self.subTest(label=label):
+                with patch.dict(self.model["volumes"]["redis-sampling"], driver="changed") if label == "definition" else (
+                    patch.dict(self.services["redis"]["volumes"][0], target="/other")
+                ):
+                    with self.assertRaisesRegex(RuntimeError, f"volume|data {label}"):
+                        self.stack.infrastructure()
+                self.assertFalse(any(call.args[0] == "up" for call in self.stack.compose.call_args_list))
+
+
+class BuildTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.stack = Stack(self.root / "state", "ngwi-dev-test")
+        self.stack.ca.parent.mkdir()
+        self.stack.ca.write_text("public CA")
+        worker = self.root / "infrastructure/ngwi-worker"
+        worker.mkdir(parents=True)
+        (worker / "Dockerfile").write_text("FROM worker")
+        local = Path(dev.__file__).parent
+        (self.root / ".mvn").mkdir()
+        (self.root / "mvnw").touch()
+        (self.root / "pom.xml").write_text("parent")
+        for module in {m for modules in dev.BUILD_GROUPS.values() for m in modules}:
+            directory = self.root / module
+            (directory / "src/main").mkdir(parents=True)
+            (directory / "pom.xml").write_text(module)
+        self.context = self.root / "ngwi-worker/target/docker"
+        self.bundle = self.root / "bank-scripts/mock-bank-v1/target/artifact-bundle"
+        patcher = patch.multiple(dev, ROOT=self.root, WORKER=worker, CONTEXT=self.context, BUNDLE=self.bundle, LOCAL=local)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.stack.image = Mock(return_value="sha256:" + "7" * 64)
+        self.stack.cmd = Mock(side_effect=self.build_outputs)
+        self.stack.docker = Mock()
+
+    def build_outputs(self, args, **options):
+        if args[0] != "./mvnw":
+            venv = self.stack.venv / "bin"
+            venv.mkdir(parents=True, exist_ok=True)
+            (venv / "python").touch()
+            return 0
+        for module in args[2].split(","):
+            if module in dev.APPS:
+                target = self.root / module / "target"
+                target.mkdir(exist_ok=True)
+                (target / f"{module}-test.jar").write_text(module)
+        if any("docker-worker" in arg for arg in args):
+            (self.context / "lib").mkdir(parents=True, exist_ok=True, mode=0o755)
+            (self.context / "Dockerfile").write_text("FROM worker")
+            (self.context / "ngwi-worker.jar").write_text("worker")
+            (self.context / "lib/dependency.jar").write_text("dependency")
+        if any("artifact-bundle" in arg for arg in args):
+            self.bundle.mkdir(parents=True, exist_ok=True)
+            with ZipFile(self.bundle / "mock-bank-v1.jar", "w") as jar:
+                jar.writestr(SCRIPT.replace(".", "/") + ".class", dev.build_keys()["bank-script"])
+            prepare(self.bundle)
+
+    def projects(self):
+        return [call.args[0][2] for call in self.stack.cmd.call_args_list if call.args[0][0] == "./mvnw"]
+
+    def test_first_build_then_reuses_all_groups_and_checks_uv_without_sync(self):
+        self.stack.build(False)
+        self.assertEqual([",".join(group[0] for group in dev.BUILD_GROUPS.values())], self.projects())
+        self.stack.cmd.reset_mock()
+        self.stack.docker.reset_mock()
+        self.stack.build(False)
+        self.assertEqual([], self.projects())
+        self.stack.docker.assert_not_called()
+        self.assertEqual("--check", self.stack.cmd.call_args.args[0][-1])
+        self.assertEqual(1, self.stack.cmd.call_count)
+
+    def test_smoke_image_builds_do_not_invalidate_the_managed_cache(self):
+        images = {}
+
+        def docker(*args, **options):
+            tag = args[args.index("--tag") + 1]
+            # BuildKit can return a different image ID for identical input.
+            images[tag] = f"sha256:{docker.call_count:064x}"
+
+        docker = Mock(side_effect=docker)
+        self.stack.image = images.get
+        self.stack.docker = docker
+        self.stack.build(False)
+        managed_image = self.stack.image_id
+        smoke = Stack(self.root / "smoke", "ngwi-test-aaaaaaaaaa", isolated=True)
+        smoke.ca.parent.mkdir()
+        smoke.ca.write_text("a different public CA")
+        smoke.image = images.get
+        smoke.docker = docker
+        smoke.cmd = Mock(side_effect=self.build_outputs)
+        smoke.build(False)
+        self.assertEqual(4, docker.call_count)
+        self.assertNotEqual(managed_image, smoke.image_id)
+        docker.reset_mock()
+        self.stack.build(False)
+        docker.assert_not_called()
+        self.assertEqual(managed_image, self.stack.image_id)
+
+    def test_dependency_aware_fingerprints(self):
+        cases = {
+            "snapshot-service": {"snapshot-service"},
+            "ngwi-simulator": {"ngwi-simulator"},
+            "ngwi-worker": {"ngwi-simulator", "worker-context"},
+            dev.SCRIPT_MODULE: {"bank-script"},
+            "hintsdk": set(dev.BUILD_GROUPS),
+            dev.API: set(dev.BUILD_GROUPS),
+        }
+        for module, affected in cases.items():
+            with self.subTest(module=module):
+                original = dev.build_keys()
+                (self.root / module / "src/main/changed.txt").touch()
+                changed = dev.build_keys()
+                self.assertEqual(affected, {group for group in original if original[group] != changed[group]})
+
+    def test_rebuilds_only_missing_or_corrupt_outputs(self):
+        self.stack.build(False)
+        self.stack.app_jars["snapshot-service"].unlink()
+        (self.stack.state / "build/docker/lib/dependency.jar").write_text("corrupted")
+        self.stack.cmd.reset_mock()
+        self.stack.build(False)
+        self.assertEqual(["snapshot-service,ngwi-worker"], self.projects())
+        self.assertTrue(self.stack.app_jars["snapshot-service"].is_file())
+
+    def test_republishes_changed_script_using_only_artifact_group(self):
+        self.stack.build(False)
+        previous = self.stack.revision
+        self.stack.cmd.reset_mock()
+        (self.root / dev.SCRIPT_MODULE / "src/main/updated").touch()
+        self.stack.build(False)
+        self.assertEqual([dev.SCRIPT_MODULE], self.projects())
+        self.assertNotEqual(previous, self.stack.revision)
+        self.assertTrue(previous.is_dir())
+
+
+class MinioTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.stack = Stack(Path(temp.name), "ngwi-dev-test")
+        self.stack.env = dict(zip(("SNAPSHOT_MINIO_ROOT_USER", "SNAPSHOT_MINIO_ROOT_PASSWORD",
+                                   "SNAPSHOT_S3_ACCESS_KEY", "SNAPSHOT_S3_SECRET_KEY"),
+                                  ("fake-root", "fake-password", "fake-service", "fake-key")))
+        self.stack.image = Mock(return_value="image")
+        bucket = dev.BUCKET
+        self.policy = {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation"], "Resource": [f"arn:aws:s3:::{bucket}"]},
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": [f"arn:aws:s3:::{bucket}/*"]},
+        ]}
+        self.ready = self.response(
+            {"status": "success", "permission": "private"},
+            {"status": "success", "policyInfo": {"Policy": self.policy}},
+            {"status": "success", "userStatus": "enabled", "policyName": bucket, "accessKey": "fake-service"},
+            {"service_access": True},
+        )
+
+    def response(self, *records):
+        return "\n".join(json.dumps(record) for record in records)
+
+    def error(self, code):
+        return {"status": "error", "error": {"cause": {"error": {"Code": code}}}}
+
+    def test_first_initialization_then_read_only_validation(self):
+        missing = self.response(self.error("NoSuchBucket"), self.error("XMinioAdminNoSuchPolicy"),
+                                self.error("XMinioAdminNoSuchUser"), {"service_access": False})
+        self.stack.docker = Mock(side_effect=[missing, "", self.ready, self.ready])
+        self.stack.prepare_minio()
+        self.stack.prepare_minio()
+        scripts = [call.kwargs["input"] for call in self.stack.docker.call_args_list]
+        for command in (b"mc mb", b"policy create", b"user add", b"policy attach"):
+            self.assertEqual([False, True, False, False], [command in script for script in scripts])
+
+    def test_unexpected_lookup_error_does_not_provision(self):
+        self.stack.docker = Mock(return_value=self.response(
+            self.error("AccessDenied"), self.error("XMinioAdminNoSuchPolicy"),
+            self.error("XMinioAdminNoSuchUser"), {"service_access": False}))
+        with self.assertRaisesRegex(RuntimeError, "verify MinIO"):
+            self.stack.prepare_minio()
+        self.stack.docker.assert_called_once()
+
+
+class RestartTest(unittest.TestCase):
+    def test_catalog_updates_keep_ngwi_running_and_only_changed_app_restarts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            stack = Stack(state, "ngwi-dev-test")
+            stack.ports = {"bank": 18081, "snapshot": 18082, "ngwi": 18080, "redis": 16380}
+            stack.env = {key: "fixture" for key in dev.SECRETS}
+            stack.image_id = "sha256:" + "2" * 64
+            stack.socket = "/fixture/docker.sock"
+            stack.venv = state / "venv"
+            stack.cert.mkdir()
+            for filename in ("server.crt", "server.key"):
+                (stack.cert / filename).touch()
+            stack.app_jars = {name: state / (name + ".jar") for name in dev.APPS}
+            for path in stack.app_jars.values():
+                path.write_text("original")
+            active = {}
+
+            def launch(args, **options):
+                name = args[-2]
+                active[name] = dev.read(state / (name + ".launch"))["identity"]
+                return Mock()
+
+            stack.prerequisites = stack.setup = stack.certificates = stack.infrastructure = stack.build = Mock()
+            stack.check_port = Mock()
+            stack.ready = Mock(return_value=True)
+            stack.service_locked = Mock(side_effect=lambda name: name in active)
+            stack.owner = Mock(side_effect=active.get)
+            stack.stop_service = Mock(side_effect=active.pop)
+            bundle = state / "bundle"
+            bundle.mkdir()
+
+            def publish_revision(content):
+                with ZipFile(bundle / "mock-bank-v1.jar", "w") as jar:
+                    jar.writestr(SCRIPT.replace(".", "/") + ".class", content)
+                prepare(bundle)
+                return publish(bundle, stack.artifacts, stack.catalog)
+
+            with patch.object(dev.subprocess, "Popen", side_effect=launch):
+                first = publish_revision("original")
+                stack.up()
+                original = dict(active)
+                latest = publish_revision("updated")
+                stack.up()
+                self.assertNotEqual(first, latest)
+                self.assertEqual(latest.name, dev.read(stack.catalog)["banks"][0]["scripts"][0]["artifactRevision"])
+                self.assertEqual(original, active)
+                stack.app_jars["snapshot-service"].write_text("new")
+                stack.up()
+                stack.stop_service.assert_called_once_with("snapshot")
+                self.assertNotEqual(original["snapshot"], active["snapshot"])
+                self.assertEqual(original["bank"], active["bank"])
+                self.assertEqual(original["ngwi"], active["ngwi"])
+
+
+class SmokeNetworkTest(unittest.TestCase):
+    def test_reclaims_only_owned_idle_worker_bridges_by_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stack = Stack(root / "ngwi-test-aaaaaaaaaa", "ngwi-test-aaaaaaaaaa", isolated=True)
+            owner = "b" * 32
+            projects = ["ngwi-dev", *(f"ngwi-test-{number:010x}" for number in range(1, 6))]
+            for project in projects:
+                state = root / project
+                state.mkdir()
+                dev.save(state / "environment.json",
+                         {"checkout": str(dev.ROOT), "owner": owner, "project": project})
+
+            def docker(*args, **options):
+                if args[0] == "ps":
+                    return "running" if args[-1].endswith("0000000001") else ""
+                if args[1] == "inspect":
+                    name = args[2]
+                    index = name.removesuffix("-worker")[-1]
+                    return json.dumps([{"Name": name, "Id": index * 64, "Driver": "bridge",
+                                        "Labels": {dev.LABEL: "foreign" if index == "2" else owner},
+                                        "Containers": {"attached": {}} if index == "3" else {}}])
+                return None
+
+            stack.docker = Mock(side_effect=docker)
+            self.assertEqual(2, stack.reclaim_test_networks())
+            removals = [call.args for call in stack.docker.call_args_list if call.args[:2] == ("network", "rm")]
+            self.assertEqual([("network", "rm", "4" * 64), ("network", "rm", "5" * 64)], removals)
+
+    def test_isolated_shutdown_releases_bridges_without_removing_volumes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stack = Stack(Path(temp), "ngwi-test-aaaaaaaaaa", isolated=True)
+            stack.setup = Mock(return_value=True)
+            stack.stop_service = Mock()
+            stack.compose = Mock()
+            stack.ownership = Mock(return_value="owner")
+            stack.remove_idle_worker_network = Mock(return_value=True)
+            stack.down()
+            stack.compose.assert_called_once_with("down", "-t", "15", *dev.SERVICES, timeout=65)
+            stack.remove_idle_worker_network.assert_called_once_with(stack.network, "owner")

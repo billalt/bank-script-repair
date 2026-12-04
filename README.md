@@ -170,50 +170,48 @@ Component 3 validation passed with **110 Java unit tests, 63 Java integration te
 
 ### Start NGWI locally
 
-1. Start a dedicated Mock Bank over HTTPS on an address reachable from the worker network. The certificate must match the hostname used by the container. On Docker Desktop, that hostname can be `host.docker.internal`. With a development CA, use a test-only worker image that trusts the public CA certificate. Keep the server key on the host. See the [Docker worker guide](infrastructure/ngwi-worker/README.md).
+On an ARM64 Mac with Docker Desktop running, Java 21 on PATH, Python 3.9 or later, uv, and OpenSSL 3, run this from the checkout:
 
-   ```sh
-   cd mock-bank
-   export MOCK_BANK_SESSION_SECRET="$(uv run --locked --no-dev python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-   uv run --locked --no-dev uvicorn app.main:app --host 127.0.0.1 --port 8081 \
-     --workers 1 --no-proxy-headers \
-     --ssl-certfile /absolute/path/to/server.crt --ssl-keyfile /absolute/path/to/server.key
-   ```
+```sh
+./dev.sh up
+./dev.sh status
+./dev.sh logs ngwi
+./dev.sh test
+./dev.sh down
+```
 
-   The loopback bind shown is for Docker Desktop. On a native Linux host, choose a test address reachable from the dedicated bridge. Keep `/admin/layout` on the loopback interface and out of reverse proxy routes.
+`up` starts Redis, PostgreSQL, and MinIO, provisions a private bucket and restricted storage credentials, publishes the Mock Bank V1 bundle, and starts Mock Bank over verified HTTPS, Snapshot Service, and NGWI. It enables Redis sampling and asynchronous snapshot storage for this local stack. `up --rebuild` forces Java and worker image builds. `restart` stops and starts the owned services. `logs` shows recent host logs by default and accepts `setup`, `bank`, `snapshot`, `ngwi`, `redis`, `postgres`, or `minio`.
 
-2. Build the pinned worker image and create the Docker bridge using the [worker build commands](infrastructure/ngwi-worker/README.md#docker-worker). From the repository root, publish the Mock Bank script bundle and copy the example catalog on a first run.
+The build cache tracks Snapshot Service, NGWI, the worker Docker context, and the bank script bundle separately. Maven may rebuild shared modules in the selected reactor. Only the affected outputs are promoted, and local cache hits verify the service JARs, Docker context and image IDs, and published script revision. Publishing a new script revision takes effect on the next run without restarting NGWI. MinIO startup validates the private bucket and restricted credentials and initializes resources only when confirmed missing. An unchanged Python environment passes uv's locked check without a synchronization run. The base and TLS worker image tags are scoped to the Compose project, so a smoke build leaves the managed stack's image pins intact.
 
-   ```sh
-   bundle="$PWD/.local/artifacts/mock-bank/v1/example-1"
-   mkdir -p "$bundle/lib"
-   ./mvnw -pl bank-scripts/mock-bank-v1 -am -DskipTests install
-   ./mvnw -pl bank-scripts/mock-bank-v1 \
-     org.apache.maven.plugins:maven-dependency-plugin:3.10.0:copy-dependencies \
-     -DincludeScope=runtime -DexcludeArtifactIds=bank-script-api -DoutputDirectory="$bundle/lib"
-   cp bank-scripts/mock-bank-v1/target/mock-bank-v1-0.1.0-SNAPSHOT.jar "$bundle/"
-   (cd "$bundle" && shasum -a 256 mock-bank-v1-0.1.0-SNAPSHOT.jar lib/*.jar > bundle.sha256)
-   shasum -a 256 "$bundle/bundle.sha256"
-   cp ngwi-simulator/config/bank-scripts.example.json .local/catalog.json
-   ```
+The default Compose project is `ngwi-dev` and private state lives under `.local/dev`. Default loopback ports are 18080 for NGWI, 18081 for HTTPS Mock Bank, 18082 for Snapshot Service, 16380 for Redis, 15433 for PostgreSQL, and 29000/29001 for MinIO S3/console. Set `DEV_NGWI_PORT`, `DEV_BANK_PORT`, `DEV_SNAPSHOT_PORT`, `DEV_REDIS_PORT`, `SNAPSHOT_DB_PORT`, `SNAPSHOT_MINIO_PORT`, or `SNAPSHOT_MINIO_CONSOLE_PORT` before first startup. The selected ports are persisted. To use a separate stack, choose both a unique `DEV_PROJECT` and an ignored state directory with `DEV_STATE_DIR`. Keep ports distinct. Compose recreates owned service containers when their configuration changes. Before recreation, the orchestrator checks ownership, persisted credentials, named volume mappings, and loopback bindings. It stops if those checks fail. Keep the state directory with its Docker volumes. If a step fails, inspect `./dev.sh logs setup` and the named service log, then rerun `./dev.sh up`. If a host service survives loss of its ownership helper, the orchestrator refuses to stop it or reuse its occupied port.
 
-   On Linux, `sha256sum` can replace `shasum -a 256`. Set `artifactDigest` in `.local/catalog.json` to the hash printed for `bundle.sha256`. Publish subsequent revisions to new directories.
+The public development CA is at `.local/dev/tls/ca.crt`. Private keys and credentials stay in the private state directory. The worker image includes only the public CA. For direct Mock Bank requests use `curl --cacert .local/dev/tls/ca.crt https://127.0.0.1:18081/admin/layout`. The orchestrator does not install Keychain trust.
 
-3. Copy the [Spring settings example](infrastructure/ngwi-worker/README.md#configure-the-simulator-http-api) into `.local/ngwi.properties` and set the absolute paths, image ID, and worker-reachable bank URL. Point the catalog and artifact root at `.local/catalog.json` and `.local/artifacts`. Supply `NGWI_BANK_USERNAME` and `NGWI_BANK_PASSWORD` in the simulator's environment using the synthetic demo account. Start the simulator from the repository root.
+`test` starts a separate project with ephemeral port assignments and a fresh Redis namespace, database, and bucket. It checks V1 results and stored evidence, exercises the V2 selector failure, downloads failure evidence, and restores V1 before shutdown. Teardown stops the isolated services and releases their Docker networks while retaining the test state and named volumes for inspection. If Docker exhausts its default network address pools, the smoke test can reclaim idle, ownership-verified worker networks from earlier smoke runs and retry startup once. The smoke test allows a bounded retry for success evidence because the first Redis reservation can time out during connection setup. Normal `up` does not switch layouts or submit banking runs.
 
-   ```sh
-   ./mvnw -pl ngwi-simulator -am -DskipTests package
-   java -jar ngwi-simulator/target/ngwi-simulator-0.1.0-SNAPSHOT.jar \
-     --spring.config.additional-location="file:$PWD/.local/ngwi.properties"
-   ```
+### Publish to the managed local stack
+
+Use `./dev.sh up` to build and publish the script from this checkout. To publish only Mock Bank V1 to an initialized stack, run these commands from the checkout root after any running `dev.sh up` or `dev.sh test` build finishes. Use the same `DEV_STATE_DIR` as the target stack.
+
+```sh
+state_dir="${DEV_STATE_DIR:-.local/dev}"
+test -f "$state_dir/ngwi.properties" && test -f "$state_dir/catalog.json" &&
+./mvnw -pl bank-scripts/mock-bank-v1 -am -Partifact-bundle -Dmaven.test.skip=true \
+  -Dproject.build.outputTimestamp=2020-01-01T00:00:00Z clean package &&
+python3 -B infrastructure/local/artifact.py publish \
+  bank-scripts/mock-bank-v1/target/artifact-bundle "$state_dir/artifacts" "$state_dir/catalog.json"
+```
+
+The publisher verifies the bundle, creates an immutable digest-named revision, and atomically updates the managed catalog. Build the bundle against the same shared API and worker release used by the running stack. NGWI resolves the updated catalog on its next request. The next `./dev.sh up` reconciles the catalog with the checkout's bundle. For manual service configuration, see the [worker guide](infrastructure/ngwi-worker/README.md) and [Snapshot Service guide](snapshot-service/README.md).
 
 ### Call the API
 
 ```sh
-curl -fsS http://127.0.0.1:8080/actuator/health
-curl -fsS http://127.0.0.1:8080/api/v1/scripts
+curl -fsS http://127.0.0.1:18080/actuator/health
+curl -fsS http://127.0.0.1:18080/api/v1/scripts
 curl -i -H 'Content-Type: application/json' \
-  -d '{"bankId":"mock-bank","scriptVersion":"v1"}' http://127.0.0.1:8080/api/v1/runs
+  -d '{"bankId":"mock-bank","scriptVersion":"v1"}' http://127.0.0.1:18080/api/v1/runs
 ```
 
 Omit `scriptVersion` to use the catalog default. Runs are synchronous and HTTP `200` can contain either `SUCCESS` or `SCRIPT_FAILURE`. Read the outcome's `status`. See the [full status mapping](docs/architecture.md#ngwi-rest-api).
@@ -278,9 +276,11 @@ The final regression passed **549 tests** with zero failures or skips, including
 
 The private snapshot service stores sanitized HTML by content hash in MinIO and observation metadata in PostgreSQL. NGWI can publish through an opt-in, bounded local spool without adding storage I/O to the banking request. The default delivery mode remains in memory. See the [storage setup and simulator configuration](snapshot-service/README.md).
 
-Step 7.4 passed **573 tests** with zero failures or skips, including the real Docker worker, Redis, MinIO, and PostgreSQL suites. For equivalent coverage, enable the storage tests and worker-to-storage case using the settings in the [snapshot service test guide](snapshot-service/README.md#focused-acceptance) and supply the [Redis acceptance settings](infrastructure/README.md#redis-sampling) to the Maven run.
+Component 7 is complete. [`./dev.sh up`](#start-ngwi-locally) prepares the managed local stack, and `./dev.sh test` exercises it in a separate Compose project. The final Step 7.5 gate passed **20 focused automation tests**, **573 full-regression tests** with zero failures or skips, and the live smoke test. Manual verification confirmed artifact hot reload without an NGWI restart, worker image reuse after a smoke run, and preservation of existing evidence through a controlled restart. See the [completed checkpoint](docs/progress.md#completed-checkpoint--step-75).
 
-Step 7.5 local end-to-end validation is pending. Physical power-loss recovery remains unverified. The pinned MinIO Community image is for isolated synthetic testing. See the [Component 7 review](docs/progress.md#checkpoint--step-74).
+The developer workflow targets ARM64 Docker Desktop. Each project builds its initial worker images and then reuses verified image IDs while inputs remain unchanged. Keep the private state directory with its named volumes. Smoke tests remove their bridges but retain state and named volumes for inspection. The pinned MinIO Community image is for isolated synthetic testing. Persistence was verified through a controlled restart. Physical power-loss recovery and Redis failover remain unverified.
+
+For full regression coverage, enable the storage tests and worker-to-storage case using the [snapshot service test guide](snapshot-service/README.md#focused-acceptance) and supply the [Redis acceptance settings](infrastructure/README.md#redis-sampling) to Maven.
 
 ## Component 8 · Kafka delivery plan
 

@@ -8,15 +8,24 @@
 - **Component 4 · NGWI Simulator — complete.** The versioned script registry, strict execution models, isolated Java worker, Docker supervision and crash recovery, resource limits, loopback REST API, end-to-end tests, and final review are complete through Step 4.12.
 - **Component 5 · HintSDK — complete.** Optional HTML capture, browser-side sanitization, structural hashing, concurrent success sampling, authenticated worker IPC, and final review are complete.
 - **Component 6 · Redis distributed snapshot sampling — complete.** The optional sampler, acceptance tests, final review, and full regression are complete through Step 6.4.
-- **Component 7 · Snapshot storage — in progress.** The storage service and asynchronous delivery are implemented. Step 7.5 local end-to-end validation is pending.
+- **Component 7 · Snapshot storage — complete.** The snapshot service, asynchronous delivery, and local development automation are complete through Step 7.5.
 - **Component 8 · Kafka delivery — design approved.** The [approved direction](architecture.md#component-8--kafka-delivery-plan) targets 15,000 banks and covers durable offset handling, Redis cooldowns, and reliable post-storage failure events.
 - **Later work.** The LangGraph repair workflow and the dashboard.
+
+## Completed checkpoint · Step 7.5
+
+- `./dev.sh up` prepares private state, TLS, Compose infrastructure, a private MinIO bucket and restricted service credentials, worker images, the script catalog, and the host services. Compose reconciles owned containers after checking persisted credentials, named-volume mappings, and loopback bindings. MinIO startup uses read-only checks for existing resources. Host service owners use private Unix sockets for shutdown.
+- Dependency-aware Maven caches track Snapshot Service, NGWI, the worker context, and the script bundle separately. Project-scoped image tags prevent isolated smoke builds from changing managed image pins. The `artifact-bundle` profile excludes the shared API, verifies checksums, and publishes immutable revisions through an atomic catalog update. A live REST run picked up a new script revision without an NGWI restart.
+- Isolated smoke runs release their bridges and preserve named volumes. When Docker exhausts its default subnet pools, startup can reclaim up to two verified idle worker bridges from earlier smoke runs and retry once. Network ownership and checkout locking were reviewed and tested.
+- The final gate passed **20 focused automation tests** and **573 full-regression tests** with zero failures or skips. The full suite included **406 Java unit tests**, **96 Java integration tests** with Docker, Redis, PostgreSQL, and MinIO coverage, and **71 Mock Bank Python tests**. The automated smoke test verified V1 over HTTPS, two accounts, ten transactions, 32950.50 USD, persisted success and V2 `LOGIN / SELECTOR_MISMATCH` evidence, and restoration of V1.
+- A managed restart after the smoke run reused both worker image IDs and preserved credentials, TLS files, Docker volumes, PostgreSQL observations, and MinIO HTML. Seven existing observations matched their persisted HTML SHA-256 hashes and byte lengths before and after restart. An expiring Redis probe retained its original value and absolute expiry.
+- The workflow targets ARM64 Docker Desktop. Each project needs an initial image build. Cold Redis connections can miss the first bounded success sample, so the smoke test allows a limited retry. Test state and volumes remain available after teardown. Controlled restart was verified. Physical power-loss recovery and Redis failover remain unverified.
 
 ## Checkpoint · Step 7.4
 
 - Hardened storage receipts to check all observation metadata and both hashes, forced synchronous PostgreSQL commits, and protected the spool lock from competing openers in the same JVM. Newly created spool directories are synced through their parents.
 - **573 tests passed with zero failures or skips** across the clean regression. This includes **406 Java unit tests, 96 Java integration tests** (nine real Redis, 11 Docker worker, and nine MinIO/PostgreSQL acceptance tests), and **71 Mock Bank Python tests**.
-- The diff audit found no added credentials, generated files, or temporary artifacts. Step 7.5 local end-to-end validation is pending. Physical power-loss durability and Redis failover remain unverified. Evidence may still be lost before spool publication or beyond the configured limits.
+- The diff audit found no added credentials, generated files, or temporary artifacts. Physical power-loss durability and Redis failover remain unverified. Evidence may still be lost before spool publication or beyond the configured limits.
 
 ## Checkpoint · Step 7.3
 
@@ -102,4 +111,4 @@
 
 ## Next step
 
-**Step 7.5** local end-to-end validation is pending.
+**Component 8** has an [approved Kafka integration plan](architecture.md#component-8--kafka-delivery-plan) and remains pending implementation.
