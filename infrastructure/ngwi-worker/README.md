@@ -1,11 +1,9 @@
 # Docker worker
 
-The simulator uses an operator-controlled Docker endpoint on a Unix socket. Build the pinned Linux ARM64 image from the repository root. The build context contains only the worker JAR, its runtime dependencies, and the Dockerfile.
+The simulator uses an operator-controlled Docker endpoint on a Unix socket. Build the pinned Linux ARM64 image from the repository root. The Maven package phase prepares the Dockerfile, worker JAR, and runtime dependencies in `ngwi-worker/target/docker/`.
 
 ```sh
 ./mvnw -pl ngwi-worker -am -Pdocker-worker -DskipTests clean package
-cp infrastructure/ngwi-worker/Dockerfile ngwi-worker/target/docker/
-cp ngwi-worker/target/ngwi-worker-0.1.0-SNAPSHOT.jar ngwi-worker/target/docker/ngwi-worker.jar
 docker build --platform linux/arm64 --iidfile ngwi-worker/target/docker/image.id ngwi-worker/target/docker
 docker network create ngwi-worker
 ```
