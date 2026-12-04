@@ -86,6 +86,10 @@ public final class SnapshotEvidence {
     }
 
     public static List<HtmlSnapshot> decode(WorkerRequest request, WorkerResult result) {
+        return decodeCaptures(request, result).stream().map(Capture::snapshot).toList();
+    }
+
+    public static List<Capture> decodeCaptures(WorkerRequest request, WorkerResult result) {
         String encoded = result.evidence();
         var plan = request.evidence();
         if (plan == null || encoded == null || encoded.length() > MAX_ENCODED_CHARS
@@ -97,7 +101,7 @@ public final class SnapshotEvidence {
                 return List.of();
             }
             var successSeen = EnumSet.noneOf(BankOperation.class);
-            var snapshots = new ArrayList<HtmlSnapshot>();
+            var snapshots = new ArrayList<Capture>();
             int available = plan.policy().maxRunBytes();
             for (var entry : batch.snapshots()) {
                 if (entry.observedAt().isBefore(plan.issuedAt()) || entry.observedAt().isAfter(plan.expiresAt())
@@ -112,7 +116,7 @@ public final class SnapshotEvidence {
                 var accepted = capture.orElseThrow();
                 available -= accepted.size();
                 if (available < 0) return List.of();
-                snapshots.add(accepted.snapshot());
+                snapshots.add(accepted);
             }
             return List.copyOf(snapshots);
         } catch (RuntimeException | LinkageError error) {

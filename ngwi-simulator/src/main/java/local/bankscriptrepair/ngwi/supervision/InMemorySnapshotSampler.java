@@ -7,7 +7,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.function.LongSupplier;
 
-/** Expired successes are reclaimed on reservation. A full table declines new keys. */
+/** Pending leases and delivered cooldowns expire independently. */
 final class InMemorySnapshotSampler implements SnapshotSampler {
     private final long intervalNanos;
     private final int capacity;
@@ -23,25 +23,32 @@ final class InMemorySnapshotSampler implements SnapshotSampler {
         this.nanoTime = Objects.requireNonNull(nanoTime);
     }
 
-    @Override public Optional<Reservation> reserve(Key key, Budget budget) {
-        return reserve(key);
+    synchronized Optional<Reservation> reserve(Key key) {
+        return reserve(key, null);
     }
 
-    synchronized Optional<Reservation> reserve(Key key) {
+    @Override public synchronized Optional<Reservation> reserve(Key key, Budget budget) {
         Objects.requireNonNull(key);
         long now = nanoTime.getAsLong();
-        entries.values().removeIf(entry -> entry.delivered && now - entry.deliveredAt >= intervalNanos);
+        entries.values().removeIf(entry -> entry.delivered ? now - entry.deliveredAt >= intervalNanos
+                : entry.expired(now));
         if (entries.containsKey(key) || entries.size() >= capacity) return Optional.empty();
-        var entry = new Entry();
+        var entry = new Entry(budget == null ? null : budget.leaseEnd());
+        if (entry.expired(now)) return Optional.empty();
         entries.put(key, entry);
         return Optional.of(new Reservation() {
             @Override public void delivered() {
                 synchronized (InMemorySnapshotSampler.this) {
-                    if (entries.get(key) == entry && !entry.delivered) {
-                        entry.deliveredAt = nanoTime.getAsLong();
+                    long deliveredAt = nanoTime.getAsLong();
+                    if (entries.get(key) == entry && !entry.delivered && !entry.expired(deliveredAt)) {
+                        entry.deliveredAt = deliveredAt;
                         entry.delivered = true;
                     }
                 }
+            }
+
+            @Override public boolean expired() {
+                return entry.expired(nanoTime.getAsLong());
             }
 
             @Override public void close() {
@@ -53,7 +60,16 @@ final class InMemorySnapshotSampler implements SnapshotSampler {
     }
 
     private static final class Entry {
+        private final Long leaseEnd;
         private boolean delivered;
         private long deliveredAt;
+
+        private Entry(Long leaseEnd) {
+            this.leaseEnd = leaseEnd;
+        }
+
+        private boolean expired(long now) {
+            return leaseEnd != null && now - leaseEnd >= 0;
+        }
     }
 }

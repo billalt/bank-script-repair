@@ -76,4 +76,21 @@ class InMemorySnapshotSamplerTest {
         now.set(Duration.ofSeconds(1).toNanos());
         assertTrue(sampler.reserve(other).isPresent());
     }
+
+    @Test void pendingLeaseExpiresAndStaleAcknowledgmentCannotChangeItsReplacement() {
+        var now = new AtomicLong();
+        var sampler = new InMemorySnapshotSampler(Duration.ofSeconds(30), 1, now::get);
+        var budget = new SnapshotSampler.Budget(Deadline.from(0, Duration.ofSeconds(1)),
+                Duration.ofSeconds(1), Duration.ZERO);
+        var original = sampler.reserve(LOGIN, budget).orElseThrow();
+        assertTrue(sampler.reserve(LOGIN).isEmpty());
+        now.set(Duration.ofSeconds(2).toNanos());
+        assertTrue(original.expired());
+        try (var replacement = sampler.reserve(LOGIN).orElseThrow()) {
+            original.deliveredAfterStorage();
+            original.releaseAfterStorage();
+            assertTrue(sampler.reserve(LOGIN).isEmpty());
+        }
+        assertTrue(sampler.reserve(LOGIN).isPresent());
+    }
 }

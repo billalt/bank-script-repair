@@ -101,6 +101,28 @@ class RedisSnapshotSamplerIT {
         }
     }
 
+    @Test void storageAcknowledgmentUsesAnIndependentBudgetWithoutRenewingTheLease() {
+        String redisKey = track(LOGIN);
+        var run = Deadline.after(Duration.ofMillis(300));
+        var budget = new SnapshotSampler.Budget(run, CLEANUP, Duration.ZERO);
+        try (var reservation = first.reserve(LOGIN, budget).orElseThrow()) {
+            await(run::expired);
+            assertTrue(connection.sync().get(redisKey).startsWith("pending:"));
+            reservation.deliveredAfterStorage();
+            assertEquals("delivered", connection.sync().get(redisKey));
+        }
+        connection.sync().del(redisKey);
+
+        var shortBudget = new SnapshotSampler.Budget(Deadline.after(Duration.ofMillis(300)), Duration.ZERO, Duration.ZERO);
+        var expired = first.reserve(LOGIN, shortBudget).orElseThrow();
+        await(() -> expired.expired() && connection.sync().get(redisKey) == null);
+        try (var replacement = second.reserve(LOGIN, budget()).orElseThrow()) {
+            String token = connection.sync().get(redisKey);
+            expired.deliveredAfterStorage();
+            assertEquals(token, connection.sync().get(redisKey));
+        }
+    }
+
     @Test void staleDeliveryAndReleaseCannotChangeReplacementReservations() {
         String redisKey = track(LOGIN);
         var expiredDelivery = first.reserve(LOGIN, budget()).orElseThrow();

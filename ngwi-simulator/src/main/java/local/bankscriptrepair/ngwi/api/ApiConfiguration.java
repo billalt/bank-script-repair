@@ -23,6 +23,7 @@ import local.bankscriptrepair.bankscript.api.BankOperationObserver.Policy;
 import local.bankscriptrepair.ngwi.registry.BankScriptRegistry;
 import local.bankscriptrepair.ngwi.supervision.RedisSnapshotSampler;
 import local.bankscriptrepair.ngwi.supervision.RunSupervisor;
+import local.bankscriptrepair.ngwi.supervision.SnapshotStorageDelivery;
 
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(ApiConfiguration.Settings.class)
@@ -59,21 +60,27 @@ class ApiConfiguration {
     @Bean(destroyMethod = "close")
     @ConditionalOnProperty(prefix = "ngwi", name = {"catalog-path", "artifact-root", "runtime.image-id"})
     RunSupervisor runSupervisor(BankScriptRegistry registry, Settings settings,
-                                ObjectProvider<RedisSnapshotSampler> redisSampler) throws IOException {
+                                ObjectProvider<RedisSnapshotSampler> redisSampler,
+                                ObjectProvider<SnapshotStorageDelivery> storage) throws IOException {
         var runtime = settings.runtime();
         var evidence = runtime.evidence();
         if (evidence == null || !Boolean.TRUE.equals(evidence.enabled())) {
             return new RunSupervisor(registry, runtime.configuration());
         }
-        if (evidence.sampler() == Sampler.REDIS) {
-            return RunSupervisor.withSampler(registry, runtime.configuration(), evidence.policy(), redisSampler.getObject());
+        var sampler = evidence.sampler() == Sampler.REDIS ? redisSampler.getObject() : null;
+        if (evidence.delivery() == Delivery.STORAGE) {
+            return RunSupervisor.withStorage(registry, runtime.configuration(), evidence.policy(),
+                    evidence.interval(), sampler, storage.getObject());
+        }
+        if (sampler != null) {
+            return RunSupervisor.withSampler(registry, runtime.configuration(), evidence.policy(), sampler);
         }
         return new RunSupervisor(registry, runtime.configuration(), evidence.policy(), evidence.interval());
     }
 
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnProperty(prefix = "ngwi.runtime.evidence", name = "enabled", havingValue = "true")
-    static class RedisSamplingConfiguration {
+    static class EvidenceBackendsConfiguration {
         @Bean(destroyMethod = "close")
         @ConditionalOnProperty(prefix = "ngwi.runtime.evidence", name = "sampler", havingValue = "redis")
         RedisSnapshotSampler redisSnapshotSampler(Settings settings) {
@@ -81,6 +88,14 @@ class ApiConfiguration {
             var redis = evidence.redis() == null
                     ? new RedisSnapshotSampler.Settings(null, null, null, null, null) : evidence.redis();
             return new RedisSnapshotSampler(redis, evidence.interval());
+        }
+
+        @Bean(destroyMethod = "close")
+        @ConditionalOnProperty(prefix = "ngwi.runtime.evidence", name = "delivery", havingValue = "storage")
+        SnapshotStorageDelivery snapshotStorageDelivery(Settings settings) {
+            var evidence = settings.runtime().evidence();
+            if (evidence.storage() == null) throw new IllegalArgumentException("Snapshot storage settings are required");
+            return new SnapshotStorageDelivery(evidence.storage(), evidence.policy().trustedSelectors());
         }
     }
 
@@ -104,9 +119,11 @@ class ApiConfiguration {
     }
 
     enum Sampler { IN_MEMORY, REDIS }
+    enum Delivery { IN_MEMORY, STORAGE }
 
     record EvidenceSettings(Boolean enabled, Duration successInterval, String aliasKey, Set<String> trustedSelectors,
-                            Duration captureTimeout, Sampler sampler, RedisSnapshotSampler.Settings redis) {
+                            Duration captureTimeout, Sampler sampler, RedisSnapshotSampler.Settings redis,
+                            Delivery delivery, SnapshotStorageDelivery.Settings storage) {
         Duration interval() {
             return successInterval == null ? Duration.ofHours(1) : successInterval;
         }

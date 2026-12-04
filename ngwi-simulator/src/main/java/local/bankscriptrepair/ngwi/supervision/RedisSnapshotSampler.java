@@ -97,21 +97,40 @@ public final class RedisSnapshotSampler implements SnapshotSampler, AutoCloseabl
         Boolean acquired = command(budget, connection -> connection.stringCommands()
                 .set(redisKey, token, Expiration.milliseconds(lease), SetOption.SET_IF_ABSENT));
         if (!Boolean.TRUE.equals(acquired)) return Optional.empty();
+        long leaseEnd = budget.leaseEnd();
         return Optional.of(new Reservation() {
             private final AtomicBoolean finished = new AtomicBoolean();
 
             @Override public void delivered() {
-                if (finished.compareAndSet(false, true)) {
-                    eval(budget, DELIVER, redisKey, token, intervalMillis);
-                }
+                finalizeReservation(budget, true);
             }
 
             @Override public void close() {
-                if (finished.compareAndSet(false, true)) {
-                    eval(budget, RELEASE, redisKey, token);
-                }
+                finalizeReservation(budget, false);
+            }
+
+            @Override public void deliveredAfterStorage() {
+                finalizeReservation(storageBudget(), true);
+            }
+
+            @Override public void releaseAfterStorage() {
+                finalizeReservation(storageBudget(), false);
+            }
+
+            @Override public boolean expired() {
+                return System.nanoTime() - leaseEnd >= 0;
+            }
+
+            private void finalizeReservation(Budget commandBudget, boolean delivered) {
+                if (!finished.compareAndSet(false, true) || expired()) return;
+                if (delivered) eval(commandBudget, DELIVER, redisKey, token, intervalMillis);
+                else eval(commandBudget, RELEASE, redisKey, token);
             }
         });
+    }
+
+    private Budget storageBudget() {
+        return new Budget(Deadline.after(commandTimeout), Duration.ZERO, Duration.ZERO);
     }
 
     private void eval(Budget budget, byte[] script, byte[]... keysAndArgs) {

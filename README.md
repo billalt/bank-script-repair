@@ -268,8 +268,20 @@ ngwi.runtime.evidence.redis.connect-timeout=100ms
 ngwi.runtime.evidence.redis.command-timeout=75ms
 ```
 
-Simulators coordinate when they use the same Redis instance and namespace. Only the simulator connects to Redis. A success cooldown starts when the supervisor accepts the evidence, and defaults to one hour. Redis outages can suppress new success captures. Failure capture remains eligible, and Redis waits share a 150 ms cap within the run deadline.
+Simulators coordinate when they use the same Redis instance and namespace. Only the simulator connects to Redis. The one-hour default cooldown starts at handoff acceptance in memory mode and at verified storage acknowledgment in storage mode. Redis outages can suppress new success captures. Failure capture remains eligible, and Redis waits share a 150 ms cap within the run deadline.
 
 The pinned standalone service binds to loopback for trusted local use. It uses a persistent AOF volume with `everysec` flushing and a 64 MiB memory ceiling with `noeviction`. Graceful recreation preserves live sampling records. Abrupt power loss, Redis state loss, and failover can allow duplicates. Snapshot delivery and the Redis cooldown update are separate, so a simulator crash can also lose queued evidence while a cooldown survives. See the [Redis architecture](docs/architecture.md#redis-distributed-success-sampling) and [acceptance test setup](infrastructure/README.md#redis-sampling).
 
 The final regression passed **549 tests** with zero failures or skips, including eight real Redis tests and ten Docker acceptance tests. See the [Component 6 checkpoint](docs/progress.md#completed-checkpoint--component-6).
+
+## Component 7 · Snapshot storage
+
+The private snapshot service stores sanitized HTML by content hash in MinIO and observation metadata in PostgreSQL. NGWI can publish through an opt-in, bounded local spool without adding storage I/O to the banking request. The default delivery mode remains in memory. See the [storage setup and simulator configuration](snapshot-service/README.md).
+
+Step 7.4 passed **573 tests** with zero failures or skips, including the real Docker worker, Redis, MinIO, and PostgreSQL suites. For equivalent coverage, enable the storage tests and worker-to-storage case using the settings in the [snapshot service test guide](snapshot-service/README.md#focused-acceptance) and supply the [Redis acceptance settings](infrastructure/README.md#redis-sampling) to the Maven run.
+
+Step 7.5 local end-to-end validation is pending. Physical power-loss recovery remains unverified. The pinned MinIO Community image is for isolated synthetic testing. See the [Component 7 review](docs/progress.md#checkpoint--step-74).
+
+## Component 8 · Kafka delivery plan
+
+Kafka is the approved primary distributed snapshot transport for a 15,000-bank design. Asynchronous producers and idempotent consumers will preserve observation IDs, and consumer offsets will advance after durable storage. The design will cover partitioning, retention, backpressure, retries, and a dead-letter queue. It will preserve Redis token-checked cooldowns, publish failure events reliably after storage, and evaluate the existing spool as a bounded fallback during Kafka outages. See the [approved design direction](docs/architecture.md#component-8--kafka-delivery-plan).

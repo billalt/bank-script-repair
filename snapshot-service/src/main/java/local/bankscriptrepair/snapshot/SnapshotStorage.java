@@ -1,0 +1,53 @@
+package local.bankscriptrepair.snapshot;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.List;
+
+import org.springframework.stereotype.Service;
+
+import local.bankscriptrepair.hintsdk.HtmlSnapshot;
+
+@Service
+final class SnapshotStorage {
+    private final SnapshotRepository repository;
+    private final SnapshotObjects objects;
+    private final SnapshotSettings settings;
+
+    SnapshotStorage(SnapshotRepository repository, SnapshotObjects objects, SnapshotSettings settings) {
+        this.repository = repository;
+        this.objects = objects;
+        this.settings = settings;
+    }
+
+    SnapshotObservation ingest(HtmlSnapshot snapshot, int observationNo) {
+        byte[] html = snapshot.sanitizedHtml().getBytes(StandardCharsets.UTF_8);
+        var row = new SnapshotObservation(snapshot.run(), observationNo, snapshot.observedAt(), snapshot.operation(),
+                snapshot.pageRole(), snapshot.outcome(), snapshot.structuralSha256(), SnapshotObjects.sha256(html), html.length);
+        var id = new SnapshotObservation.Id(row.run().runId(), observationNo);
+        if (repository.find(id).filter(existing -> !existing.equals(row)).isPresent()) {
+            throw SnapshotFailure.conflict();
+        }
+        objects.putVerified(row, html);
+        repository.insert(row);
+        return row;
+    }
+
+    SnapshotObservation baseline(SnapshotObservation.Baseline query) {
+        return repository.baseline(query).orElseThrow(SnapshotFailure::notFound);
+    }
+
+    byte[] html(SnapshotObservation.Id id) {
+        return objects.readVerified(repository.find(id).orElseThrow(SnapshotFailure::notFound));
+    }
+
+    SnapshotObjects.Page orphans(int limit, String cursor) {
+        Instant cutoff = Instant.now().minus(settings.orphanGrace());
+        var page = objects.list(limit, cursor);
+        List<SnapshotObjects.StoredObject> older = page.objects().stream()
+                .filter(object -> object.lastModified().isBefore(cutoff)).toList();
+        var referenced = repository.referenced(older.stream().map(SnapshotObjects.StoredObject::contentSha256).toList());
+        return new SnapshotObjects.Page(older.stream()
+                .filter(object -> !referenced.contains(object.contentSha256())).toList(), page.nextCursor());
+    }
+}

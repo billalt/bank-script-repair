@@ -35,12 +35,20 @@ public interface SnapshotSampler {
         }
 
         long leaseMillis() throws TimeoutException {
-            return Math.ceilDiv(deadline.remaining() + cleanupTimeout.toNanos(), 1_000_000);
+            deadline.remaining();
+            return Math.ceilDiv(leaseEnd() - System.nanoTime(), 1_000_000);
+        }
+
+        long leaseEnd() {
+            return deadline.expires() + cleanupTimeout.toNanos();
         }
     }
 
     interface Reservation extends AutoCloseable {
         void delivered();
+        default void deliveredAfterStorage() { delivered(); }
+        default void releaseAfterStorage() { close(); }
+        default boolean expired() { return false; }
         @Override void close();
     }
 }

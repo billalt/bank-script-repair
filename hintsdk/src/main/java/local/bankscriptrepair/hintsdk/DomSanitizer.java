@@ -21,6 +21,7 @@ public final class DomSanitizer {
     private static final Set<String> VOID = Set.of("input", "br");
     private static final List<String> ATTRIBUTES = List.of("id", "class", "name");
     private static final Pattern ALIAS = Pattern.compile("ngwi-alias-[a-f0-9]{32}");
+    private static final Pattern LITERAL = Pattern.compile("[A-Za-z_][A-Za-z0-9_-]{0,63}");
     private static final Pattern DEPTH = Pattern.compile("0|[1-9][0-9]?");
 
     private DomSanitizer() {}
@@ -48,13 +49,17 @@ public final class DomSanitizer {
     }
 
     static String render(String projection, Policy policy) {
-        if (projection.isEmpty() || projection.length() > policy.maxSnapshotBytes()) {
+        return render(projection, policy.trustedSelectors(), policy.maxNodes(), policy.maxDepth(), policy.maxSnapshotBytes());
+    }
+
+    static String render(String projection, Set<String> trustedSelectors, int maxNodes, int maxDepth, int maxBytes) {
+        if (projection.isEmpty() || projection.length() > maxBytes) {
             return null;
         }
         var html = new StringBuilder();
         var stack = new ArrayList<String>();
         var rows = projection.split("\n", -1);
-        if (rows.length > policy.maxNodes()) {
+        if (rows.length > maxNodes) {
             return null;
         }
         for (String row : rows) {
@@ -63,7 +68,7 @@ public final class DomSanitizer {
                 return null;
             }
             int depth = Integer.parseInt(fields[0]);
-            if (depth > policy.maxDepth() || depth > stack.size()
+            if (depth > maxDepth || depth > stack.size()
                     || (depth == 0) != (stack.isEmpty()) || (depth == 0) != fields[1].equals("body")
                     || (depth > 0 && VOID.contains(stack.get(depth - 1)))) {
                 return null;
@@ -73,23 +78,23 @@ public final class DomSanitizer {
             }
             html.append('<').append(fields[1]);
             for (int i = 0; i < ATTRIBUTES.size(); i++) {
-                if (!writeAttribute(html, ATTRIBUTES.get(i), fields[i + 2], policy)) {
+                if (!writeAttribute(html, ATTRIBUTES.get(i), fields[i + 2], trustedSelectors)) {
                     return null;
                 }
             }
             html.append('>');
             stack.add(fields[1]);
-            if (html.length() > policy.maxSnapshotBytes()) {
+            if (html.length() > maxBytes) {
                 return null;
             }
         }
         while (!stack.isEmpty()) {
             close(html, stack.removeLast());
         }
-        return html.length() <= policy.maxSnapshotBytes() ? html.toString() : null;
+        return html.length() <= maxBytes ? html.toString() : null;
     }
 
-    private static boolean writeAttribute(StringBuilder html, String attribute, String value, Policy policy) {
+    private static boolean writeAttribute(StringBuilder html, String attribute, String value, Set<String> trustedSelectors) {
         if (value.isEmpty()) {
             return true;
         }
@@ -99,7 +104,7 @@ public final class DomSanitizer {
             return false;
         }
         for (String token : tokens) {
-            if (!policy.trustedSelectors().contains(token) && !ALIAS.matcher(token).matches()) {
+            if (!(trustedSelectors.contains(token) && LITERAL.matcher(token).matches()) && !ALIAS.matcher(token).matches()) {
                 return false;
             }
             ordered.add(token);

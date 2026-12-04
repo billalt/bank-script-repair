@@ -21,14 +21,21 @@ final class RunSnapshotDelivery implements AutoCloseable {
     private final SnapshotSampler sampler;
     private final Duration cleanupTimeout;
     private final Predicate<List<HtmlSnapshot>> deliver;
+    private final SnapshotStorageDelivery storage;
     private final EnumMap<BankOperation, SnapshotSampler.Reservation> reservations = new EnumMap<>(BankOperation.class);
 
     RunSnapshotDelivery(Policy policy, SnapshotSampler sampler, Duration cleanupTimeout,
                         Predicate<List<HtmlSnapshot>> deliver) {
+        this(policy, sampler, cleanupTimeout, deliver, null);
+    }
+
+    RunSnapshotDelivery(Policy policy, SnapshotSampler sampler, Duration cleanupTimeout,
+                        Predicate<List<HtmlSnapshot>> deliver, SnapshotStorageDelivery storage) {
         this.policy = policy;
         this.sampler = sampler;
         this.cleanupTimeout = cleanupTimeout;
         this.deliver = deliver;
+        this.storage = storage;
     }
 
     WorkerRequest plan(WorkerRequest request, Deadline deadline) {
@@ -59,6 +66,20 @@ final class RunSnapshotDelivery implements AutoCloseable {
     void accept(WorkerRequest request, WorkerResult result, Deadline deadline) {
         if (request.evidence() == null || deadline.expired() || Thread.currentThread().isInterrupted()) return;
         try {
+            if (storage != null) {
+                var captures = SnapshotEvidence.decodeCaptures(request, result);
+                if (captures.isEmpty() || deadline.expired()) return;
+                var transferred = new EnumMap<BankOperation, SnapshotSampler.Reservation>(BankOperation.class);
+                for (var capture : captures) {
+                    var snapshot = capture.snapshot();
+                    var reservation = reservations.get(snapshot.operation());
+                    if (snapshot.outcome() == Outcome.SUCCESS && reservation != null) {
+                        transferred.put(snapshot.operation(), reservation);
+                    }
+                }
+                if (storage.offer(captures, transferred)) reservations.keySet().removeAll(transferred.keySet());
+                return;
+            }
             var snapshots = SnapshotEvidence.decode(request, result);
             if (snapshots.isEmpty() || deadline.expired() || !deliver.test(snapshots)) return;
             for (var snapshot : snapshots) {

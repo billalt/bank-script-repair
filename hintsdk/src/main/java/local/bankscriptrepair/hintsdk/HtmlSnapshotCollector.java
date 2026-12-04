@@ -19,6 +19,7 @@ import local.bankscriptrepair.bankscript.api.BankOperationObserver;
 /** One run's evidence. Use on the same thread as the bank operation. */
 public final class HtmlSnapshotCollector implements BankOperationObserver {
     public static final int MAX_SNAPSHOTS = 16;
+    public static final int MAX_STORED_HTML_BYTES = 128 * 1024;
     private final HtmlSnapshot.RunIdentity run;
     private final Policy policy;
     private final LongSupplier remainingExecutionNanos;
@@ -149,10 +150,25 @@ public final class HtmlSnapshotCollector implements BankOperationObserver {
 
     public static Optional<Capture> verify(HtmlSnapshot.RunIdentity run, Instant observedAt, BankOperation operation,
             PageRole role, Outcome outcome, String projection, String hash, Policy policy) {
+        return verify(run, observedAt, operation, role, outcome, projection, hash, policy.trustedSelectors(),
+                policy.maxNodes(), policy.maxDepth(), policy.maxSnapshotBytes());
+    }
+
+    /** Revalidates an exported projection without access to the capture alias key. */
+    public static Optional<HtmlSnapshot> verifyForStorage(HtmlSnapshot.RunIdentity run, Instant observedAt,
+            BankOperation operation, PageRole role, Outcome outcome, String projection, String hash,
+            Set<String> trustedSelectors) {
+        return verify(run, observedAt, operation, role, outcome, projection, hash, trustedSelectors,
+                10_000, 64, MAX_STORED_HTML_BYTES).map(Capture::snapshot);
+    }
+
+    private static Optional<Capture> verify(HtmlSnapshot.RunIdentity run, Instant observedAt, BankOperation operation,
+            PageRole role, Outcome outcome, String projection, String hash, Set<String> trustedSelectors,
+            int maxNodes, int maxDepth, int maxBytes) {
         if (!matches(operation, role) || observedAt == null || outcome == null || projection == null) {
             return Optional.empty();
         }
-        String html = DomSanitizer.render(projection, policy);
+        String html = DomSanitizer.render(projection, trustedSelectors, maxNodes, maxDepth, maxBytes);
         if (html == null || !structuralHash(html).equals(hash)) {
             return Optional.empty();
         }

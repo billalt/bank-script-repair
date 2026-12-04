@@ -23,8 +23,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
@@ -40,6 +42,9 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
 
+import com.sun.net.httpserver.HttpServer;
+import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisURI;
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.FailureReason;
@@ -249,6 +254,118 @@ class SupervisorDockerIT {
                 setLayout(admin, "v1");
             }
         }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "NGWI_STORAGE_IT_ENDPOINT", matches = "http://127\\.0\\.0\\.1:.*")
+    void storesSnapshotsThroughRealWorkerDuringStorageAndRedisOutages() throws Exception {
+        Path bundle = fixtureBundle(HintSnapshotProbeScript.class, true);
+        registryFor(bundle, V1_SCRIPT);
+        URI store = URI.create(required("NGWI_STORAGE_IT_ENDPOINT"));
+        String token = required("SNAPSHOT_API_TOKEN");
+        Path spool = temporary.resolve("snapshot-spool");
+        var online = new AtomicBoolean();
+        var lostReply = new AtomicBoolean();
+        try (var browser = HttpClient.newHttpClient(); var admin = adminClient();
+             var proxyThreads = Executors.newVirtualThreadPerTaskExecutor();
+             var redisOutage = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))) {
+            var proxy = HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 8);
+            proxy.setExecutor(proxyThreads);
+            proxy.createContext(store.getPath(), exchange -> {
+                try (exchange) {
+                    byte[] payload = exchange.getRequestBody().readNBytes(SnapshotSpool.MAX_PAYLOAD + 1);
+                    if (!online.get()) {
+                        exchange.sendResponseHeaders(503, -1);
+                        return;
+                    }
+                    var post = HttpRequest.newBuilder(store).timeout(Duration.ofSeconds(6))
+                            .header("Content-Type", "application/json").header("Authorization", "Bearer " + token)
+                            .POST(HttpRequest.BodyPublishers.ofByteArray(payload)).build();
+                    var reply = browser.send(post, HttpResponse.BodyHandlers.ofByteArray());
+                    if (reply.statusCode() == 200 && lostReply.compareAndSet(false, true)) return;
+                    exchange.sendResponseHeaders(reply.statusCode(), reply.body().length);
+                    exchange.getResponseBody().write(reply.body());
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            proxy.start();
+            URI proxyEndpoint = URI.create("http://127.0.0.1:" + proxy.getAddress().getPort() + store.getPath());
+            int redisPort = Integer.parseInt(System.getenv().getOrDefault("NGWI_STORAGE_IT_REDIS_PORT", "6380"));
+            var redis = RedisClient.create(RedisURI.Builder.redis("127.0.0.1", redisPort)
+                    .withTimeout(Duration.ofSeconds(2)).build());
+            try (var monitor = redis.connect();
+                 var app = storageApi(bundle, spool, proxyEndpoint, token, redisPort)) {
+                setLayout(admin, "v1");
+                var success = run(browser, apiBase(app), 200);
+                assertSnapshot(success);
+                assertTrue(app.getBean(RunSupervisor.class).drainSnapshots().isEmpty());
+                await(() -> countSpoolFiles(spool) == 3 ? Boolean.TRUE : null);
+                var sampler = app.getBean(RedisSnapshotSampler.class);
+                var keys = List.of(BankOperation.LOGIN, BankOperation.GET_ACCOUNTS, BankOperation.GET_TRANSACTIONS)
+                        .stream().map(operation -> sampler.redisKey(new SnapshotSampler.Key(success.bankId(),
+                                success.scriptVersion(), success.artifactDigest(), operation))).toList();
+                try {
+                    for (String key : keys) assertTrue(monitor.sync().get(key).startsWith("pending:"));
+                    assertEquals(404, storedHtml(browser, store, token, success.runId(), 0).statusCode());
+                    online.set(true);
+                    await(() -> countSpoolFiles(spool) == 0 ? Boolean.TRUE : null);
+                    assertTrue(lostReply.get());
+                    for (String key : keys) assertEquals("delivered", monitor.sync().get(key));
+                    for (int i = 0; i < 3; i++) {
+                        var stored = storedHtml(browser, store, token, success.runId(), i);
+                        assertEquals(200, stored.statusCode());
+                        assertNoCredentials(stored.body());
+                    }
+                    assertTrue(scopeContainers(scope()).isEmpty());
+                } finally {
+                    monitor.sync().del(keys.toArray(String[]::new));
+                }
+            } finally {
+                redis.shutdown();
+                proxy.stop(0);
+                setLayout(admin, "v1");
+            }
+            try (var app = storageApi(bundle, spool, store, token, redisOutage.getLocalPort())) {
+                try {
+                    setLayout(admin, "v2");
+                    var failure = run(browser, apiBase(app), 200);
+                    assertEquals(RunStatus.SCRIPT_FAILURE, failure.status());
+                    assertEquals(FailureReason.SELECTOR_MISMATCH, failure.scriptFailure().failureReason());
+                    var stored = await(() -> {
+                        var reply = storedHtml(browser, store, token, failure.runId(), 0);
+                        return reply.statusCode() == 200 ? reply : null;
+                    });
+                    assertTrue(stored.body().contains("sign-in-form"));
+                    assertNoCredentials(stored.body());
+                    assertTrue(scopeContainers(scope()).isEmpty());
+                } finally {
+                    setLayout(admin, "v1");
+                }
+            }
+        }
+    }
+
+    private ConfigurableApplicationContext storageApi(Path bundle, Path spool, URI endpoint, String token, int port) {
+        return startApi(bundle.getParent(), settings, true, "ngwi.runtime.evidence.sampler=redis",
+                "ngwi.runtime.evidence.redis.namespace=storage-it-" + UUID.randomUUID(),
+                "ngwi.runtime.evidence.redis.port=" + port,
+                "ngwi.runtime.evidence.redis.command-timeout=150ms",
+                "ngwi.runtime.evidence.delivery=storage", "ngwi.runtime.evidence.storage.directory=" + spool,
+                "ngwi.runtime.evidence.storage.endpoint=" + endpoint, "ngwi.runtime.evidence.storage.token=" + token);
+    }
+
+    private static long countSpoolFiles(Path directory) throws IOException {
+        try (var files = Files.list(directory)) {
+            return files.filter(path -> path.getFileName().toString().endsWith(".json")).count();
+        }
+    }
+
+    private static HttpResponse<String> storedHtml(HttpClient client, URI store, String token, UUID run, int number)
+            throws IOException, InterruptedException {
+        return client.send(HttpRequest.newBuilder(URI.create(store + "/" + run + "/" + number + "/html"))
+                .timeout(Duration.ofSeconds(4)).header("Authorization", "Bearer " + token).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
     }
 
     private BankScriptRegistry registryFor(Path bundle, String implementationClass) throws Exception {

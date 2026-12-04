@@ -18,6 +18,7 @@
         <module>hintsdk</module>
         <module>ngwi-simulator</module>
         <module>ngwi-worker</module>
+        <module>snapshot-service</module>
         <module>bank-scripts/bank-script-api</module>
         <module>bank-scripts/mock-bank-v1</module>
     </modules>

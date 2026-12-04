@@ -57,6 +57,7 @@ public final class RunSupervisor implements AutoCloseable {
     private final Duration cleanupTimeout;
     private final Policy evidencePolicy;
     private final SnapshotSampler snapshotSampler;
+    private final SnapshotStorageDelivery snapshotStorage;
     private final ArrayBlockingQueue<List<HtmlSnapshot>> evidenceInbox = new ArrayBlockingQueue<>(16);
     private final WorkerProtocol protocol = new WorkerProtocol();
     private final Object gate = new Object();
@@ -128,10 +129,23 @@ public final class RunSupervisor implements AutoCloseable {
 
     private RunSupervisor(BankScriptRegistry registry, Configuration config, Policy evidence,
                           SnapshotSampler sampler) throws IOException {
+        this(registry, config, evidence, sampler, null);
+    }
+
+    public static RunSupervisor withStorage(BankScriptRegistry registry, Configuration config, Policy evidence,
+                                             Duration successInterval, SnapshotSampler sampler,
+                                             SnapshotStorageDelivery storage) throws IOException {
+        return new RunSupervisor(registry, config, evidence,
+                sampler == null ? new InMemorySnapshotSampler(successInterval, 4096, System::nanoTime) : sampler,
+                Objects.requireNonNull(storage));
+    }
+
+    private RunSupervisor(BankScriptRegistry registry, Configuration config, Policy evidence,
+                          SnapshotSampler sampler, SnapshotStorageDelivery storage) throws IOException {
         this(registry, new DockerCli(config.dockerExecutable(), config.dockerSocket(), config.seccompProfile(),
                 config.network(), config.journalDirectory(), config.resources()), config.imageId(),
                 config.journalDirectory(), config.capacity(), config.executionTimeout(), config.cleanupTimeout(),
-                evidence, sampler);
+                evidence, sampler, storage);
     }
 
     RunSupervisor(BankScriptRegistry registry, DockerEngine docker, String image, Path journalDirectory, int capacity,
@@ -142,6 +156,12 @@ public final class RunSupervisor implements AutoCloseable {
     RunSupervisor(BankScriptRegistry registry, DockerEngine docker, String image, Path journalDirectory, int capacity,
                   Duration executionTimeout, Duration cleanupTimeout, Policy evidence, SnapshotSampler sampler)
             throws IOException {
+        this(registry, docker, image, journalDirectory, capacity, executionTimeout, cleanupTimeout, evidence, sampler, null);
+    }
+
+    private RunSupervisor(BankScriptRegistry registry, DockerEngine docker, String image, Path journalDirectory, int capacity,
+                          Duration executionTimeout, Duration cleanupTimeout, Policy evidence, SnapshotSampler sampler,
+                          SnapshotStorageDelivery storage) throws IOException {
         this.registry = Objects.requireNonNull(registry);
         this.docker = Objects.requireNonNull(docker);
         if (image == null || !image.matches("sha256:[0-9a-f]{64}") || capacity < 1) {
@@ -155,6 +175,7 @@ public final class RunSupervisor implements AutoCloseable {
         this.cleanupTimeout = cleanupTimeout;
         this.evidencePolicy = evidence;
         this.snapshotSampler = evidence == null ? null : Objects.requireNonNull(sampler);
+        this.snapshotStorage = storage;
         journal = new RunJournal(journalDirectory);
         try {
             records = new ConcurrentHashMap<>(journal.readAll());
@@ -194,7 +215,8 @@ public final class RunSupervisor implements AutoCloseable {
             deadline = Deadline.after(executionTimeout);
             active.put(run, Thread.currentThread());
         }
-        try (var evidence = new RunSnapshotDelivery(evidencePolicy, snapshotSampler, cleanupTimeout, evidenceInbox::offer)) {
+        try (var evidence = new RunSnapshotDelivery(evidencePolicy, snapshotSampler, cleanupTimeout,
+                evidenceInbox::offer, snapshotStorage)) {
             ScriptRegistration registration = registry.resolve(request.bankId(), request.scriptVersion());
             return Optional.of(execute(run, registration, Objects.requireNonNull(config.apply(registration)), deadline, evidence));
         } finally {

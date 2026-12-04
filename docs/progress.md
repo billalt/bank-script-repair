@@ -8,7 +8,27 @@
 - **Component 4 · NGWI Simulator — complete.** The versioned script registry, strict execution models, isolated Java worker, Docker supervision and crash recovery, resource limits, loopback REST API, end-to-end tests, and final review are complete through Step 4.12.
 - **Component 5 · HintSDK — complete.** Optional HTML capture, browser-side sanitization, structural hashing, concurrent success sampling, authenticated worker IPC, and final review are complete.
 - **Component 6 · Redis distributed snapshot sampling — complete.** The optional sampler, acceptance tests, final review, and full regression are complete through Step 6.4.
-- **Later work.** Snapshot storage, the LangGraph repair workflow, and the dashboard.
+- **Component 7 · Snapshot storage — in progress.** The storage service and asynchronous delivery are implemented. Step 7.5 local end-to-end validation is pending.
+- **Component 8 · Kafka delivery — design approved.** The [approved direction](architecture.md#component-8--kafka-delivery-plan) targets 15,000 banks and covers durable offset handling, Redis cooldowns, and reliable post-storage failure events.
+- **Later work.** The LangGraph repair workflow and the dashboard.
+
+## Checkpoint · Step 7.4
+
+- Hardened storage receipts to check all observation metadata and both hashes, forced synchronous PostgreSQL commits, and protected the spool lock from competing openers in the same JVM. Newly created spool directories are synced through their parents.
+- **573 tests passed with zero failures or skips** across the clean regression. This includes **406 Java unit tests, 96 Java integration tests** (nine real Redis, 11 Docker worker, and nine MinIO/PostgreSQL acceptance tests), and **71 Mock Bank Python tests**.
+- The diff audit found no added credentials, generated files, or temporary artifacts. Step 7.5 local end-to-end validation is pending. Physical power-loss durability and Redis failover remain unverified. Evidence may still be lost before spool publication or beyond the configured limits.
+
+## Checkpoint · Step 7.3
+
+- The simulator keeps its in-process delivery default. Opt-in storage delivery uses a private synced spool, stable observation IDs, bounded senders, and receipt-checked sampling finalization. Redis ownership tokens stay in memory and leases are never renewed.
+- **48 focused tests passed**, including both selected Docker acceptance tests and the new real Redis acknowledgment-budget test. The worker-to-storage test exercised a storage outage, a lost receipt after commit, and a Redis outage against MinIO and PostgreSQL. Two Redis infrastructure cases from Step 6 were skipped in this focused run.
+- See the [simulator delivery settings](../snapshot-service/README.md#simulator-delivery). An outage may outlast the lease or spool retention. A crash before spool publication may lose queued evidence.
+
+## Checkpoint · Step 7.2
+
+- The Java 21 snapshot service validates sanitized HintSDK projections, verifies immutable MinIO objects, and acknowledges observations after the PostgreSQL commit. The private API supports deterministic baselines, verified HTML downloads, and paginated orphan reports.
+- **24 focused tests passed** with zero failures or skips, including eight against the running MinIO and PostgreSQL containers. The suite covered concurrent writes, deduplication, conflicting retries, integrity failures, and deferred commit failure followed by a successful replay.
+- The [snapshot service guide](../snapshot-service/README.md) documents local startup and the pinned Community build's support limits. Orphan reports are advisory. Simulator delivery, spooling, and Redis lifecycle changes remain deferred.
 
 ## Completed checkpoint · Component 6
 
@@ -82,4 +102,4 @@
 
 ## Next step
 
-**Component 7** awaits approval.
+**Step 7.5** local end-to-end validation is pending.

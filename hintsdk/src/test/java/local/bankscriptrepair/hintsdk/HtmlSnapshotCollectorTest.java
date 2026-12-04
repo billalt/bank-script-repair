@@ -82,6 +82,18 @@ class HtmlSnapshotCollectorTest {
         assertTrue(BankOperationObserver.DISABLED.policy().isEmpty());
     }
 
+    @Test void storageVerificationUsesTheSameCanonicalProjectionWithoutAnAliasKey() {
+        var collector = new HtmlSnapshotCollector(RUN, DEFAULT, () -> PLENTY);
+        observe(collector, FORM);
+        var snapshot = collector.snapshots().getFirst();
+        assertEquals(snapshot, HtmlSnapshotCollector.verifyForStorage(RUN, snapshot.observedAt(), BankOperation.LOGIN,
+                PageRole.LOGIN_FORM, Outcome.FAILURE, FORM, snapshot.structuralSha256(), Set.of("new-form")).orElseThrow());
+        assertTrue(HtmlSnapshotCollector.verifyForStorage(RUN, snapshot.observedAt(), BankOperation.LOGIN,
+                PageRole.LOGIN_FORM, Outcome.FAILURE, FORM, snapshot.structuralSha256(), Set.of()).isEmpty());
+        String invalidLiteral = "\"onload=\"data";
+        assertNull(DomSanitizer.render(FORM.replace("new-form", invalidLiteral), Set.of(invalidLiteral), 10, 4, 1024));
+    }
+
     @Test void enforcesAggregateBudgetEvenWhenTheFirstCaptureIsStillPending() {
         var policy = new Policy(Duration.ofMillis(100), Duration.ZERO, 8, 4, 48, 48,
                 DEFAULT.trustedSelectors(), DEFAULT.aliasKey());
