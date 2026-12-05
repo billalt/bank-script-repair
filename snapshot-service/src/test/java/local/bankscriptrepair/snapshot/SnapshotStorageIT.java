@@ -14,7 +14,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterAll;
@@ -27,12 +29,18 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.SendResult;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
+import local.bankscriptrepair.bankscript.api.BankOperation;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot.RunIdentity;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -71,6 +79,7 @@ class SnapshotStorageIT {
     @AfterAll void cleanUp() {
         try {
             if (db != null && !runs.isEmpty()) {
+                db.sql("DELETE FROM snapshot_outbox WHERE run_id IN (:runs)").param("runs", runs).update();
                 db.sql("DELETE FROM snapshot_observation WHERE run_id IN (:runs)").param("runs", runs).update();
             }
         } finally {
@@ -88,6 +97,63 @@ class SnapshotStorageIT {
                 if (app != null) app.close();
             }
         }
+    }
+
+    @Test void expiredOutboxClaimCanBeRecoveredAndStaleOwnerCannotMarkOrReleaseIt() {
+        var run = run();
+        enqueueFailure(run);
+        var outbox = app.getBean(SnapshotOutbox.class);
+        var claim = outbox.claim().orElseThrow();
+        assertEquals("failure-stored/" + run.runId() + "/0", claim.id());
+        assertTrue(outbox.claim().isEmpty());
+        db.sql("UPDATE snapshot_outbox SET available_at = now() WHERE event_id = :id")
+                .param("id", claim.id()).update();
+        var recovered = outbox.claim().orElseThrow();
+        assertNotEquals(claim.token(), recovered.token());
+        assertArrayEquals(claim.payload(), recovered.payload());
+        outbox.sent(claim);
+        outbox.retry(claim);
+        assertTrue(outbox.claim().isEmpty());
+        assertFalse(db.sql("SELECT sent_at IS NOT NULL FROM snapshot_outbox WHERE event_id = :id")
+                .param("id", claim.id()).query(Boolean.class).single());
+        outbox.sent(recovered);
+        assertTrue(db.sql("SELECT sent_at IS NOT NULL FROM snapshot_outbox WHERE event_id = :id")
+                .param("id", claim.id()).query(Boolean.class).single());
+    }
+
+    @Test void publisherRetriesUnacknowledgedFailureWithSameKeyAndPayload() {
+        var run = run();
+        enqueueFailure(run);
+        var records = new ArrayList<byte[]>();
+        var kafka = new KafkaTemplate<String, byte[]>(new DefaultKafkaProducerFactory<>(Map.of())) {
+            @Override public CompletableFuture<SendResult<String, byte[]>> send(String topic, String key, byte[] value) {
+                assertEquals("ngwi.snapshot.failure-stored.v1", topic);
+                assertEquals(run.bankId(), key);
+                records.add(value);
+                return records.size() == 1 ? CompletableFuture.failedFuture(new IllegalStateException("lost ack"))
+                        : CompletableFuture.completedFuture(null);
+            }
+        };
+        var publisher = new SnapshotOutboxPublisher(app.getBean(SnapshotOutbox.class), kafka);
+        publisher.publish();
+        publisher.publish();
+        assertEquals(1, records.size(), "failed sends must wait for the retry interval");
+        assertFalse(db.sql("SELECT sent_at IS NOT NULL FROM snapshot_outbox WHERE run_id = :run")
+                .param("run", run.runId()).query(Boolean.class).single());
+
+        db.sql("UPDATE snapshot_outbox SET available_at = now() WHERE run_id = :run")
+                .param("run", run.runId()).update();
+        publisher.publish();
+        assertEquals(2, records.size());
+        assertArrayEquals(records.getFirst(), records.getLast());
+        assertTrue(db.sql("SELECT sent_at IS NOT NULL FROM snapshot_outbox WHERE run_id = :run")
+                .param("run", run.runId()).query(Boolean.class).single());
+    }
+
+    private void enqueueFailure(RunIdentity run) {
+        var snapshot = new SnapshotObservation(run, 0, TIME, BankOperation.LOGIN, PageRole.LOGIN_FORM,
+                Outcome.FAILURE, "a".repeat(64), "b".repeat(64), 20);
+        app.getBean(SnapshotRepository.class).insert(snapshot, true);
     }
 
     @Test void concurrentRetriesAndDistinctObservationsDeduplicateHtml() throws Exception {

@@ -131,8 +131,7 @@ class ComposeTest(unittest.TestCase):
         if command == "ps":
             return args[-1]
         if command == "port":
-            port = {("redis", 6379): "redis", ("postgres", 5432): "postgres",
-                    ("minio", 9000): "minio", ("minio", 9001): "console"}[args[1:]]
+            port = dev.PUBLISHED_PORTS[args[1]][args[2]]
             return f"127.0.0.1:{self.stack.ports[port]}"
         if args[-1] == "ping":
             return "PONG"
@@ -352,7 +351,7 @@ class RestartTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
             stack = Stack(state, "ngwi-dev-test")
-            stack.ports = {"bank": 18081, "snapshot": 18082, "ngwi": 18080, "redis": 16380}
+            stack.ports = {"bank": 18081, "snapshot": 18082, "ngwi": 18080, "redis": 16380, "kafka": 19092}
             stack.env = {key: "fixture" for key in dev.SECRETS}
             stack.image_id = "sha256:" + "2" * 64
             stack.socket = "/fixture/docker.sock"

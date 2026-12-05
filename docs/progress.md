@@ -9,8 +9,24 @@
 - **Component 5 · HintSDK — complete.** Optional HTML capture, browser-side sanitization, structural hashing, concurrent success sampling, authenticated worker IPC, and final review are complete.
 - **Component 6 · Redis distributed snapshot sampling — complete.** The optional sampler, acceptance tests, final review, and full regression are complete through Step 6.4.
 - **Component 7 · Snapshot storage — complete.** The snapshot service, asynchronous delivery, and local development automation are complete through Step 7.5.
-- **Component 8 · Kafka delivery — design approved.** The [approved direction](architecture.md#component-8--kafka-delivery-plan) targets 15,000 banks and covers durable offset handling, Redis cooldowns, and reliable post-storage failure events.
+- **Component 8 · Kafka delivery — complete through Gate 4.** The [approved direction](architecture.md#component-8--kafka-delivery-plan) targets 15,000 banks and covers durable offset handling, Redis cooldowns, and reliable post-storage failure events.
 - **Later work.** The LangGraph repair workflow and the dashboard.
+
+## Completed checkpoint · Component 8 Gate 4
+
+- The [benchmark](architecture.md#gate-4-measurements) covered normal traffic, 4× bursts, partition skew, consumer-backlog recovery, and producer-spool recovery. The accelerated hour-equivalent run represented all 15,000 banks and stored and published 62,982 observations, including all 18,000 failures, at 443 ms p95. One success was suppressed during cold Redis startup and 17 successes were shed at that accelerated rate.
+- Ingestion now skips aborted Kafka transactions. Snapshot Service requires an idempotent publisher, and removing batch linger reduced single-receiver 4× p95 from 2.29 seconds to 339 ms in the matched 48-partition test. NGWI exposes queue depth, drops, and uncertain Kafka attempts through Micrometer.
+- An independent SASL-over-TLS fixture verified successful delivery and redrive with least-privilege Kafka principals. Invalid credentials, trust failures, hostname mismatch, and unauthorized writes were rejected. The [operations guide](../snapshot-service/README.md#production-operations) records ACLs, secret handling, monitoring, and recovery.
+- The clean regression passed **621 tests** with zero failures or skips, including **418 Java unit tests**, **112 Java integration tests**, **71 Mock Bank Python tests**, and **20 local automation tests**. The managed smoke independently passed the HTTPS worker, both bank layouts, Kafka ingestion, PostgreSQL metadata, and MinIO HTML.
+- Estimates for production retention and storage are [separate from the measured results](architecture.md#production-estimates). Multi-broker resilience, Redis failover, and physical power-loss recovery remain unverified.
+
+## Checkpoint · Component 8 Gate 3
+
+- Kafka ingestion commits the observation and metadata-only outbox row atomically after verifying the MinIO object. The publisher leases rows with PostgreSQL row locking, publishes outside the transaction, and marks sent only after broker acknowledgment. Claim tokens fence stale publishers. Sent rows preserve event IDs for replay, and a backlog warning surfaces delayed failure events.
+- The optional Kafka spool reserves one quarter of its byte and file capacity for failures, protects in-flight entries, and evicts the oldest eligible successes when a failure can fit. Recovery revalidates evidence and replays failures first using their original IDs. Kafka acknowledgment clears the spool file. A matching storage receipt can finalize the original Redis reservation while it is still live.
+- The [redrive command](../snapshot-service/README.md#dlq-redrive) validates an exact retained source record against its DLQ reference and republishes it with the same identity. It needs restricted broker access, and it cannot recover source records past retention.
+- The clean regression passed **620 tests** with zero failures or skips. This includes 418 Java unit tests, 111 Java integration tests, 71 Mock Bank Python tests, and 20 local automation tests. Docker acceptance covered Kafka outage, simulator restart, spool replay, PostgreSQL and MinIO storage, and Redis cooldown from the published receipt. Storage and Kafka acceptance covered stale outbox claims, lost acknowledgments, transactional rollback, and redrive after an actual DLQ rejection.
+- Delivery can duplicate events after an uncertain acknowledgment. Queue saturation, spool expiry, and interruptions before durable publication can lose evidence. The local broker is single-node, and physical power-loss recovery and production load capacity remain unverified.
 
 ## Completed checkpoint · Step 7.5
 
@@ -111,4 +127,4 @@
 
 ## Next step
 
-**Component 8** has an [approved Kafka integration plan](architecture.md#component-8--kafka-delivery-plan) and remains pending implementation.
+**Component 8** is complete. The [Kafka integration plan](architecture.md#component-8--kafka-delivery-plan) records the production assumptions and remaining deployment limits.

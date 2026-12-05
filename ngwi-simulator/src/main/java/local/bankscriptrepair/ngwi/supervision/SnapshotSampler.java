@@ -5,6 +5,7 @@ import java.util.Optional;
 import java.util.concurrent.TimeoutException;
 
 import local.bankscriptrepair.bankscript.api.BankOperation;
+import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.Stored;
 
 /** One reservation per versioned artifact and operation until delivery or release. */
 public interface SnapshotSampler {
@@ -48,6 +49,7 @@ public interface SnapshotSampler {
         void delivered();
         default void deliveredAfterStorage() { delivered(); }
         default void releaseAfterStorage() { close(); }
+        default void bindReceipt(Stored receipt) {}
         default boolean expired() { return false; }
         @Override void close();
     }

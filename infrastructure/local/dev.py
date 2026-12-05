@@ -1,5 +1,6 @@
 """Local development stack. All mutable state belongs to one checkout and profile."""
 import argparse
+import base64
 from contextlib import ExitStack
 import datetime
 from decimal import Decimal
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
@@ -42,21 +44,23 @@ BUILD_GROUPS = {
 }
 BUILD_PROFILES = {"worker-context": "docker-worker", "bank-script": "artifact-bundle"}
 APPS = ("snapshot-service", "ngwi-simulator")
-SERVICES = ("redis", "postgres", "minio")
+SERVICES = ("redis", "postgres", "minio", "kafka")
 HOST_SERVICES = ("bank", "snapshot", "ngwi")
 DATA_MOUNTS = {
     "redis": ("redis-sampling", "/data"),
     "postgres": ("snapshot-postgres", "/var/lib/postgresql/data"),
     "minio": ("snapshot-minio", "/data"),
+    "kafka": ("snapshot-kafka", "/var/lib/kafka/data"),
 }
 VOLUMES = tuple(volume for volume, _ in DATA_MOUNTS.values())
 PUBLISHED_PORTS = {"redis": {6379: "redis"}, "postgres": {5432: "postgres"},
-                   "minio": {9000: "minio", 9001: "console"}}
+                   "minio": {9000: "minio", 9001: "console"}, "kafka": {9092: "kafka"}}
 PORTS = {
     "bank": (18081, ("DEV_BANK_PORT",)), "snapshot": (18082, ("DEV_SNAPSHOT_PORT",)),
     "ngwi": (18080, ("DEV_NGWI_PORT",)), "redis": (16380, ("DEV_REDIS_PORT", "NGWI_REDIS_PORT")),
     "postgres": (15433, ("SNAPSHOT_DB_PORT",)), "minio": (29000, ("SNAPSHOT_MINIO_PORT",)),
     "console": (29001, ("SNAPSHOT_MINIO_CONSOLE_PORT",)),
+    "kafka": (19092, ("SNAPSHOT_KAFKA_PORT",)),
 }
 SECRETS = ("SNAPSHOT_DB_USER", "SNAPSHOT_DB_PASSWORD", "SNAPSHOT_MINIO_ROOT_USER",
            "SNAPSHOT_MINIO_ROOT_PASSWORD", "SNAPSHOT_S3_ACCESS_KEY", "SNAPSHOT_S3_SECRET_KEY",
@@ -64,6 +68,9 @@ SECRETS = ("SNAPSHOT_DB_USER", "SNAPSHOT_DB_PASSWORD", "SNAPSHOT_MINIO_ROOT_USER
 LABEL = "local.ngwi.owner"
 SELECTORS = "loginForm,sign-in-form,accountsList,transactionsTable"
 BUCKET = "ngwi-snapshots"
+KAFKA_TOPICS = ("ngwi.snapshot.observed.v1", "ngwi.snapshot.observed.dlq.v1",
+                "ngwi.snapshot.stored.v1", "ngwi.snapshot.failure-stored.v1")
+KAFKA_INTERNAL = "127.0.0.1:19092"
 
 
 def save(path, value):
@@ -280,6 +287,16 @@ class Stack:
                 raise RuntimeError("State directory belongs to another project or checkout")
             if not all(re.fullmatch(r"[A-Za-z0-9_-]{6,128}", self.settings.get(key, "")) for key in SECRETS):
                 raise RuntimeError("Persisted credentials are incomplete or invalid")
+            if create and "kafka" not in self.settings["ports"]:
+                self.ownership()
+                default, overrides = PORTS["kafka"]
+                port = int(os.environ.get(overrides[0], default))
+                if not 1 <= port <= 65535 or port in self.settings["ports"].values():
+                    raise ValueError("Invalid or conflicting Kafka port")
+                with socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0 if self.isolated else port))
+                    self.settings["ports"]["kafka"] = listener.getsockname()[1]
+                save(self.config, self.settings)
             if create and not self.isolated:
                 for name, (_, overrides) in PORTS.items():
                     for override in overrides:
@@ -307,9 +324,11 @@ class Stack:
             save(self.config, self.settings)
         else:
             return False
-        self.ports = self.settings["ports"]
+        self.ports = {"kafka": PORTS["kafka"][0], **self.settings["ports"]}
         self.env = {key: self.settings[key] for key in SECRETS}
-        self.env.update(NGWI_REDIS_PORT=str(self.ports["redis"]), SNAPSHOT_DB_PORT=str(self.ports["postgres"]),
+        cluster_id = base64.urlsafe_b64encode(bytes.fromhex(self.settings["owner"])).decode().rstrip("=")
+        self.env.update(SNAPSHOT_KAFKA_CLUSTER_ID=cluster_id, SNAPSHOT_KAFKA_PORT=str(self.ports["kafka"]),
+                        NGWI_REDIS_PORT=str(self.ports["redis"]), SNAPSHOT_DB_PORT=str(self.ports["postgres"]),
                         SNAPSHOT_MINIO_PORT=str(self.ports["minio"]),
                         SNAPSHOT_MINIO_CONSOLE_PORT=str(self.ports["console"]),
                         SNAPSHOT_DB_URL=f'jdbc:postgresql://127.0.0.1:{self.ports["postgres"]}/snapshots',
@@ -325,7 +344,8 @@ class Stack:
     def compose(self, *args, **kwargs):
         try:
             return self.docker("compose", "-p", self.project, "-f", "infrastructure/compose.yaml",
-                               "-f", "infrastructure/compose.storage.yaml", "-f", self.overlay,
+                               "-f", "infrastructure/compose.storage.yaml", "-f", "infrastructure/compose.kafka.yaml",
+                               "-f", self.overlay,
                                *args, env=self.env, private=True, **kwargs)
         except (RuntimeError, subprocess.TimeoutExpired) as error:
             raise RuntimeError(f"Compose {args[0]} failed for {self.project}") from error
@@ -445,6 +465,15 @@ class Stack:
             self.docker("network", "create", "--label", f'{LABEL}={self.settings["owner"]}', self.network,
                         private=True)
         self.prepare_minio()
+        self.prepare_kafka()
+
+    def prepare_kafka(self):
+        for topic in KAFKA_TOPICS:
+            self.compose("exec", "-T", "kafka", "/opt/kafka/bin/kafka-topics.sh",
+                         "--bootstrap-server", KAFKA_INTERNAL, "--create", "--if-not-exists",
+                         "--topic", topic, "--partitions", "3", "--replication-factor", "1",
+                         "--config", "cleanup.policy=delete", "--config", "retention.ms=259200000",
+                         timeout=20)
 
     def prepare_minio(self):
         policy = {"Version": "2012-10-17", "Statement": [
@@ -777,7 +806,7 @@ class Stack:
         self.prerequisites()
         self.setup(create=True)
         self.certificates()
-        print("Starting Redis, PostgreSQL and MinIO", flush=True)
+        print("Starting Redis, PostgreSQL, MinIO and Kafka", flush=True)
         self.infrastructure()
         self.build(rebuild)
         self.start("bank", [self.venv / "bin/python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
@@ -789,7 +818,8 @@ class Stack:
         snapshot_env = {key: value for key, value in self.env.items() if key in (
             "SNAPSHOT_DB_USER", "SNAPSHOT_DB_PASSWORD", "SNAPSHOT_DB_URL", "SNAPSHOT_API_TOKEN",
             "SNAPSHOT_S3_ENDPOINT", "SNAPSHOT_S3_BUCKET", "SNAPSHOT_S3_ACCESS_KEY", "SNAPSHOT_S3_SECRET_KEY")}
-        snapshot_env["SNAPSHOT_TRUSTED_SELECTORS"] = SELECTORS
+        snapshot_env.update(SNAPSHOT_TRUSTED_SELECTORS=SELECTORS, SNAPSHOT_KAFKA_ENABLED="true",
+                            SNAPSHOT_KAFKA_BOOTSTRAP=f'127.0.0.1:{self.ports["kafka"]}')
         self.start("snapshot", ["java", "-jar", self.app_jars["snapshot-service"],
                                 f'--server.port={self.ports["snapshot"]}'],
                    snapshot_env, [self.app_jars["snapshot-service"]])
@@ -848,6 +878,25 @@ class Stack:
                         for key in SECRETS:
                             output = output.replace(settings[key], "[redacted]")
                     print("\n".join(output.replace("demo_password", "[redacted]").splitlines()[-100:]))
+
+    def smoke_kafka(self):
+        run_id = str(uuid.uuid4())
+        html = b"<body><form></form></body>"
+        event = {"schemaVersion": 1, "eventId": f"observed/{run_id}/0", "observation": {
+            "run": {"runId": run_id, "bankId": "smoke-kafka", "scriptVersion": "v1",
+                    "artifactRevision": "smoke", "artifactDigest": "a" * 64},
+            "observationNo": 0, "observedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "operation": "LOGIN", "pageRole": "LOGIN_FORM", "outcome": "FAILURE",
+            "projection": "0\tbody\t\t\t\n1\tform\t\t\t",
+            "structuralSha256": hashlib.sha256(b"ngwi-html-structure-v1\n" + html).hexdigest(),
+        }}
+        self.compose("exec", "-T", "kafka", "/opt/kafka/bin/kafka-console-producer.sh",
+                     "--bootstrap-server", KAFKA_INTERNAL, "--topic", KAFKA_TOPICS[0],
+                     "--property", "parse.key=true", "--producer-property", "acks=all",
+                     input=("smoke-kafka\t" + json.dumps(event) + "\n").encode(), timeout=20)
+        endpoint = self.url("snapshot") + f"/internal/v1/snapshots/{run_id}/0/html"
+        wait_for("Kafka snapshot storage",
+                 lambda: http(endpoint, token=self.env["SNAPSHOT_API_TOKEN"]) == html, 30)
 
     def smoke(self):
         bank_admin = self.url("bank") + "/admin/layout"
@@ -920,7 +969,8 @@ class Stack:
             layout("v1")
         if run()["status"] != "SUCCESS":
             raise RuntimeError("V1 did not succeed after restoration")
-        print("Smoke passed: HTTPS worker, V1 and V2, PostgreSQL metadata, MinIO HTML, V1 restored")
+        self.smoke_kafka()
+        print("Smoke passed: HTTPS worker, V1 and V2, Kafka ingestion, PostgreSQL metadata, MinIO HTML, V1 restored")
 
 
 def main():

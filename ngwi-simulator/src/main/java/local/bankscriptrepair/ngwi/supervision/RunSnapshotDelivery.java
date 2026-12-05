@@ -21,7 +21,7 @@ final class RunSnapshotDelivery implements AutoCloseable {
     private final SnapshotSampler sampler;
     private final Duration cleanupTimeout;
     private final Predicate<List<HtmlSnapshot>> deliver;
-    private final SnapshotStorageDelivery storage;
+    private final SnapshotDispatch dispatch;
     private final EnumMap<BankOperation, SnapshotSampler.Reservation> reservations = new EnumMap<>(BankOperation.class);
 
     RunSnapshotDelivery(Policy policy, SnapshotSampler sampler, Duration cleanupTimeout,
@@ -30,12 +30,12 @@ final class RunSnapshotDelivery implements AutoCloseable {
     }
 
     RunSnapshotDelivery(Policy policy, SnapshotSampler sampler, Duration cleanupTimeout,
-                        Predicate<List<HtmlSnapshot>> deliver, SnapshotStorageDelivery storage) {
+                        Predicate<List<HtmlSnapshot>> deliver, SnapshotDispatch dispatch) {
         this.policy = policy;
         this.sampler = sampler;
         this.cleanupTimeout = cleanupTimeout;
         this.deliver = deliver;
-        this.storage = storage;
+        this.dispatch = dispatch;
     }
 
     WorkerRequest plan(WorkerRequest request, Deadline deadline) {
@@ -66,7 +66,7 @@ final class RunSnapshotDelivery implements AutoCloseable {
     void accept(WorkerRequest request, WorkerResult result, Deadline deadline) {
         if (request.evidence() == null || deadline.expired() || Thread.currentThread().isInterrupted()) return;
         try {
-            if (storage != null) {
+            if (dispatch != null) {
                 var captures = SnapshotEvidence.decodeCaptures(request, result);
                 if (captures.isEmpty() || deadline.expired()) return;
                 var transferred = new EnumMap<BankOperation, SnapshotSampler.Reservation>(BankOperation.class);
@@ -77,7 +77,7 @@ final class RunSnapshotDelivery implements AutoCloseable {
                         transferred.put(snapshot.operation(), reservation);
                     }
                 }
-                if (storage.offer(captures, transferred)) reservations.keySet().removeAll(transferred.keySet());
+                reservations.keySet().removeAll(dispatch.dispatch(captures, transferred));
                 return;
             }
             var snapshots = SnapshotEvidence.decode(request, result);

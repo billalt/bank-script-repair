@@ -24,7 +24,7 @@ import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.WRITE;
 
-/** Exclusively owned, private directory. After startup only the spool writer mutates it. */
+/** Exclusively owned, private directory. The caller serializes file mutations. */
 final class SnapshotSpool implements AutoCloseable {
     static final int MAX_PAYLOAD = 512 * 1024;
     static final int MAX_FILES = 4096;
@@ -38,11 +38,17 @@ final class SnapshotSpool implements AutoCloseable {
             PosixFilePermissions.fromString("rw-------");
     private static final Set<Path> OPEN_DIRECTORIES = ConcurrentHashMap.newKeySet();
     private final Path root;
+    private final String prefix;
     private final UserPrincipal owner;
     private final FileChannel lockChannel;
     private final FileLock lock;
 
     SnapshotSpool(Path directory) throws IOException {
+        this(directory, "");
+    }
+
+    SnapshotSpool(Path directory, String prefix) throws IOException {
+        this.prefix = prefix;
         Path path = directory.toAbsolutePath().normalize();
         var newParents = new ArrayList<Path>();
         for (Path current = path; !Files.exists(current, NOFOLLOW_LINKS); current = current.getParent()) {
@@ -92,11 +98,11 @@ final class SnapshotSpool implements AutoCloseable {
                     Files.delete(path);
                     continue;
                 }
-                if (!name.matches(FILE_NAME) || entries.size() >= MAX_FILES || attrs.size() > MAX_PAYLOAD) {
+                if (!name.startsWith(prefix) || !name.substring(prefix.length()).matches(FILE_NAME) || entries.size() >= MAX_FILES || attrs.size() > MAX_PAYLOAD) {
                     throw new IOException("Unexpected entry in snapshot spool");
                 }
                 int suffix = name.lastIndexOf('.');
-                entries.add(new FileEntry(name.substring(0, suffix), attrs.size(), attrs.lastModifiedTime().toInstant(),
+                entries.add(new FileEntry(name.substring(prefix.length(), suffix), attrs.size(), attrs.lastModifiedTime().toInstant(),
                         name.endsWith(REJECTED)));
             }
         }
@@ -105,8 +111,8 @@ final class SnapshotSpool implements AutoCloseable {
     }
 
     FileEntry publish(String id, byte[] payload) throws IOException {
-        Path destination = root.resolve(id + PENDING);
-        if (Files.exists(destination, NOFOLLOW_LINKS) || Files.exists(root.resolve(id + REJECTED), NOFOLLOW_LINKS)) {
+        Path destination = root.resolve(prefix + id + PENDING);
+        if (Files.exists(destination, NOFOLLOW_LINKS) || Files.exists(root.resolve(prefix + id + REJECTED), NOFOLLOW_LINKS)) {
             throw new IOException("Duplicate snapshot spool entry");
         }
         Path temporary = Files.createTempFile(root, "snapshot-", ".part", PosixFilePermissions.asFileAttribute(FILE_MODE));
@@ -133,7 +139,7 @@ final class SnapshotSpool implements AutoCloseable {
     }
 
     FileEntry reject(FileEntry entry) throws IOException {
-        Path destination = root.resolve(entry.id() + REJECTED);
+        Path destination = root.resolve(prefix + entry.id() + REJECTED);
         if (Files.exists(destination, NOFOLLOW_LINKS)) throw new IOException("Duplicate rejected snapshot");
         Files.move(path(entry), destination, ATOMIC_MOVE);
         sync();
@@ -146,7 +152,7 @@ final class SnapshotSpool implements AutoCloseable {
     }
 
     private Path path(FileEntry entry) {
-        return root.resolve(entry.id() + (entry.rejected() ? REJECTED : PENDING));
+        return root.resolve(prefix + entry.id() + (entry.rejected() ? REJECTED : PENDING));
     }
 
     private PosixFileAttributes safeFile(Path path) throws IOException {

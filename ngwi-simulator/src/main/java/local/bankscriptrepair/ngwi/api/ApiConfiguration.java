@@ -18,12 +18,17 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.context.event.EventListener;
 
+import io.micrometer.core.instrument.FunctionCounter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.binder.MeterBinder;
+
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Policy;
 import local.bankscriptrepair.ngwi.registry.BankScriptRegistry;
 import local.bankscriptrepair.ngwi.supervision.RedisSnapshotSampler;
 import local.bankscriptrepair.ngwi.supervision.RunSupervisor;
 import local.bankscriptrepair.ngwi.supervision.SnapshotStorageDelivery;
+import local.bankscriptrepair.ngwi.supervision.SnapshotKafkaDelivery;
 
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(ApiConfiguration.Settings.class)
@@ -61,7 +66,8 @@ class ApiConfiguration {
     @ConditionalOnProperty(prefix = "ngwi", name = {"catalog-path", "artifact-root", "runtime.image-id"})
     RunSupervisor runSupervisor(BankScriptRegistry registry, Settings settings,
                                 ObjectProvider<RedisSnapshotSampler> redisSampler,
-                                ObjectProvider<SnapshotStorageDelivery> storage) throws IOException {
+                                ObjectProvider<SnapshotStorageDelivery> storage,
+                                ObjectProvider<SnapshotKafkaDelivery> kafka) throws IOException {
         var runtime = settings.runtime();
         var evidence = runtime.evidence();
         if (evidence == null || !Boolean.TRUE.equals(evidence.enabled())) {
@@ -71,6 +77,9 @@ class ApiConfiguration {
         if (evidence.delivery() == Delivery.STORAGE) {
             return RunSupervisor.withStorage(registry, runtime.configuration(), evidence.policy(),
                     evidence.interval(), sampler, storage.getObject());
+        }
+        if (evidence.delivery() == Delivery.KAFKA) {
+            return RunSupervisor.withKafka(registry, runtime.configuration(), evidence.policy(), sampler, kafka.getObject());
         }
         if (sampler != null) {
             return RunSupervisor.withSampler(registry, runtime.configuration(), evidence.policy(), sampler);
@@ -87,7 +96,31 @@ class ApiConfiguration {
             var evidence = settings.runtime().evidence();
             var redis = evidence.redis() == null
                     ? new RedisSnapshotSampler.Settings(null, null, null, null, null) : evidence.redis();
-            return new RedisSnapshotSampler(redis, evidence.interval());
+            return new RedisSnapshotSampler(redis, evidence.interval(), evidence.delivery() == Delivery.KAFKA);
+        }
+
+        @Bean(destroyMethod = "close")
+        @ConditionalOnProperty(prefix = "ngwi.runtime.evidence", name = "delivery", havingValue = "kafka")
+        SnapshotKafkaDelivery snapshotKafkaDelivery(Settings settings, ObjectProvider<RedisSnapshotSampler> redis) {
+            var evidence = settings.runtime().evidence();
+            if (evidence.kafka() == null || evidence.sampler() != Sampler.REDIS) {
+                throw new IllegalArgumentException("Kafka snapshot delivery requires Kafka settings and Redis sampling");
+            }
+            return new SnapshotKafkaDelivery(evidence.kafka(), redis.getObject(), evidence.policy().trustedSelectors());
+        }
+
+        @Bean
+        @ConditionalOnProperty(prefix = "ngwi.runtime.evidence", name = "delivery", havingValue = "kafka")
+        MeterBinder snapshotKafkaMetrics(SnapshotKafkaDelivery delivery) {
+            return registry -> {
+                Gauge.builder("ngwi.snapshot.kafka.queue.depth", delivery, SnapshotKafkaDelivery::queuedSnapshots)
+                        .description("Snapshots waiting in the Kafka delivery queue").register(registry);
+                FunctionCounter.builder("ngwi.snapshot.kafka.dropped", delivery, SnapshotKafkaDelivery::droppedSnapshots)
+                        .description("Snapshots dropped by Kafka intake or disk fallback").register(registry);
+                FunctionCounter.builder("ngwi.snapshot.kafka.unconfirmed", delivery,
+                                SnapshotKafkaDelivery::unconfirmedSnapshots)
+                        .description("Kafka send attempts without a confirmed acknowledgment").register(registry);
+            };
         }
 
         @Bean(destroyMethod = "close")
@@ -119,11 +152,11 @@ class ApiConfiguration {
     }
 
     enum Sampler { IN_MEMORY, REDIS }
-    enum Delivery { IN_MEMORY, STORAGE }
+    enum Delivery { IN_MEMORY, STORAGE, KAFKA }
 
     record EvidenceSettings(Boolean enabled, Duration successInterval, String aliasKey, Set<String> trustedSelectors,
                             Duration captureTimeout, Sampler sampler, RedisSnapshotSampler.Settings redis,
-                            Delivery delivery, SnapshotStorageDelivery.Settings storage) {
+                            Delivery delivery, SnapshotStorageDelivery.Settings storage, SnapshotKafkaDelivery.Settings kafka) {
         Duration interval() {
             return successInterval == null ? Duration.ofHours(1) : successInterval;
         }

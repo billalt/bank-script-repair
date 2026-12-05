@@ -16,6 +16,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.Stored;
+
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.SocketOptions;
 import io.lettuce.core.TimeoutOptions;
@@ -40,9 +42,29 @@ public final class RedisSnapshotSampler implements SnapshotSampler, AutoCloseabl
             return redis.call('DEL', KEYS[1])
             """);
 
+    private static final byte[] BIND_RECEIPT = utf8("""
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            local expires = redis.call('PEXPIRETIME', KEYS[1])
+            if expires <= 0 then return 0 end
+            if redis.call('SET', KEYS[2], ARGV[1] .. ARGV[2], 'PXAT', expires, 'NX') then return 1 end
+            return 0
+            """);
+    private static final byte[] ACCEPT_RECEIPT = utf8("""
+            local binding = redis.call('GET', KEYS[2])
+            if not binding or string.sub(binding, -64) ~= ARGV[1] then return 0 end
+            if redis.call('GET', KEYS[1]) ~= string.sub(binding, 1, -65) then
+                redis.call('DEL', KEYS[2])
+                return 0
+            end
+            redis.call('SET', KEYS[1], 'delivered', 'PX', ARGV[2])
+            redis.call('DEL', KEYS[2])
+            return 1
+            """);
+
     private final LettuceConnectionFactory factory;
     private final StringRedisTemplate redis;
-    private final String keyPrefix;
+    private final String namespace;
+    private final boolean receipts;
     private final byte[] intervalMillis;
     private final Duration commandTimeout;
     // Bound blocking Spring Data work even during lazy connection setup or a stalled handshake.
@@ -65,11 +87,16 @@ public final class RedisSnapshotSampler implements SnapshotSampler, AutoCloseabl
     }
 
     public RedisSnapshotSampler(Settings settings, Duration interval) {
+        this(settings, interval, false);
+    }
+
+    public RedisSnapshotSampler(Settings settings, Duration interval, boolean receipts) {
         if (!validTimeout(interval, Duration.ofDays(30))) {
             throw new IllegalArgumentException("Invalid success sampling interval");
         }
         commandTimeout = settings.commandTimeout();
-        keyPrefix = "ngwi:snapshot-sampling:v1:" + settings.namespace() + ":";
+        namespace = settings.namespace();
+        this.receipts = receipts;
         intervalMillis = utf8(Long.toString(Math.ceilDiv(interval.toNanos(), 1_000_000)));
         var options = ClientOptions.builder()
                 .socketOptions(SocketOptions.builder().connectTimeout(settings.connectTimeout()).build())
@@ -117,14 +144,22 @@ public final class RedisSnapshotSampler implements SnapshotSampler, AutoCloseabl
                 finalizeReservation(storageBudget(), false);
             }
 
+            @Override public void bindReceipt(Stored receipt) {
+                if (!receipts || !key.equals(SnapshotReceipts.samplingKey(receipt))
+                        || !finished.compareAndSet(false, true) || expired()) return;
+                // The reply can be lost. Once attempted, retain the lease for a possible receipt.
+                eval(storageBudget(), BIND_RECEIPT, 2, redisKey, utf8(receiptKey(key, receipt)), token,
+                        SnapshotReceipts.fingerprint(receipt));
+            }
+
             @Override public boolean expired() {
                 return System.nanoTime() - leaseEnd >= 0;
             }
 
             private void finalizeReservation(Budget commandBudget, boolean delivered) {
                 if (!finished.compareAndSet(false, true) || expired()) return;
-                if (delivered) eval(commandBudget, DELIVER, redisKey, token, intervalMillis);
-                else eval(commandBudget, RELEASE, redisKey, token);
+                if (delivered) eval(commandBudget, DELIVER, 1, redisKey, token, intervalMillis);
+                else eval(commandBudget, RELEASE, 1, redisKey, token);
             }
         });
     }
@@ -133,9 +168,16 @@ public final class RedisSnapshotSampler implements SnapshotSampler, AutoCloseabl
         return new Budget(Deadline.after(commandTimeout), Duration.ZERO, Duration.ZERO);
     }
 
-    private void eval(Budget budget, byte[] script, byte[]... keysAndArgs) {
-        command(budget, (RedisCallback<Long>) connection ->
-                connection.scriptingCommands().eval(script, ReturnType.INTEGER, 1, keysAndArgs));
+    /** False means Redis did not confirm an outcome. The receipt must remain uncommitted. */
+    boolean acceptReceipt(Stored receipt) {
+        var key = SnapshotReceipts.samplingKey(receipt);
+        return eval(storageBudget(), ACCEPT_RECEIPT, 2, utf8(redisKey(key)), utf8(receiptKey(key, receipt)),
+                SnapshotReceipts.fingerprint(receipt), intervalMillis) != null;
+    }
+
+    private Long eval(Budget budget, byte[] script, int keyCount, byte[]... keysAndArgs) {
+        return command(budget, (RedisCallback<Long>) connection ->
+                connection.scriptingCommands().eval(script, ReturnType.INTEGER, keyCount, keysAndArgs));
     }
 
     private <T> T command(Budget budget, RedisCallback<T> operation) {
@@ -168,17 +210,35 @@ public final class RedisSnapshotSampler implements SnapshotSampler, AutoCloseabl
     }
 
     String redisKey(Key key) {
+        return receipts ? receiptPrefix(key) + ":reservation"
+                : "ngwi:snapshot-sampling:v1:" + namespace + ":" + digest(key, false);
+    }
+
+    String receiptKey(Key key, Stored receipt) {
+        return receiptPrefix(key) + ":receipt:" + receipt.run().runId() + ":" + receipt.observationNo();
+    }
+
+    private String receiptPrefix(Key key) {
+        return "ngwi:snapshot-sampling:v2:{" + digest(key, true) + "}";
+    }
+
+    private String digest(Key key, boolean includeNamespace) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            if (includeNamespace) update(digest, namespace);
             for (String part : new String[] {key.bankId(), key.scriptVersion(), key.artifactDigest(), key.operation().name()}) {
-                byte[] bytes = utf8(part);
-                digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
-                digest.update(bytes);
+                update(digest, part);
             }
-            return keyPrefix + HexFormat.of().formatHex(digest.digest());
+            return HexFormat.of().formatHex(digest.digest());
         } catch (NoSuchAlgorithmException error) {
             throw new IllegalStateException("SHA-256 unavailable", error);
         }
+    }
+
+    private static void update(MessageDigest digest, String value) {
+        byte[] bytes = utf8(value);
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+        digest.update(bytes);
     }
 
     private static byte[] utf8(String value) {

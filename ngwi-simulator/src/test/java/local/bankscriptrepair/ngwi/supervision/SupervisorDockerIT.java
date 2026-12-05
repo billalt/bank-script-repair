@@ -37,6 +37,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
@@ -344,6 +345,81 @@ class SupervisorDockerIT {
                 }
             }
         }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "NGWI_STORAGE_IT_ENDPOINT", matches = "http://127[.]0[.]0[.]1:.*")
+    @EnabledIfSystemProperty(named = "ngwi.kafka.worker.it.bootstrap", matches = ".+")
+    void workerKafkaSpoolSurvivesRestartAndStorageReceiptFinalizesRedis() throws Exception {
+        Path bundle = fixtureBundle(HintSnapshotProbeScript.class, true);
+        registryFor(bundle, V1_SCRIPT);
+        URI store = URI.create(required("NGWI_STORAGE_IT_ENDPOINT"));
+        String token = required("SNAPSHOT_API_TOKEN");
+        int port = Integer.getInteger("ngwi.redis.it.port", 6380);
+        Path spool = temporary.resolve("kafka-spool");
+        String namespace = "kafka-it-" + UUID.randomUUID();
+        var redis = RedisClient.create(RedisURI.Builder.redis("127.0.0.1", port)
+                .withTimeout(Duration.ofSeconds(2)).build());
+        try (var browser = HttpClient.newHttpClient(); var admin = adminClient(); var monitor = redis.connect();
+             var absent = new ServerSocket(0, 16, InetAddress.getLoopbackAddress())) {
+            RunOutcome success;
+            RunOutcome failure;
+            List<String> keys;
+            try (var app = kafkaApi(bundle, spool, namespace, port, "127.0.0.1:" + absent.getLocalPort())) {
+                setLayout(admin, "v1");
+                success = run(browser, apiBase(app), 200);
+                assertSnapshot(success);
+                var sampler = app.getBean(RedisSnapshotSampler.class);
+                keys = List.of(BankOperation.LOGIN, BankOperation.GET_ACCOUNTS, BankOperation.GET_TRANSACTIONS)
+                        .stream().map(operation -> sampler.redisKey(new SnapshotSampler.Key(success.bankId(),
+                                success.scriptVersion(), success.artifactDigest(), operation))).toList();
+                setLayout(admin, "v2");
+                failure = run(browser, apiBase(app), 200);
+                assertEquals(RunStatus.SCRIPT_FAILURE, failure.status());
+                assertEquals(FailureReason.SELECTOR_MISMATCH, failure.scriptFailure().failureReason());
+                await(() -> Files.isDirectory(spool) && countSpoolFiles(spool) == 4 ? Boolean.TRUE : null);
+                for (String key : keys) assertTrue(monitor.sync().get(key).startsWith("pending:"));
+                assertEquals(404, storedHtml(browser, store, token, failure.runId(), 0).statusCode());
+            }
+            try (var app = kafkaApi(bundle, spool, namespace, port, System.getProperty("ngwi.kafka.worker.it.bootstrap"))) {
+                var metrics = app.getBean(io.micrometer.core.instrument.MeterRegistry.class);
+                assertEquals(0, metrics.get("ngwi.snapshot.kafka.queue.depth").gauge().value());
+                assertEquals(0, metrics.get("ngwi.snapshot.kafka.dropped").functionCounter().count());
+                assertNotNull(metrics.get("ngwi.snapshot.kafka.unconfirmed").functionCounter());
+                await(() -> countSpoolFiles(spool) == 0 ? Boolean.TRUE : null);
+                await(() -> keys.stream().allMatch(key -> "delivered".equals(monitor.sync().get(key)))
+                        ? Boolean.TRUE : null);
+                for (int i = 0; i < 3; i++) {
+                    var stored = storedHtml(browser, store, token, success.runId(), i);
+                    assertEquals(200, stored.statusCode());
+                    assertNoCredentials(stored.body());
+                }
+                var stored = await(() -> {
+                    var response = storedHtml(browser, store, token, failure.runId(), 0);
+                    return response.statusCode() == 200 ? response : null;
+                });
+                assertTrue(stored.body().contains("sign-in-form"));
+                assertNoCredentials(stored.body());
+            } finally {
+                monitor.sync().del(keys.toArray(String[]::new));
+            }
+        } finally {
+            try (var admin = adminClient()) {
+                setLayout(admin, "v1");
+            }
+            redis.shutdown();
+        }
+    }
+
+    private ConfigurableApplicationContext kafkaApi(Path bundle, Path spool, String namespace, int redisPort,
+                                                      String bootstrap) {
+        return startApi(bundle.getParent(), settings, true, "ngwi.runtime.evidence.sampler=redis",
+                "ngwi.runtime.evidence.redis.namespace=" + namespace, "ngwi.runtime.evidence.redis.port=" + redisPort,
+                "ngwi.runtime.evidence.redis.command-timeout=150ms", "ngwi.runtime.evidence.delivery=kafka",
+                "ngwi.runtime.evidence.kafka.bootstrap-servers=" + bootstrap,
+                "ngwi.runtime.evidence.kafka.receipt-group=" + namespace,
+                "ngwi.runtime.evidence.kafka.delivery-timeout=2s",
+                "ngwi.runtime.evidence.kafka.spool.directory=" + spool);
     }
 
     private ConfigurableApplicationContext storageApi(Path bundle, Path spool, URI endpoint, String token, int port) {

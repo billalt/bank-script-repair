@@ -20,7 +20,7 @@ final class SnapshotStorage {
         this.settings = settings;
     }
 
-    SnapshotObservation ingest(HtmlSnapshot snapshot, int observationNo) {
+    SnapshotObservation ingest(HtmlSnapshot snapshot, int observationNo, boolean enqueueEvents) {
         byte[] html = snapshot.sanitizedHtml().getBytes(StandardCharsets.UTF_8);
         var row = new SnapshotObservation(snapshot.run(), observationNo, snapshot.observedAt(), snapshot.operation(),
                 snapshot.pageRole(), snapshot.outcome(), snapshot.structuralSha256(), SnapshotObjects.sha256(html), html.length);
@@ -29,7 +29,7 @@ final class SnapshotStorage {
             throw SnapshotFailure.conflict();
         }
         objects.putVerified(row, html);
-        repository.insert(row);
+        repository.insert(row, enqueueEvents);
         return row;
     }
 

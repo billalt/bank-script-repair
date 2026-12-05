@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -57,7 +58,7 @@ public final class RunSupervisor implements AutoCloseable {
     private final Duration cleanupTimeout;
     private final Policy evidencePolicy;
     private final SnapshotSampler snapshotSampler;
-    private final SnapshotStorageDelivery snapshotStorage;
+    private final SnapshotDispatch snapshotDispatch;
     private final ArrayBlockingQueue<List<HtmlSnapshot>> evidenceInbox = new ArrayBlockingQueue<>(16);
     private final WorkerProtocol protocol = new WorkerProtocol();
     private final Object gate = new Object();
@@ -135,17 +136,23 @@ public final class RunSupervisor implements AutoCloseable {
     public static RunSupervisor withStorage(BankScriptRegistry registry, Configuration config, Policy evidence,
                                              Duration successInterval, SnapshotSampler sampler,
                                              SnapshotStorageDelivery storage) throws IOException {
+        Objects.requireNonNull(storage);
         return new RunSupervisor(registry, config, evidence,
                 sampler == null ? new InMemorySnapshotSampler(successInterval, 4096, System::nanoTime) : sampler,
-                Objects.requireNonNull(storage));
+                (captures, reservations) -> storage.offer(captures, reservations) ? reservations.keySet() : Set.of());
+    }
+
+    public static RunSupervisor withKafka(BankScriptRegistry registry, Configuration config, Policy evidence,
+                                           RedisSnapshotSampler sampler, SnapshotKafkaDelivery kafka) throws IOException {
+        return new RunSupervisor(registry, config, evidence, sampler, kafka);
     }
 
     private RunSupervisor(BankScriptRegistry registry, Configuration config, Policy evidence,
-                          SnapshotSampler sampler, SnapshotStorageDelivery storage) throws IOException {
+                          SnapshotSampler sampler, SnapshotDispatch dispatch) throws IOException {
         this(registry, new DockerCli(config.dockerExecutable(), config.dockerSocket(), config.seccompProfile(),
                 config.network(), config.journalDirectory(), config.resources()), config.imageId(),
                 config.journalDirectory(), config.capacity(), config.executionTimeout(), config.cleanupTimeout(),
-                evidence, sampler, storage);
+                evidence, sampler, dispatch);
     }
 
     RunSupervisor(BankScriptRegistry registry, DockerEngine docker, String image, Path journalDirectory, int capacity,
@@ -161,7 +168,7 @@ public final class RunSupervisor implements AutoCloseable {
 
     private RunSupervisor(BankScriptRegistry registry, DockerEngine docker, String image, Path journalDirectory, int capacity,
                           Duration executionTimeout, Duration cleanupTimeout, Policy evidence, SnapshotSampler sampler,
-                          SnapshotStorageDelivery storage) throws IOException {
+                          SnapshotDispatch dispatch) throws IOException {
         this.registry = Objects.requireNonNull(registry);
         this.docker = Objects.requireNonNull(docker);
         if (image == null || !image.matches("sha256:[0-9a-f]{64}") || capacity < 1) {
@@ -175,7 +182,7 @@ public final class RunSupervisor implements AutoCloseable {
         this.cleanupTimeout = cleanupTimeout;
         this.evidencePolicy = evidence;
         this.snapshotSampler = evidence == null ? null : Objects.requireNonNull(sampler);
-        this.snapshotStorage = storage;
+        this.snapshotDispatch = dispatch;
         journal = new RunJournal(journalDirectory);
         try {
             records = new ConcurrentHashMap<>(journal.readAll());
@@ -216,7 +223,7 @@ public final class RunSupervisor implements AutoCloseable {
             active.put(run, Thread.currentThread());
         }
         try (var evidence = new RunSnapshotDelivery(evidencePolicy, snapshotSampler, cleanupTimeout,
-                evidenceInbox::offer, snapshotStorage)) {
+                evidenceInbox::offer, snapshotDispatch)) {
             ScriptRegistration registration = registry.resolve(request.bankId(), request.scriptVersion());
             return Optional.of(execute(run, registration, Objects.requireNonNull(config.apply(registration)), deadline, evidence));
         } finally {

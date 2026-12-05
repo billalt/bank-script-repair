@@ -10,6 +10,11 @@ import software.amazon.awssdk.services.s3.S3Client;
 @EnableConfigurationProperties(SnapshotSettings.class)
 public class SnapshotServiceApplication {
     public static void main(String[] args) {
+        if (args.length > 0 && "redrive".equals(args[0])) {
+            int status = SnapshotDlqRedrive.run(args, System.getenv(), System.out, System.err);
+            if (status != 0) System.exit(status);
+            return;
+        }
         SpringApplication.run(SnapshotServiceApplication.class, args);
     }
 

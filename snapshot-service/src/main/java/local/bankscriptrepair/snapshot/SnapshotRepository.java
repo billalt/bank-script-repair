@@ -1,5 +1,7 @@
 package local.bankscriptrepair.snapshot;
 
+import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
+
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
@@ -48,7 +50,7 @@ class SnapshotRepository {
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public void insert(SnapshotObservation observation) {
+    public void insert(SnapshotObservation observation, boolean enqueueEvents) {
         jdbc.sql("SET LOCAL synchronous_commit = on").update();
         var run = observation.run();
         int inserted = jdbc.sql("""
@@ -68,6 +70,21 @@ class SnapshotRepository {
         if (inserted == 0 && find(new SnapshotObservation.Id(run.runId(), observation.observationNo()))
                 .filter(observation::equals).isEmpty()) {
             throw SnapshotFailure.conflict();
+        }
+        if (enqueueEvents) {
+            var kind = observation.outcome() == Outcome.FAILURE ? "failure-stored" : "stored";
+            var event = new SnapshotKafkaEvents.Stored(SnapshotKafkaEvents.VERSION,
+                    SnapshotKafkaEvents.id(kind, run.runId(), observation.observationNo()), run,
+                    observation.observationNo(), observation.observedAt().toString(), observation.operation(),
+                    observation.pageRole(), observation.outcome(), observation.structuralSha256(),
+                    observation.contentSha256(), observation.byteLength());
+            jdbc.sql("""
+                INSERT INTO snapshot_outbox (event_id, topic, bank_id, run_id, observation_no, payload)
+                VALUES (:id, :topic, :bank, :run, :no, CAST(:payload AS jsonb))
+                ON CONFLICT (event_id) DO NOTHING
+                """).param("id", event.eventId()).param("topic", event.topic()).param("bank", run.bankId())
+                    .param("run", run.runId()).param("no", observation.observationNo())
+                    .param("payload", SnapshotIngestion.JSON.writeValueAsString(event)).update();
         }
     }
 
