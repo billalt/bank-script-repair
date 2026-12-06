@@ -52,12 +52,14 @@ final class IncidentConsumer implements SmartLifecycle, HealthIndicator {
 
     IncidentConsumer(ConsumerFactory<String, byte[]> factory, IncidentIntake intake, IncidentPublishing publishing,
                      @Value("${incident.kafka.group:ngwi-incident-manager-v1}") String group,
-                     @Value("${incident.kafka.normalized-failures:false}") boolean normalized) {
+                     @Value("${incident.kafka.normalized-failures:false}") boolean normalized,
+                     @Value("${incident.kafka.classified-failures:false}") boolean classified) {
         this.factory = factory;
         this.intake = intake;
         this.publishing = publishing;
         this.group = group;
-        this.source = normalized ? SnapshotKafkaEvents.FAILURE_STORED_V2 : SOURCE;
+        this.source = classified ? SnapshotKafkaEvents.FAILURE_STORED_V3
+                : normalized ? SnapshotKafkaEvents.FAILURE_STORED_V2 : SOURCE;
     }
 
     @Override public synchronized void start() {

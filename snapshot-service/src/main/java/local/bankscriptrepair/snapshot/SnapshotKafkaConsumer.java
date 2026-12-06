@@ -48,9 +48,9 @@ final class SnapshotKafkaConsumer {
     void consume(ConsumerRecord<String, byte[]> record, Acknowledgment acknowledgment) {
         try {
             try {
-                var event = SnapshotIngestion.decode(record.value(), SnapshotKafkaEvents.Observed.class);
+                var event = SnapshotIngestion.decodeObservation(record.topic(), record.value());
                 if (event == null || !event.matchesIdentity(record.key())) throw SnapshotFailure.invalid();
-                ingestion.store(event.observation(), true);
+                ingestion.store(event.observation(), true, event.failureContext());
             } catch (SnapshotFailure failure) {
                 if (!failure.status.is4xxClientError()) throw failure;
                 reject(record, failure.code);

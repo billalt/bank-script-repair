@@ -26,7 +26,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
-from artifact import atomic, digest, publish, revision_path
+from artifact import atomic, digest, provision_release, publish, revision_path
 
 ROOT = Path.cwd()
 LOCAL = ROOT / "infrastructure/local"
@@ -190,6 +190,7 @@ class Stack:
         self.state = state
         self.project = project
         self.isolated = isolated
+        self.classified_smoke = isolated and os.environ.get("DEV_CLASSIFIED_SMOKE") == "true"
         self.normalized_failures = isolated or os.environ.get("DEV_NORMALIZED_FAILURES") == "true"
         self.trusted_selectors = f"{SELECTORS},{NORMALIZATION_SELECTORS}" if self.normalized_failures else SELECTORS
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,37}", project):
@@ -483,7 +484,10 @@ class Stack:
         self.prepare_incident_database()
 
     def prepare_kafka(self):
-        for topic in KAFKA_TOPICS:
+        topics = KAFKA_TOPICS
+        if self.classified_smoke:
+            topics += ("ngwi.snapshot.observed.v2", "ngwi.snapshot.failure-stored.v3")
+        for topic in topics:
             self.compose("exec", "-T", "kafka", "/opt/kafka/bin/kafka-topics.sh",
                          "--bootstrap-server", KAFKA_INTERNAL, "--create", "--if-not-exists",
                          "--topic", topic, "--partitions", "3", "--replication-factor", "1",
@@ -511,6 +515,24 @@ class Stack:
             atomic(path, data)
         return [path]
 
+    def classification_environment(self):
+        if not self.classified_smoke:
+            return {}
+        return {"FAILURE_RELEASE_CATALOG": str(self.state / "release-evidence" / "release.tsv")}
+
+    def prepare_classified_smoke_release(self):
+        if not self.classified_smoke:
+            return []
+        # This isolated bundle can include uncommitted source. Enroll only the reviewed
+        # runtime steps and verify the missing-source outcome without inventing provenance.
+        path = provision_release(self.revision, self.state / "release-evidence", self.revision.name, [
+            {"operation": "GET_TRANSACTIONS", "reason": "SELECTOR_MISMATCH",
+             "id": "transactions.require-marked-rows", "category": "LAYOUT_CANDIDATE"},
+            {"operation": "LOGIN", "reason": "AUTHENTICATION_FAILED",
+             "id": "login.check-authentication", "category": "AUTHENTICATION"},
+        ])
+        return [path]
+
     def incident_environment(self):
         password = hmac.new(self.env["SNAPSHOT_DB_PASSWORD"].encode(), b"ngwi-local-incident-db-v1", "sha256").hexdigest()
         return {
@@ -519,10 +541,12 @@ class Stack:
             "INCIDENT_KAFKA_BOOTSTRAP": f'127.0.0.1:{self.ports["kafka"]}', "INCIDENT_KAFKA_ENABLED": "true",
             "INCIDENT_DIAGNOSIS_ENABLED": "true",
             "INCIDENT_KAFKA_NORMALIZED_FAILURES": str(self.normalized_failures).lower(),
-            "INCIDENT_ACTIVATION_FINGERPRINT_POLICY": "2" if self.normalized_failures else "1",
+            "INCIDENT_ACTIVATION_FINGERPRINT_POLICY": "3" if self.classified_smoke else "2" if self.normalized_failures else "1",
+            "INCIDENT_KAFKA_CLASSIFIED_FAILURES": str(self.classified_smoke).lower(),
             "INCIDENT_DIAGNOSIS_SNAPSHOT_URL": self.url("snapshot") + "/internal/v1/snapshots",
             "INCIDENT_DIAGNOSIS_READ_TOKEN": self.evidence_read_token(),
             **self.normalization_environment(),
+            **self.classification_environment(),
         }
 
     def prepare_incident_database(self):
@@ -866,6 +890,13 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             "ngwi.runtime.evidence.storage.endpoint": self.url("snapshot") + "/internal/v1/snapshots",
             "ngwi.runtime.evidence.storage.token": "${SNAPSHOT_API_TOKEN}",
         }
+        if self.classified_smoke:
+            values.update({
+                "ngwi.runtime.evidence.delivery": "kafka",
+                "ngwi.runtime.evidence.failure-classification": "true",
+                "ngwi.runtime.evidence.kafka.bootstrap-servers": f'127.0.0.1:{self.ports["kafka"]}',
+                "ngwi.runtime.evidence.kafka.receipt-group": self.project,
+            })
         path = self.state / "ngwi.properties"
         data = "".join(f"{key}={value}\n" for key, value in values.items()).encode()
         if not path.exists() or path.read_bytes() != data:
@@ -880,6 +911,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         self.infrastructure()
         self.build(rebuild)
         policy_inputs = self.prepare_normalization_policies()
+        release_inputs = self.prepare_classified_smoke_release()
         self.start("bank", [self.venv / "bin/python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
                             "--port", self.ports["bank"], "--ssl-certfile", self.cert / "server.crt",
                             "--ssl-keyfile", self.cert / "server.key", "--no-proxy-headers"],
@@ -893,20 +925,21 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                             SNAPSHOT_KAFKA_NORMALIZED_FAILURES=str(self.normalized_failures).lower(),
                             SNAPSHOT_EVIDENCE_READ_TOKEN=self.evidence_read_token(),
                             SNAPSHOT_KAFKA_BOOTSTRAP=f'127.0.0.1:{self.ports["kafka"]}')
-        snapshot_env.update(self.normalization_environment())
+        snapshot_env.update(SNAPSHOT_KAFKA_CLASSIFIED_FAILURES=str(self.classified_smoke).lower(),
+                            **self.normalization_environment(), **self.classification_environment())
         self.start("snapshot", ["java", "-jar", self.app_jars["snapshot-service"],
                                 f'--server.port={self.ports["snapshot"]}'],
-                   snapshot_env, [self.app_jars["snapshot-service"], *policy_inputs])
+                   snapshot_env, [self.app_jars["snapshot-service"], *policy_inputs, *release_inputs])
         config = self.simulator_config()
         self.start("ngwi", ["java", "-jar", self.app_jars["ngwi-simulator"],
                             f"--spring.config.additional-location={config.as_uri()}"],
                    {"NGWI_BANK_USERNAME": "demo_user", "NGWI_BANK_PASSWORD": "demo_password",
                     "NGWI_EVIDENCE_ALIAS_KEY": self.env["NGWI_EVIDENCE_ALIAS_KEY"],
-                    "SNAPSHOT_API_TOKEN": self.env["SNAPSHOT_API_TOKEN"]},
-                   [self.app_jars["ngwi-simulator"], config, WORKER / "seccomp.json"])
+                    "SNAPSHOT_API_TOKEN": self.env["SNAPSHOT_API_TOKEN"], **self.classification_environment()},
+                   [self.app_jars["ngwi-simulator"], config, WORKER / "seccomp.json", *release_inputs])
         self.start("incident", ["java", "-jar", self.app_jars["incident-manager"],
                                 f'--server.port={self.ports["incident"]}'],
-                   self.incident_environment(), [self.app_jars["incident-manager"], *policy_inputs])
+                   self.incident_environment(), [self.app_jars["incident-manager"], *policy_inputs, *release_inputs])
 
     def down(self):
         if self.setup():
@@ -956,7 +989,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                             output = output.replace(settings[key], "[redacted]")
                     print("\n".join(output.replace("demo_password", "[redacted]").splitlines()[-100:]))
 
-    def smoke_kafka(self):
+    def smoke_kafka(self, run=None):
         scripts = json.loads(http(self.url("ngwi") + "/api/v1/scripts"))
         installed = next(script for script in scripts if script["bankId"] == "mock-bank" and script["isDefault"])
         bank, version = installed["bankId"], installed["scriptVersion"]
@@ -966,6 +999,9 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         env = self.incident_environment()
         self.cmd(activation + ["begin", bank, version, "0", change, revision, artifact], env=env, timeout=30)
         self.cmd(activation + ["confirm", bank, version, change, revision, artifact], env=env, timeout=30)
+        if self.classified_smoke:
+            self.smoke_classified_runs(run)
+            return
         endpoint = self.url("snapshot") + "/internal/v1/snapshots"
         token = self.env["SNAPSHOT_API_TOKEN"]
         if self.normalized_failures:
@@ -1021,6 +1057,37 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                                 "-c", sql, capture=True) == str(expected_incidents)
 
         wait_for("read-only incident diagnosis", incident_published, 45)
+
+    def smoke_classified_runs(self, run):
+        bank_data = self.url("bank") + "/admin/data"
+        runs = []
+        try:
+            for mode in ("marked-footer", "marked-footer-expanded", "marked-footer-unrelated"):
+                http(bank_data, {"mode": mode}, method="PUT", ca=self.ca)
+                outcome = run()
+                failure = outcome.get("scriptFailure") or {}
+                if (outcome["status"] != "SCRIPT_FAILURE" or failure.get("operation") != "GET_TRANSACTIONS"
+                        or failure.get("failureReason") != "SELECTOR_MISMATCH"):
+                    raise RuntimeError(f"Unexpected classified worker result for {mode}")
+                runs.append(str(uuid.UUID(outcome["runId"])))
+        finally:
+            http(bank_data, {"mode": "default"}, method="PUT", ca=self.ca)
+
+        def delivered():
+            sql = f"""SELECT count(DISTINCT e.run_id), count(DISTINCT i.incident_id),
+                count(DISTINCT e.content_sha256),
+                count(DISTINCT i.incident_id) FILTER (WHERE i.failure_count=2
+                    AND j.failure_context->>'step'='transactions.require-marked-rows'
+                    AND j.preparation_status='SOURCE_MISSING' AND j.baseline_ref IS NOT NULL),
+                count(DISTINCT i.incident_id) FILTER (WHERE i.failure_count=1 AND j.failure_context IS NULL
+                    AND j.preparation_status='INELIGIBLE')
+                FROM incident_evidence e JOIN incident i USING (incident_id) JOIN diagnosis_job j USING (incident_id)
+                WHERE e.run_id IN ('{runs[0]}','{runs[1]}','{runs[2]}') AND i.fingerprint_version=3"""
+            return self.compose("exec", "-T", "postgres", "psql", "-XAt", "-U", "ngwi_incident", "-d", "incidents",
+                                "-c", sql, capture=True) == "3|2|3|1|1"
+
+        wait_for("classified worker grouping and unrelated failure isolation", delivered, 50)
+        print("Classified smoke passed: different transaction counts coalesced, unrelated failure remained separate")
 
     def smoke(self):
         bank_admin = self.url("bank") + "/admin/layout"
@@ -1093,7 +1160,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             layout("v1")
         if run()["status"] != "SUCCESS":
             raise RuntimeError("V1 did not succeed after restoration")
-        self.smoke_kafka()
+        self.smoke_kafka(run)
         bank_data = self.url("bank") + "/admin/data"
         try:
             for mode, lengths in (("single", [1]), ("expanded", [6, 5, 0]), ("reordered", [5, 5]), ("empty", [])):

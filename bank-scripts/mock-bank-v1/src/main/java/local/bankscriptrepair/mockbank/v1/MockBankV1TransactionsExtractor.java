@@ -112,12 +112,21 @@ final class MockBankV1TransactionsExtractor {
                 locator -> locator.locator(V1Selectors.TRANSACTIONS_BODY_CHILD).count());
         int markedRows = reader.read(table, V1Selectors.TRANSACTIONS_TABLE,
                 locator -> locator.locator(V1Selectors.TRANSACTION_ROW).count());
-        if (rows.size() != bodyChildren || rows.size() != markedRows) {
-            throw reader.failure(FailureReason.SELECTOR_MISMATCH, V1Selectors.TRANSACTION_ROW);
+        boolean rowMismatch = rows.size() != bodyChildren || rows.size() != markedRows;
+        String accountNumber;
+        try {
+            accountNumber = reader.read(page.locator(V1Selectors.TRANSACTIONS_ACCOUNT_NUMBER),
+                    V1Selectors.TRANSACTIONS_ACCOUNT_NUMBER, reader::text);
+        } catch (BankScriptException failure) {
+            if (rowMismatch) throw reader.failure(FailureReason.SELECTOR_MISMATCH, V1Selectors.TRANSACTION_ROW);
+            throw failure;
         }
-        String accountNumber = reader.read(page.locator(V1Selectors.TRANSACTIONS_ACCOUNT_NUMBER),
-                V1Selectors.TRANSACTIONS_ACCOUNT_NUMBER, reader::text);
-        if (!account.accountNumber().equals(accountNumber)) {
+        boolean expectedAccount = account.accountNumber().equals(accountNumber);
+        if (rowMismatch) {
+            throw reader.failure(FailureReason.SELECTOR_MISMATCH, V1Selectors.TRANSACTION_ROW,
+                    expectedAccount ? "transactions.require-marked-rows" : null);
+        }
+        if (!expectedAccount) {
             throw reader.failure(FailureReason.INVALID_DATA, V1Selectors.TRANSACTIONS_ACCOUNT_NUMBER);
         }
 

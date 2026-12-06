@@ -1,4 +1,5 @@
 """Focused tests for local automation that need neither Docker nor Maven."""
+import hashlib
 import json
 from pathlib import Path
 import socket
@@ -44,6 +45,34 @@ class ArtifactTest(unittest.TestCase):
         self.assertEqual(first, verify(path))
         self.assertTrue(path.stat().st_mode & 0o005)
         self.assertEqual("other", json.loads(self.catalog.read_text())["banks"][0]["bankId"])
+
+    def test_release_uses_verified_git_blobs_and_refuses_rebinding(self):
+        value = prepare(self.bundle)
+        code = b"class Example {}\n"
+        sha = hashlib.sha256(code).hexdigest()
+        steps = [{"operation": "GET_TRANSACTIONS", "reason": "SELECTOR_MISMATCH",
+                  "id": "transactions.rows", "category": "LAYOUT_CANDIDATE"}]
+        source = {"repository": "bank-source", "commit": "a"*40,
+                  "files": [{"path": "java/Example.java", "sha256": sha, "bytes": len(code)}]}
+        destination = self.root / "releases"
+        def git_result(args, **kwargs):
+            outputs = {"-t": b"commit\n", "-s": str(len(code)).encode(), "blob": code,
+                       "ls-tree": b"100644 blob "+b"b"*40+b"\tjava/Example.java\n"}
+            return Mock(stdout=outputs[args[5] if args[4]=="cat-file" else args[4]])
+
+        with patch.object(artifact.subprocess, "run", side_effect=git_result):
+            catalog = artifact.provision_release(self.bundle, destination, value, steps, source, self.root)
+            before = catalog.read_bytes()
+            self.assertIn(("source\t" + value + "\tbank-source\t" + "a"*40).encode(), before)
+            self.assertEqual(catalog, artifact.provision_release(self.bundle, destination, value, steps, source, self.root))
+            with self.assertRaisesRegex(ValueError, "immutable"):
+                artifact.provision_release(self.bundle, destination, value, [], source, self.root)
+            self.assertEqual(before, catalog.read_bytes())
+            with self.assertRaisesRegex(ValueError, "does not match the bundle"):
+                artifact.provision_release(self.bundle, destination, "d"*64, steps, source, self.root)
+            wrong_source = dict(source, files=[dict(source["files"][0], sha256="c"*64)])
+            with self.assertRaisesRegex(ValueError, "Source blob does not match"):
+                artifact.provision_release(self.bundle, destination, value, steps, wrong_source, self.root)
 
     def test_cached_revision_is_verified_once_and_must_match_expected_digest(self):
         value = prepare(self.bundle)

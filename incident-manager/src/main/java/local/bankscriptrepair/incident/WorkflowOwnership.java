@@ -70,7 +70,13 @@ class WorkflowOwnership {
     @Transactional
     public void finishReadOnly(Ownership owner, DiagnosisFinding finding, boolean retry) {
         if (!ownsReadOnly(owner)) return;
-        settleReadOnly(owner.job(), finding, retry);
+        settleReadOnly(owner.job(), finding, retry, null);
+    }
+
+    @Transactional
+    public void finishReadOnly(Ownership owner, DiagnosisFinding finding, DiagnosisInput.Preparation preparation) {
+        if (!ownsReadOnly(owner)) return;
+        settleReadOnly(owner.job(), finding, false, preparation);
     }
 
     @Transactional
@@ -95,7 +101,7 @@ class WorkflowOwnership {
             return;
         }
         // Only the read-only path creates a lease. It has no external write to reconcile.
-        settleReadOnly(job, DiagnosisFinding.ATTEMPTS_EXHAUSTED, true);
+        settleReadOnly(job, DiagnosisFinding.ATTEMPTS_EXHAUSTED, true, null);
     }
 
     private boolean ownsReadOnly(Ownership owner) {
@@ -113,7 +119,7 @@ class WorkflowOwnership {
                 """).param("job", owner.job()).param("fence", owner.fence()).query(Boolean.class).single();
     }
 
-    private void settleReadOnly(UUID job, DiagnosisFinding finding, boolean retry) {
+    private void settleReadOnly(UUID job, DiagnosisFinding finding, boolean retry, DiagnosisInput.Preparation preparation) {
         int attempts = jdbc.sql("SELECT retry_count FROM diagnosis_job WHERE job_id=:job")
                 .param("job", job).query(Integer.class).single();
         if (finding == null || (retry && attempts < 4)) {
@@ -129,8 +135,11 @@ class WorkflowOwnership {
             String result = FailureEvent.JSON.writeValueAsString(new DiagnosisFinding.Result(1, 3, finding));
             jdbc.sql("""
                     UPDATE diagnosis_job SET state='COMPLETED', lease_until=NULL, retry_count=:attempts,
-                        completed_at=clock_timestamp(), result=CAST(:result AS jsonb) WHERE job_id=:job
-                    """).param("job", job).param("attempts", retry ? attempts + 1 : attempts).param("result", result).update();
+                        completed_at=clock_timestamp(), result=CAST(:result AS jsonb),
+                        preparation_status=:status, diagnosis_input=CAST(:input AS jsonb) WHERE job_id=:job
+                    """).param("job", job).param("attempts", retry ? attempts + 1 : attempts).param("result", result)
+                    .param("status", preparation == null ? DiagnosisInput.blockedStatus(finding).name() : preparation.status().name())
+                    .param("input", preparation == null ? null : preparation.json()).update();
             jdbc.sql("""
                     UPDATE incident SET state='NEEDS_REVIEW'
                     WHERE incident_id=(SELECT incident_id FROM diagnosis_job WHERE job_id=:job)

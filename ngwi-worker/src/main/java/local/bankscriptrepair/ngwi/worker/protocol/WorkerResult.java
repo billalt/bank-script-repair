@@ -56,7 +56,9 @@ public record WorkerResult(
         Objects.requireNonNull(status, "status");
         if ((snapshot != null) != (status == Status.SUCCESS)
                 || (scriptFailure != null) != (status == Status.SCRIPT_FAILURE)
-                || (workerFailureCode != null) != (status == Status.WORKER_FAILURE)) {
+                || (workerFailureCode != null) != (status == Status.WORKER_FAILURE)
+                || (scriptFailure != null && scriptFailure.stepId() != null
+                    && protocolVersion != WorkerRequest.CLASSIFIED_PROTOCOL_VERSION)) {
             throw new IllegalArgumentException("Invalid worker result payload");
         }
     }
@@ -73,7 +75,8 @@ public record WorkerResult(
         }
         String selector = failure.selector();
         var diagnostic = new ScriptFailure(failure.operation(), ScriptFailure.isValidSelector(selector) ? selector : null,
-                failure.failureReason(), failure.safePagePath(), failure.cleanupFailures());
+                failure.failureReason(), failure.safePagePath(), failure.cleanupFailures(),
+                request.protocolVersion() == WorkerRequest.CLASSIFIED_PROTOCOL_VERSION ? failure.stepId() : null);
         return new WorkerResult(request.protocolVersion(), request.runId(), request.script(),
                 Status.SCRIPT_FAILURE, null, diagnostic, null);
     }
@@ -95,7 +98,13 @@ public record WorkerResult(
             String selector,
             FailureReason failureReason,
             String safePagePath,
-            List<CleanupResource> cleanupFailures) {
+            List<CleanupResource> cleanupFailures,
+            String stepId) {
+
+        public ScriptFailure(BankOperation operation, String selector, FailureReason failureReason,
+                             String safePagePath, List<CleanupResource> cleanupFailures) {
+            this(operation, selector, failureReason, safePagePath, cleanupFailures, null);
+        }
 
         private static final Pattern SELECTOR = Pattern.compile(
                 "(?:[A-Za-z][A-Za-z0-9-]*)?(?:[.#][A-Za-z_][A-Za-z0-9_-]*)+"
@@ -105,6 +114,9 @@ public record WorkerResult(
 
         public ScriptFailure {
             Objects.requireNonNull(operation, "operation");
+            if (stepId != null && !stepId.matches("[a-z][a-z0-9.-]{0,63}")) {
+                throw new IllegalArgumentException("Invalid failure step ID");
+            }
             Objects.requireNonNull(failureReason, "failureReason");
             if (!isValidSelector(selector)) {
                 throw new IllegalArgumentException("Invalid diagnostic selector");

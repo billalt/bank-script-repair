@@ -22,6 +22,7 @@ public record WorkerRequest(
         SnapshotEvidence.Plan evidence) {
 
     public static final int PROTOCOL_VERSION = 1;
+    public static final int CLASSIFIED_PROTOCOL_VERSION = 2;
 
     public WorkerRequest(int protocolVersion, UUID runId, ScriptIdentity script, String implementationClass,
                          String bundleLocation, BankScriptConfig config) {
@@ -52,7 +53,7 @@ public record WorkerRequest(
     }
 
     static void requireProtocolVersion(int version) {
-        if (version != PROTOCOL_VERSION) {
+        if (version != PROTOCOL_VERSION && version != CLASSIFIED_PROTOCOL_VERSION) {
             throw new IllegalArgumentException("Unsupported worker protocol version");
         }
     }

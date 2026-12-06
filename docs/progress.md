@@ -12,7 +12,28 @@
 - **Component 8 · Kafka delivery — complete through Gate 4.** The [approved direction](architecture.md#component-8--kafka-delivery-plan) targets 15,000 banks and covers durable offset handling, Redis cooldowns, and reliable post-storage failure events.
 - **Component 9 · Incident management and diagnosis — Gate 4 readiness verification complete.** The [Incident Manager](architecture.md#gate-4-measured-results) met the local intake target. Production approval depends on topology, diagnosis-capacity, and restore testing.
 - **Component 9.1 · Dynamic DOM normalization.** Reviewed account and transaction cardinality can vary without changing the normalized structure. [Design and rollout](architecture.md#component-91--dynamic-dom-normalization)
-- **Later work.** The LangGraph repair workflow and the dashboard.
+- **Component 10 · Failure classification and AI diagnosis preparation.** Gate 3 readiness verification complete for a controlled rollout. [Component 10 verification](architecture.md#gate-3-readiness-verification)
+- **Later work.** AI diagnosis, repair workflow, and dashboard.
+
+## Completed checkpoint · Component 10 Gate 3
+
+- Closed a false-merge path for transaction layout failures on the wrong account, rejected cleanup-affected results as trusted evidence, and made each step ID unique within its release digest. The artifact release command verifies the bundle and bounded source manifest against the stated Git commit and rejects changes to existing published attestations.
+- A two-instance local load test enrolled 15,000 banks and checked 24,075 unique observations with zero fingerprint/count mismatches. Normal and burst p95 inbox latency were 14.9 ms and 11.6 ms. A concentrated 400/s storm reached 28.9 s p95, and the 20,000-delivery backlog drained in 82.1 s after restart. [Measurements and limitations](architecture.md#gate-3-readiness-verification)
+- An evidence-read run prepared all 80 jobs. Two workers drained 3.23–3.40 jobs/s and fell short of a sustained 5 new eligible jobs/s. Verify diagnosis throughput and shared evidence-store capacity with additional worker replicas before broad enrollment.
+- The full regression passed 667 tests, including real Kafka, PostgreSQL, MinIO, Docker worker, and Redis integrations. One additional targeted catalog regression passed. The managed HTTPS smoke verified grouping across different transaction counts, isolation of an unrelated failure with the same normalized shape, and successful banking after restoring the layout.
+- Production release signing, live banking latency, multi-broker recovery, and concurrent preparation with large evidence remain open. Provision reviewed source attestations and authorize the new topic producers before enabling policy 3.
+
+## Implementation checkpoint · Component 10 Gate 2
+
+- Implemented opt-in worker and Kafka failure context, release-catalog validation, and fingerprint policy 3. Unknown context or an unreviewed normalization profile retains exact grouping. Replay preserves existing event IDs, incident assignments, and activation fencing.
+- The fenced diagnosis job now persists a bounded input with verified failure and baseline references, classification, normalization results, and a source manifest bound to the executed bundle digest. Missing or unverified evidence produces a non-ready status. Trusted release metadata is provisioned by the release publisher.
+- Focused verification passed **87 unit tests** and **43 integration tests** with Kafka, PostgreSQL, and MinIO. Coverage included mixed-version projection, spool restart, duplicate and conflicting replay, concurrent consumers, grouped and ambiguous evidence, fenced input writes, and source-manifest mismatch.
+
+## Design checkpoint · Component 10
+
+- Reviewed worker failure codes, outcome and evidence verification, strict worker and Kafka contracts, spool replay, artifact publication, and fenced diagnosis jobs.
+- The revised scope adds trusted step-level failure context, opt-in grouping across exact hashes, and a bounded input package with two verified HTML references and exact Java source provenance. Unclassified or ambiguous evidence stays on exact grouping.
+- Architecture defines the rollout sequence, compatibility behavior, input safety, failure handling, and verification at 15,000-bank scale. The future agent owns structural interpretation and root-cause analysis.
 
 ## Completed checkpoint · Component 9.1
 
@@ -167,4 +188,4 @@
 
 ## Next step
 
-Component 9 and Component 9.1 engineering work is complete. Component 10 requires trusted failure classification before normalized evidence can group incidents across different exact hashes. The remaining production checks depend on the intended deployment topology. [Component 10 requirement](architecture.md#future-repair-workflow) · [Production checks](architecture.md#gate-4-measured-results)
+Component 10 Gate 3 is complete for the documented local workloads. Production rollout remains gated by the deployment and provenance checks. [Component 10 readiness verification](architecture.md#gate-3-readiness-verification)

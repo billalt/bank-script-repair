@@ -57,6 +57,15 @@ public final class DomNormalizationPolicies {
         return new DomNormalizationPolicies(policies);
     }
 
+    public String profileId(RunIdentity run, PageRole role) {
+        var key = new Key(run.bankId(), run.scriptVersion(), run.artifactDigest(), role);
+        var policy = policies.get(key);
+        if (policy == null) return null;
+        return ReleaseEvidence.sha256(String.join("\t", "dom-profile-v1", key.bank(), key.scriptVersion(),
+                key.digest(), role.name(), policy.anchorTag(), policy.anchorId(), policy.containerTag(),
+                policy.itemTag(), policy.itemClass(), policy.cellTag()).getBytes(StandardCharsets.US_ASCII));
+    }
+
     public DomNormalization.Result normalize(String html, RunIdentity run, PageRole role) {
         return DomNormalization.normalize(html, role,
                 policies.get(new Key(run.bankId(), run.scriptVersion(), run.artifactDigest(), role)));

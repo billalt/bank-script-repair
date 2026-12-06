@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Set;
 
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -22,6 +23,7 @@ import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.binder.MeterBinder;
 
+import local.bankscriptrepair.hintsdk.ReleaseEvidence;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Policy;
 import local.bankscriptrepair.ngwi.registry.BankScriptRegistry;
@@ -101,12 +103,15 @@ class ApiConfiguration {
 
         @Bean(destroyMethod = "close")
         @ConditionalOnProperty(prefix = "ngwi.runtime.evidence", name = "delivery", havingValue = "kafka")
-        SnapshotKafkaDelivery snapshotKafkaDelivery(Settings settings, ObjectProvider<RedisSnapshotSampler> redis) {
+        SnapshotKafkaDelivery snapshotKafkaDelivery(Settings settings, ObjectProvider<RedisSnapshotSampler> redis,
+                @Value("${failure.release-catalog:}") String releases,
+                @Value("${ngwi.runtime.evidence.failure-classification:false}") boolean enabled) {
             var evidence = settings.runtime().evidence();
             if (evidence.kafka() == null || evidence.sampler() != Sampler.REDIS) {
                 throw new IllegalArgumentException("Kafka snapshot delivery requires Kafka settings and Redis sampling");
             }
-            return new SnapshotKafkaDelivery(evidence.kafka(), redis.getObject(), evidence.policy().trustedSelectors());
+            return new SnapshotKafkaDelivery(evidence.kafka(), redis.getObject(), evidence.policy().trustedSelectors(),
+                    enabled ? ReleaseEvidence.load(releases) : null);
         }
 
         @Bean

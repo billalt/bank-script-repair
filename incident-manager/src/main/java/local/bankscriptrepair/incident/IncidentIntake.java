@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -13,16 +14,25 @@ import local.bankscriptrepair.incident.ActivationLedger.Artifact;
 import local.bankscriptrepair.incident.ActivationLedger.Slot;
 import local.bankscriptrepair.incident.FailureEvent.Rejected;
 import local.bankscriptrepair.incident.FailureEvent.Rejection;
+import local.bankscriptrepair.hintsdk.DomNormalizationPolicies;
+import local.bankscriptrepair.hintsdk.FailureContext;
+import local.bankscriptrepair.hintsdk.ReleaseEvidence;
 
 @Service
 class IncidentIntake {
     private static final int FINGERPRINT_LIMIT = 64;
     private final JdbcClient jdbc;
     private final ActivationLedger ledger;
+    private final ReleaseEvidence releases;
+    private final DomNormalizationPolicies policies;
 
-    IncidentIntake(JdbcClient jdbc, ActivationLedger ledger) {
+    IncidentIntake(JdbcClient jdbc, ActivationLedger ledger,
+                   @Value("${failure.release-catalog:}") String catalog,
+                   @Value("${dom.normalization.policy-file:}") String policyFile) {
         this.jdbc = jdbc;
         this.ledger = ledger;
+        this.releases = ReleaseEvidence.load(catalog);
+        this.policies = DomNormalizationPolicies.load(policyFile);
     }
 
     record Source(String topic, int partition, long offset) {}
@@ -39,31 +49,19 @@ class IncidentIntake {
         var observed = OffsetDateTime.ofInstant(event.observed(), now.getOffset());
         var expires = (observed.isAfter(now) ? observed : now).plusDays(31);
         String normalization = event.normalizationDigest();
+        String classification = event.classificationDigest();
+        String profile = event.profileId();
         int inserted = jdbc.sql("""
                 INSERT INTO incident_inbox(event_id, run_id, observation_no, core_digest,
-                    source_topic, source_partition, source_offset, expires_at, disposition, normalization_digest)
-                VALUES (:event, :run, :no, :core, :topic, :partition, :offset, :expires, 'HISTORICAL', :normalization)
+                    source_topic, source_partition, source_offset, expires_at, disposition, normalization_digest, classification_digest, profile_id)
+                VALUES (:event, :run, :no, :core, :topic, :partition, :offset, :expires, 'HISTORICAL', :normalization, :classification, :profile)
                 ON CONFLICT DO NOTHING
                 """).param("event", event.value().eventId()).param("run", event.runId()).param("no", event.number())
                 .param("core", event.coreDigest()).param("topic", source.topic()).param("partition", source.partition())
-                .param("offset", source.offset()).param("expires", expires).param("normalization", normalization).update();
+                .param("offset", source.offset()).param("expires", expires).param("normalization", normalization)
+                .param("classification", classification).param("profile", profile).update();
         if (inserted == 0) {
-            if (normalization != null) {
-                // A V1-first replay can pin the accepted V2 metadata without reclassifying the observation.
-                jdbc.sql("""
-                        UPDATE incident_inbox SET normalization_digest=:normalization WHERE event_id=:event
-                        AND run_id=:run AND observation_no=:no AND core_digest=:core AND normalization_digest IS NULL
-                        """).param("normalization", normalization).param("event", event.value().eventId())
-                        .param("run", event.runId()).param("no", event.number()).param("core", event.coreDigest()).update();
-            }
-            boolean identical = jdbc.sql("""
-                    SELECT EXISTS(SELECT 1 FROM incident_inbox WHERE event_id=:event
-                        AND run_id=:run AND observation_no=:no AND core_digest=:core
-                        AND (normalization_digest IS NULL OR CAST(:normalization AS varchar) IS NULL
-                            OR normalization_digest=:normalization))
-                    """).param("event", event.value().eventId()).param("run", event.runId()).param("no", event.number())
-                    .param("core", event.coreDigest()).param("normalization", normalization).query(Boolean.class).single();
-            if (!identical) throw new Rejected(Rejection.IDENTITY_CONFLICT);
+            if (!matchReplay(event, normalization, classification, profile)) throw new Rejected(Rejection.IDENTITY_CONFLICT);
             return Result.DUPLICATE;
         }
 
@@ -78,10 +76,15 @@ class IncidentIntake {
 
         int policy = active.fingerprintPolicy();
         // A policy-2 activation requires the V2 stream, including its explicit unknown results.
-        if (policy == 2 && event.normalization() == null) throw new TransitionPending();
+        if ((policy == 2 && event.normalization() == null) || (policy == 3 && event.wireVersion() != 3)) {
+            throw new TransitionPending();
+        }
+        FailureContext trusted = releases.trusts(event.artifact(), event.context()) ? event.context() : null;
+        boolean reviewedProfile = profile != null
+                && profile.equals(policies.profileId(event.value().run(), event.value().pageRole()));
         var key = new HashMap<String, Object>(slot.params());
         key.put("epoch", registration.epoch());
-        key.put("fingerprint", event.fingerprint(policy));
+        key.put("fingerprint", event.fingerprint(policy, trusted, reviewedProfile));
         key.put("policy", policy);
         key.put("exact_shape", event.value().structuralSha256());
         var existing = jdbc.sql("""
@@ -113,9 +116,39 @@ class IncidentIntake {
         if (first) createIncident(key, event, id);
         else increment(id, event);
         retainEvidence(id, event, first, now.plus(FailureEvent.REPLAY_WINDOW));
-        if (first) createJob(id, event, registration.epoch());
+        if (first) createJob(id, event, registration.epoch(), trusted, profile);
         disposition(event, Result.ACCEPTED);
         return Result.ACCEPTED;
+    }
+
+    private boolean matchReplay(FailureEvent event, String normalization, String classification, String profile) {
+        Map<String, Object> params = new HashMap<>(Map.of("event", event.value().eventId(),
+                "run", event.runId(), "no", event.number(), "core", event.coreDigest()));
+        params.put("normalization", normalization);
+        params.put("classification", classification);
+        params.put("profile", profile);
+        String compatible = """
+                WHERE event_id=:event AND run_id=:run AND observation_no=:no AND core_digest=:core
+                  AND (normalization_digest IS NULL OR CAST(:normalization AS varchar) IS NULL OR normalization_digest=:normalization)
+                  AND (classification_digest IS NULL OR CAST(:classification AS varchar) IS NULL OR classification_digest=:classification)
+                  AND (profile_id IS NULL OR CAST(:profile AS varchar) IS NULL OR profile_id=:profile)
+                """;
+        if (normalization != null || classification != null || profile != null) {
+            // Only the first compatible enrichment writes. Ordinary replay cannot churn the inbox row.
+            int updated = jdbc.sql("""
+                    UPDATE incident_inbox SET
+                        normalization_digest=COALESCE(normalization_digest, :normalization),
+                        classification_digest=COALESCE(classification_digest, :classification),
+                        profile_id=COALESCE(profile_id, :profile)
+                    """ + compatible + """
+                      AND ((normalization_digest IS NULL AND CAST(:normalization AS varchar) IS NOT NULL)
+                        OR (classification_digest IS NULL AND CAST(:classification AS varchar) IS NOT NULL)
+                        OR (profile_id IS NULL AND CAST(:profile AS varchar) IS NOT NULL))
+                    """).params(params).update();
+            if (updated == 1) return true;
+        }
+        return jdbc.sql("SELECT EXISTS(SELECT 1 FROM incident_inbox " + compatible + ")")
+                .params(params).query(Boolean.class).single();
     }
 
     private Result historical(Slot slot, Artifact artifact) {
@@ -176,13 +209,15 @@ class IncidentIntake {
         }
     }
 
-    private void createJob(UUID incident, FailureEvent event, long epoch) {
+    private void createJob(UUID incident, FailureEvent event, long epoch, FailureContext trusted, String profile) {
         UUID job = UUID.randomUUID();
         jdbc.sql("""
-                INSERT INTO diagnosis_job(job_id, incident_id, generation, state, anchor_run_id, anchor_observation_no, failure_ref)
-                VALUES (:job, :incident, 1, 'WAITING', :run, :no, CAST(:reference AS jsonb))
+                INSERT INTO diagnosis_job(job_id, incident_id, generation, state, anchor_run_id, anchor_observation_no, failure_ref, failure_context, profile_id)
+                VALUES (:job, :incident, 1, 'WAITING', :run, :no, CAST(:reference AS jsonb), CAST(:context AS jsonb), :profile)
                 """).param("job", job).param("incident", incident).param("run", event.runId()).param("no", event.number())
-                .param("reference", FailureEvent.JSON.writeValueAsString(EvidenceReference.from(event))).update();
+                .param("reference", FailureEvent.JSON.writeValueAsString(EvidenceReference.from(event)))
+                .param("context", trusted == null ? null : FailureEvent.JSON.writeValueAsString(trusted))
+                .param("profile", profile).update();
         String id = "diagnosis-requested/" + job;
         String payload = FailureEvent.JSON.writeValueAsString(Map.of("schemaVersion", 1, "eventId", id,
                 "incidentId", incident, "jobId", job, "activationEpoch", epoch, "artifactDigest", event.artifact()));

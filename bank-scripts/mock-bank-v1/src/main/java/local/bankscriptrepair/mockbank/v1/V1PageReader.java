@@ -90,6 +90,10 @@ final class V1PageReader {
     }
 
     BankScriptException failure(FailureReason reason, String selector) {
-        return new BankScriptException("mock-bank", "v1", operation, selector, reason, safePath);
+        return failure(reason, selector, null);
+    }
+
+    BankScriptException failure(FailureReason reason, String selector, String stepId) {
+        return new BankScriptException("mock-bank", "v1", operation, selector, reason, safePath, stepId);
     }
 }

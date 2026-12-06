@@ -245,7 +245,7 @@ public final class RunSupervisor implements AutoCloseable {
         try {
             var identity = new ScriptIdentity(registration.bankId(), registration.scriptVersion(),
                     registration.artifactRevision(), registration.artifactDigest());
-            request = new WorkerRequest(WorkerRequest.PROTOCOL_VERSION, run, identity,
+            request = new WorkerRequest(evidence.protocolVersion(), run, identity,
                     registration.implementationClass(), "/bundle", config);
             var frame = new ByteArrayOutputStream();
             protocol.writeRequest(frame, request);
@@ -344,7 +344,7 @@ public final class RunSupervisor implements AutoCloseable {
     private WorkerResult decode(WorkerRequest request, byte[] frame) throws IOException {
         var input = new ByteArrayInputStream(frame);
         WorkerResult result = protocol.readResult(input);
-        if (input.read() != -1 || !request.runId().equals(result.runId()) || !request.script().equals(result.script())) {
+        if (input.read() != -1 || request.protocolVersion() != result.protocolVersion() || !request.runId().equals(result.runId()) || !request.script().equals(result.script())) {
             throw new IOException("Invalid result identity or trailing data");
         }
         return result;

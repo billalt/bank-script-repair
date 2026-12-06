@@ -20,12 +20,15 @@ final class DiagnosisRunner implements SmartLifecycle {
     private final DiagnosisQueue queue;
     private final WorkflowOwnership ownership;
     private final SnapshotEvidenceClient evidence;
+    private final DiagnosisInputPreparation preparation;
     private volatile ScheduledExecutorService executor;
 
-    DiagnosisRunner(DiagnosisQueue queue, WorkflowOwnership ownership, SnapshotEvidenceClient evidence) {
+    DiagnosisRunner(DiagnosisQueue queue, WorkflowOwnership ownership, SnapshotEvidenceClient evidence,
+                    DiagnosisInputPreparation preparation) {
         this.queue = queue;
         this.ownership = ownership;
         this.evidence = evidence;
+        this.preparation = preparation;
     }
 
     @Override public synchronized void start() {
@@ -72,6 +75,7 @@ final class DiagnosisRunner implements SmartLifecycle {
     }
 
     void diagnose(Ownership owner) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         var context = queue.context(owner);
         if (context == null) return;
         if (context.failure() == null) {
@@ -81,9 +85,10 @@ final class DiagnosisRunner implements SmartLifecycle {
         try {
             var failureShape = evidence.verify(context.failure());
             if (context.normalizedFailureSha256() != null
-                    && failureShape.sha256() != null
+                    && (context.profileId() != null || failureShape.sha256() != null)
                     && !context.normalizedFailureSha256().equals(failureShape.sha256())) {
-                ownership.finishReadOnly(owner, DiagnosisFinding.NORMALIZATION_UNKNOWN, false);
+                ownership.finishReadOnly(owner, DiagnosisFinding.NORMALIZATION_UNKNOWN,
+                        DiagnosisInput.Preparation.blocked(DiagnosisInput.Status.POLICY_MISMATCH));
                 return;
             }
             if (context.baselineAbsent()) {
@@ -110,7 +115,9 @@ final class DiagnosisRunner implements SmartLifecycle {
             }
             var baselineShape = evidence.verify(baseline);
             var finding = DiagnosisFinding.compare(context.failure(), failureShape, baseline, baselineShape);
-            ownership.finishReadOnly(owner, finding, false);
+            var input = preparation.prepare(owner.job(), context, baseline, failureShape, baselineShape,
+                    evidence.profileId(context.failure()), deadline);
+            ownership.finishReadOnly(owner, finding, input);
         } catch (EvidenceFailure error) {
             var finding = switch (error.fault) {
                 case MISSING -> DiagnosisFinding.EVIDENCE_MISSING;

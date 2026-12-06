@@ -52,7 +52,7 @@ class SnapshotOutbox {
     boolean hasDelayedFailures() {
         return jdbc.sql("""
                 SELECT EXISTS (SELECT 1 FROM snapshot_outbox
-                    WHERE sent_at IS NULL AND topic IN ('ngwi.snapshot.failure-stored.v1', 'ngwi.snapshot.failure-stored.v2')
+                    WHERE sent_at IS NULL AND topic IN ('ngwi.snapshot.failure-stored.v1', 'ngwi.snapshot.failure-stored.v2', 'ngwi.snapshot.failure-stored.v3')
                       AND created_at <= statement_timestamp() - interval '1 minute')
                 """).query(Boolean.class).single();
     }

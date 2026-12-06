@@ -54,7 +54,7 @@
     <div class="content">
       <a id="backToAccounts" href="/accounts">Back to accounts</a>
       <h1>{{ account.account_type }} transactions</h1>
-      <p class="account-details">Account number <span id="accountNumber">{{ account.account_number }}</span></p>
+      <p class="account-details">Account number <span id="accountNumber">{{ fixture_account_number | default(account.account_number) }}</span></p>
       <p class="current-balance">Current balance
         <strong id="currentBalance">{{ '{:,.2f}'.format(account.balance) }} {{ account.currency }}</strong>
       </p>
@@ -83,6 +83,9 @@
             </tr>
             {% endfor %}
           </tbody>
+          {% if marked_footer %}
+          <tfoot><tr class="transaction-row"><td>Fixture footer</td></tr></tfoot>
+          {% endif %}
         </table>
       </div>
     </div>

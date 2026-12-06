@@ -30,6 +30,25 @@ class SnapshotKafkaSpoolTest {
     @TempDir Path directory;
     private final LongAdder dropped = new LongAdder();
 
+    @Test void classifiedFailureRetainsItsTopicAndBytesAcrossRestart() throws Exception {
+        var legacy = event(Outcome.FAILURE, 0);
+        var context = new local.bankscriptrepair.hintsdk.FailureContext(legacy.observation().operation(),
+                local.bankscriptrepair.bankscript.api.FailureReason.SELECTOR_MISMATCH, "login.require-form",
+                local.bankscriptrepair.hintsdk.FailureContext.Category.LAYOUT_CANDIDATE);
+        var event = new SnapshotKafkaEvents.ClassifiedObservation(2, legacy, context);
+        byte[] payload = SnapshotReceipts.JSON.writeValueAsBytes(event);
+        try (var spool = spool(4096, 4, Duration.ofHours(1))) {
+            assertTrue(spool.append(event, payload));
+        }
+        try (var restarted = spool(4096, 4, Duration.ofHours(1))) {
+            var replay = restarted.take();
+            assertNotNull(replay);
+            assertEquals(SnapshotKafkaEvents.OBSERVED_V2, replay.topic());
+            assertArrayEquals(payload, replay.payload());
+            restarted.complete(replay, true);
+        }
+    }
+
     @Test void reservesEntriesAndEvictsOldestEligibleSuccessAheadOfFailures() throws Exception {
         try (var spool = spool(4096, 4, Duration.ofHours(1))) {
             var inFlight = append(spool, Outcome.SUCCESS, 0);

@@ -1,6 +1,7 @@
 package local.bankscriptrepair.snapshot;
 
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
+import local.bankscriptrepair.hintsdk.FailureContext;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -42,7 +43,17 @@ final class SnapshotIngestion {
     }
 
     SnapshotObservation store(SnapshotSubmission input, boolean enqueueEvents) {
-        return storage.ingest(validate(input, settings.trustedSelectors()), input.observationNo(), enqueueEvents);
+        return store(input, enqueueEvents, null);
+    }
+
+    SnapshotObservation store(SnapshotSubmission input, boolean enqueueEvents, FailureContext context) {
+        return storage.ingest(validate(input, settings.trustedSelectors()), input.observationNo(), enqueueEvents, context);
+    }
+
+    static SnapshotKafkaEvents.ObservationEvent decodeObservation(String topic, byte[] payload) {
+        return SnapshotKafkaEvents.OBSERVED_V2.equals(topic)
+                ? decode(payload, SnapshotKafkaEvents.ClassifiedObservation.class)
+                : decode(payload, SnapshotKafkaEvents.Observed.class);
     }
 
     static HtmlSnapshot validate(SnapshotSubmission input, Set<String> trustedSelectors) {

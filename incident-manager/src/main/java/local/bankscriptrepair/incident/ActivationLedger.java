@@ -18,7 +18,7 @@ class ActivationLedger {
     private final int fingerprintPolicy;
 
     ActivationLedger(JdbcClient jdbc, @Value("${incident.activation.fingerprint-policy:1}") int fingerprintPolicy) {
-        if (fingerprintPolicy != 1 && fingerprintPolicy != 2) throw new IllegalArgumentException("Invalid fingerprint policy");
+        if (fingerprintPolicy < 1 || fingerprintPolicy > 3) throw new IllegalArgumentException("Invalid fingerprint policy");
         this.fingerprintPolicy = fingerprintPolicy;
         this.jdbc = jdbc;
     }

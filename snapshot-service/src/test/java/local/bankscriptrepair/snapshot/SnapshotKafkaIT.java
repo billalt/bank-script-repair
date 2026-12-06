@@ -79,6 +79,8 @@ class SnapshotKafkaIT {
         ensureTopic(SnapshotKafkaEvents.STORED);
         ensureTopic(SnapshotKafkaEvents.FAILURE_STORED);
         ensureTopic(SnapshotKafkaEvents.FAILURE_STORED_V2);
+        ensureTopic(SnapshotKafkaEvents.OBSERVED_V2);
+        ensureTopic(SnapshotKafkaEvents.FAILURE_STORED_V3);
         producer = new KafkaProducer<>(Map.of("bootstrap.servers", bootstrap, "acks", "all"),
                 new StringSerializer(), new ByteArraySerializer());
         startConsumer();
@@ -337,6 +339,43 @@ class SnapshotKafkaIT {
             long replay = send(BANK, observed);
             await(() -> committed() > replay);
             assertEquals(2, count("snapshot_outbox", run));
+        } finally {
+            app.close();
+            startConsumer();
+        }
+    }
+
+    @Test void persistsClassifiedInputWithStableV1AndV3Projections(@org.junit.jupiter.api.io.TempDir java.nio.file.Path root)
+            throws Exception {
+        var catalog = java.nio.file.Files.writeString(root.resolve("release.tsv"), "step\t" + "a".repeat(64)
+                + "\tLOGIN\tAUTHENTICATION_FAILED\tlogin.check-authentication\tAUTHENTICATION\n");
+        app.close();
+        try {
+            app = new SpringApplicationBuilder(SnapshotServiceApplication.class).run("--server.port=0",
+                    "--snapshot.s3.bucket=" + bucket, "--snapshot.kafka.enabled=true", "--snapshot.kafka.group-id=" + group,
+                    "--spring.kafka.bootstrap-servers=" + bootstrap, "--snapshot.kafka.observed-topic=" + observedTopic,
+                    "--snapshot.kafka.dlq-topic=" + dlqTopic, "--snapshot.kafka.classified-failures=true",
+                    "--failure.release-catalog=" + catalog);
+            db = app.getBean(JdbcClient.class);
+            UUID run = run();
+            var legacy = SnapshotIngestion.decode(event(run, Instant.now(), Outcome.FAILURE), SnapshotKafkaEvents.Observed.class);
+            var context = new local.bankscriptrepair.hintsdk.FailureContext(BankOperation.LOGIN,
+                    local.bankscriptrepair.bankscript.api.FailureReason.AUTHENTICATION_FAILED, "login.check-authentication",
+                    local.bankscriptrepair.hintsdk.FailureContext.Category.AUTHENTICATION);
+            var v2 = new SnapshotKafkaEvents.ClassifiedObservation(2, legacy, context);
+            var encoded = SnapshotIngestion.JSON.writeValueAsBytes(v2);
+            for (int i = 0; i < 2; i++) {
+                producer.send(new ProducerRecord<>(SnapshotKafkaEvents.OBSERVED_V2, BANK, encoded)).get(6, TimeUnit.SECONDS);
+            }
+            await(() -> db.sql("SELECT count(*)=2 FROM snapshot_outbox WHERE run_id=:run AND sent_at IS NOT NULL")
+                    .param("run", run).query(Boolean.class).single());
+            String payload = db.sql("SELECT payload::text FROM snapshot_outbox WHERE run_id=:run AND topic=:topic")
+                    .param("run", run).param("topic", SnapshotKafkaEvents.FAILURE_STORED_V3).query(String.class).single();
+            var projection = SnapshotIngestion.JSON.readValue(payload, SnapshotKafkaEvents.ClassifiedFailure.class);
+            assertEquals(context, projection.failureContext());
+            assertEquals(publishedFailure(run), projection.stored());
+            assertEquals(1, count("snapshot_observation", run));
+            assertFalse(payload.contains("sanitizedHtml"));
         } finally {
             app.close();
             startConsumer();

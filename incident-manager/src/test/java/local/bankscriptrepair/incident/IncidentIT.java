@@ -50,6 +50,10 @@ import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.hintsdk.DomNormalization;
+import local.bankscriptrepair.hintsdk.DomNormalizationPolicies;
+import local.bankscriptrepair.hintsdk.FailureContext;
+import local.bankscriptrepair.hintsdk.ReleaseEvidence;
+import local.bankscriptrepair.bankscript.api.FailureReason;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot.RunIdentity;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.NormalizedFailure;
@@ -85,7 +89,7 @@ class IncidentIT {
         ledger = database.getBean(ActivationLedger.class);
         intake = database.getBean(IncidentIntake.class);
         admin = Admin.create(Map.of("bootstrap.servers", bootstrap, "request.timeout.ms", 3000, "default.api.timeout.ms", 5000));
-        for (String name : List.of(SOURCE, NORMALIZED, DLQ, REQUESTS)) createTopic(name, 2);
+        for (String name : List.of(SOURCE, NORMALIZED, SnapshotKafkaEvents.FAILURE_STORED_V3, DLQ, REQUESTS)) createTopic(name, 2);
         producer = new KafkaProducer<>(Map.of("bootstrap.servers", bootstrap, "acks", "all", "max.block.ms", 4000),
                 new StringSerializer(), new ByteArraySerializer());
     }
@@ -532,6 +536,115 @@ class IncidentIT {
                 FailureEvent.digest(html.getBytes(StandardCharsets.US_ASCII)), html.length());
         return new NormalizedFailure(2, stored, DomNormalization.normalize(html, PageRole.TRANSACTIONS,
                 new DomNormalization.Policy("table", "transactionsTable", "tbody", "tr", "transaction-row", "td")));
+    }
+
+    @Test void v3GroupsOnlyVerifiedStepAndProfileAcrossExactHashes(@org.junit.jupiter.api.io.TempDir java.nio.file.Path root)
+            throws Exception {
+        var catalog = java.nio.file.Files.writeString(root.resolve("release.tsv"),
+                stepLine("transactions.first", BankOperation.GET_TRANSACTIONS)
+                + stepLine("transactions.second", BankOperation.GET_TRANSACTIONS));
+        var policy = java.nio.file.Files.writeString(root.resolve("policies.tsv"), "bank\tv1\t" + A
+                + "\tTRANSACTIONS\ttable\ttransactionsTable\ttbody\ttr\ttransaction-row\ttd\n");
+        String group = "classified-it-" + UUID.randomUUID();
+        var partition = new TopicPartition(SnapshotKafkaEvents.FAILURE_STORED_V3, 0);
+        var end = admin.listOffsets(Map.of(partition, OffsetSpec.latest())).all().get(6, TimeUnit.SECONDS);
+        admin.alterConsumerGroupOffsets(group, Map.of(partition, new OffsetAndMetadata(end.get(partition).offset())))
+                .all().get(6, TimeUnit.SECONDS);
+        try (var first = classifiedApp(group, catalog, policy); var second = classifiedApp(group, catalog, policy)) {
+            activateWith(first.getBean(ActivationLedger.class));
+            await(() -> members(group) == 2);
+            String row = "<tr class=\"transaction-row\"><td></td></tr>";
+            var anchor = normalizedEvent("bank", row, now());
+            String profile = DomNormalizationPolicies.load(policy.toString()).profileId(anchor.stored().run(), PageRole.TRANSACTIONS);
+            var one = classified(anchor, "transactions.first", profile);
+            var two = classified(normalizedEvent("bank", row.repeat(2), now()), "transactions.first", profile);
+            var different = classified(normalizedEvent("bank", row.repeat(3), now()), "transactions.second", profile);
+            var unreviewed = classified(normalizedEvent("bank", row.repeat(4), now()), "transactions.undeclared", profile);
+            var ambiguous = normalizedEvent("bank", row + row.replace("<td>", "<td class=\"other\">"), now());
+            var fallback = classified(ambiguous, "transactions.first", null);
+            long offset = 0;
+            for (var event : List.of(one, two, different, unreviewed, fallback, one)) {
+                offset = producer.send(new ProducerRecord<>(partition.topic(), 0, "bank",
+                        FailureEvent.JSON.writeValueAsBytes(event))).get(6, TimeUnit.SECONDS).offset();
+            }
+            long committed = offset + 1;
+            await(() -> committed(group, partition) == committed);
+            assertEquals(5, count("incident_inbox"));
+            assertEquals(List.of(2L, 1L, 1L, 1L), db.sql("SELECT failure_count FROM incident ORDER BY failure_count DESC")
+                    .query(Long.class).list());
+            assertEquals(IncidentIntake.Result.DUPLICATE, accept(FailureEvent.decode("bank",
+                    FailureEvent.JSON.writeValueAsBytes(anchor.stored()))));
+            var conflict = classified(anchor, "transactions.second", profile);
+            assertEquals(FailureEvent.Rejection.IDENTITY_CONFLICT, assertThrows(FailureEvent.Rejected.class,
+                    () -> accept(FailureEvent.decode(partition.topic(), "bank",
+                            FailureEvent.JSON.writeValueAsBytes(conflict)))).reason);
+        }
+    }
+
+    @Test void persistsVerifiedInputAndRejectsWritesFromAnExpiredOwner(@org.junit.jupiter.api.io.TempDir java.nio.file.Path root)
+            throws Exception {
+        String commit = "c".repeat(40);
+        String manifest = "source-v1\t" + A + "\tbank-source\t" + commit + "\nBank.java\t" + B + "\t123\n";
+        String hash = ReleaseEvidence.sha256(manifest.getBytes(StandardCharsets.US_ASCII));
+        java.nio.file.Files.writeString(root.resolve(hash + ".tsv"), manifest);
+        var catalog = java.nio.file.Files.writeString(root.resolve("release.tsv"),
+                "source\t" + A + "\tbank-source\t" + commit + "\t" + hash + "\n" + stepLine("login.form", BankOperation.LOGIN));
+        try (var operator = new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.NONE)
+                .run("--incident.activation.fingerprint-policy=3", "--failure.release-catalog=" + catalog)) {
+            activateWith(operator.getBean(ActivationLedger.class));
+            var observed = now();
+            // A fresh fixture follows the authoritative activation cutoff.
+            try (var captured = new EvidenceFixture(observed)) {
+                var failure = captured.failureEvent(EvidenceFixture.FAILURE_HTML);
+                var stored = new SnapshotKafkaEvents.ClassifiedFailure(3, failure.value(),
+                        new DomNormalization.Result(1, DomNormalization.Status.UNSUPPORTED, null), null,
+                        new FailureContext(BankOperation.LOGIN, FailureReason.SELECTOR_MISMATCH, "login.form",
+                                FailureContext.Category.LAYOUT_CANDIDATE));
+                assertEquals(IncidentIntake.Result.ACCEPTED, operator.getBean(IncidentIntake.class).accept(
+                        FailureEvent.decode(SnapshotKafkaEvents.FAILURE_STORED_V3, "bank", FailureEvent.JSON.writeValueAsBytes(stored)),
+                        new IncidentIntake.Source(SnapshotKafkaEvents.FAILURE_STORED_V3, 0, OFFSETS.incrementAndGet())));
+                UUID job = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
+                var ownership = database.getBean(WorkflowOwnership.class);
+                var stale = ownership.claimReadOnly(job).orElseThrow();
+                db.sql("UPDATE diagnosis_job SET lease_until=clock_timestamp()-interval '1 second'").update();
+                ownership.finishReadOnly(stale, DiagnosisFinding.STRUCTURE_CHANGED,
+                        new DiagnosisInput.Preparation(DiagnosisInput.Status.READY, "{}"));
+                assertEquals("", diagnosisValue(job, "diagnosis_input"));
+                try (var restarted = new SpringApplicationBuilder(IncidentManagerApplication.class)
+                        .web(WebApplicationType.NONE).run("--incident.diagnosis.enabled=true",
+                                "--incident.diagnosis.snapshot-url=http://127.0.0.1:" + captured.server.getAddress().getPort()
+                                        + EvidenceFixture.API, "--incident.diagnosis.read-token=" + EvidenceFixture.TOKEN,
+                                "--failure.release-catalog=" + catalog, "--failure.source-manifests=" + root)) {
+                    await(() -> "READY".equals(diagnosisValue(job, "preparation_status")));
+                    assertEquals(commit, diagnosisValue(job, "diagnosis_input->'source'->>'commit'"));
+                    assertEquals("2", diagnosisValue(job, "fence"));
+                }
+            }
+        }
+    }
+
+    private static String stepLine(String step, BankOperation operation) {
+        return "step\t" + A + "\t" + operation + "\tSELECTOR_MISMATCH\t" + step + "\tLAYOUT_CANDIDATE\n";
+    }
+
+    private static SnapshotKafkaEvents.ClassifiedFailure classified(NormalizedFailure event, String step, String profile) {
+        return new SnapshotKafkaEvents.ClassifiedFailure(3, event.stored(), event.normalization(), profile,
+                new FailureContext(event.stored().operation(), FailureReason.SELECTOR_MISMATCH, step,
+                        FailureContext.Category.LAYOUT_CANDIDATE));
+    }
+
+    private ConfigurableApplicationContext classifiedApp(String group, java.nio.file.Path catalog, java.nio.file.Path policies) {
+        return new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.NONE).run(
+                "--incident.kafka.enabled=true", "--incident.kafka.group=" + group, "--incident.kafka.classified-failures=true",
+                "--incident.activation.fingerprint-policy=3", "--failure.release-catalog=" + catalog,
+                "--dom.normalization.policy-file=" + policies, "--logging.level.org.apache.kafka=WARN");
+    }
+
+    private static void activateWith(ActivationLedger ledger) {
+        var artifact = new ActivationLedger.Artifact("r1", A);
+        UUID change = UUID.randomUUID();
+        ledger.begin(slot("bank"), 0, change, artifact);
+        ledger.confirm(slot("bank"), change, artifact);
     }
 
     @Test void duplicateKafkaRequestsAndConcurrentWorkersProduceOneFencedResult() throws Exception {

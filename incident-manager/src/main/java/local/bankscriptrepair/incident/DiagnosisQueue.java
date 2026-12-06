@@ -8,6 +8,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
 import tools.jackson.core.JacksonException;
+import local.bankscriptrepair.hintsdk.FailureContext;
 
 @Repository
 class DiagnosisQueue {
@@ -40,6 +41,7 @@ class DiagnosisQueue {
     Context context(WorkflowOwnership.Ownership owner) {
         return jdbc.sql("""
                 SELECT failure_ref::text, baseline_ref::text, baseline_state, i.normalized_sha256,
+                    j.failure_context::text, j.profile_id, j.generation, i.incident_id, i.epoch,
                     j.created_at+interval '10 minutes'<=clock_timestamp() AS baseline_due
                 FROM diagnosis_job j JOIN incident i USING (incident_id)
                 JOIN script_registration r USING (bank_id, script_version, epoch)
@@ -50,7 +52,10 @@ class DiagnosisQueue {
                 """).param("job", owner.job()).param("fence", owner.fence()).query((row, n) -> new Context(
                 decode(row.getString("failure_ref")), decode(row.getString("baseline_ref")),
                 row.getString("baseline_state").equals("ABSENT"), row.getBoolean("baseline_due"),
-                row.getString("normalized_sha256"))).optional().orElse(null);
+                row.getString("normalized_sha256"), row.getString("profile_id"), row.getInt("generation"),
+                row.getObject("incident_id", UUID.class), row.getLong("epoch"),
+                row.getString("failure_context") == null ? null :
+                        FailureEvent.JSON.readValue(row.getString("failure_context"), FailureContext.class))).optional().orElse(null);
     }
 
     private static EvidenceReference decode(String value) {
@@ -78,6 +83,7 @@ class DiagnosisQueue {
     }
 
     record Context(EvidenceReference failure, EvidenceReference baseline, boolean baselineAbsent, boolean baselineDue,
-                   String normalizedFailureSha256) {}
+                   String normalizedFailureSha256, String profileId, int generation, UUID incident,
+                   long epoch, FailureContext classification) {}
     record Request(int schemaVersion, String eventId, UUID incidentId, UUID jobId, long activationEpoch, String artifactDigest) {}
 }

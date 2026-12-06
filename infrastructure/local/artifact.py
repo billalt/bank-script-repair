@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 from zipfile import BadZipFile, ZipFile
 
@@ -189,16 +190,117 @@ def publish(bundle, root, catalog, expected=None):
         return revision
 
 
+def provision_release(bundle, destination, declared_digest, steps, source=None, repository=None):
+    """Install release metadata supplied by a trusted builder for the exact verified JAR set."""
+    value = verify(bundle)
+    if value != declared_digest:
+        raise ValueError("Release metadata does not match the bundle")
+    step_rows = []
+    seen = set()
+    for step in steps:
+        operation, reason, name, category = (step[k] for k in ("operation", "reason", "id", "category"))
+        approved = {
+            ("SELECTOR_MISMATCH", "LAYOUT_CANDIDATE"),
+            ("AUTHENTICATION_FAILED", "AUTHENTICATION"),
+            ("BROWSER_START_FAILED", "INFRASTRUCTURE"), ("CLEANUP_FAILED", "INFRASTRUCTURE"),
+        }
+        if (operation not in {"LOGIN", "GET_ACCOUNTS", "GET_TRANSACTIONS", "START_BROWSER", "CLEANUP"}
+                or (reason, category) not in approved or not re.fullmatch(r"[a-z][a-z0-9.-]{0,63}", name)
+                or name in seen or len(seen) >= 64):
+            raise ValueError("Invalid or duplicate reviewed failure step")
+        seen.add(name)
+        step_rows.append("\t".join(("step", value, operation, reason, name, category)))
+    manifest = None
+    source_row = None
+    if source is not None:
+        repo_id, commit = source["repository"], source["commit"]
+        if (repository is None or not re.fullmatch(r"[a-z][a-z0-9._-]{0,63}", repo_id)
+                or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", commit)):
+            raise ValueError("Invalid source revision")
+        def git_read(*arguments):
+            try:
+                env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+                return subprocess.run(["git", "--no-replace-objects", "-C", str(repository), *arguments],
+                                      capture_output=True, check=True, timeout=10, env=env).stdout
+            except (OSError, subprocess.SubprocessError) as error:
+                raise ValueError("Cannot verify release source against local Git objects") from error
+        if git_read("cat-file", "-t", commit).strip() != b"commit":
+            raise ValueError("Source revision must identify a commit")
+        files = source["files"]
+        if not 1 <= len(files) <= 8:
+            raise ValueError("Invalid source inventory size")
+        rows = ["\t".join(("source-v1", value, repo_id, commit))]
+        paths = set()
+        total = 0
+        for entry in files:
+            path, sha, size = entry["path"], entry["sha256"], entry["bytes"]
+            if (not re.fullmatch(r"(?:[A-Za-z0-9_][-A-Za-z0-9_.]{0,63}/){0,20}[A-Za-z0-9_][-A-Za-z0-9_]{0,63}\.java", path)
+                    or not re.fullmatch(r"[a-f0-9]{64}", sha) or type(size) is not int or not 0 < size <= 256*1024
+                    or path in paths):
+                raise ValueError("Invalid source inventory entry")
+            total += size
+            paths.add(path)
+            ref = f"{commit}:{path}"
+            tree = git_read("ls-tree", commit, "--", path)
+            if not re.fullmatch(rb"100(?:644|755) blob [a-f0-9]{40,64}\t" + re.escape(path.encode()) + rb"\n", tree):
+                raise ValueError("Source path must identify a regular committed file")
+            if total > 256*1024 or int(git_read("cat-file", "-s", ref)) != size:
+                raise ValueError("Source inventory exceeds its verified bounds")
+            if hashlib.sha256(git_read("cat-file", "blob", ref)).hexdigest() != sha:
+                raise ValueError("Source blob does not match the release attestation")
+            rows.append("\t".join((path, sha, str(size))))
+        manifest = ("\n".join(rows) + "\n").encode("ascii")
+        if len(manifest) > 8192:
+            raise ValueError("Source manifest exceeds its limit")
+        manifest_hash = hashlib.sha256(manifest).hexdigest()
+        source_row = "\t".join(("source", value, repo_id, commit, manifest_hash))
+
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if destination.is_symlink() or destination.stat().st_uid != os.getuid() or destination.stat().st_mode & 0o022:
+        raise ValueError("Release directory must be controlled by the publisher")
+    catalog = destination / "release.tsv"
+    with (destination / ".release.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if catalog.is_symlink() or (catalog.exists() and catalog.stat().st_size > 16*1024**2):
+            raise ValueError("Release catalog exceeds its limit")
+        existing = catalog.read_text().splitlines() if catalog.exists() else []
+        entries = sorted(step_rows + ([source_row] if source_row else []))
+        prior = [line for line in existing if line.split("\t")[1:2] == [value]]
+        if prior and sorted(prior) != entries:
+            raise ValueError("Published release metadata is immutable")
+        if manifest is not None:
+            path = destination / f"{manifest_hash}.tsv"
+            if not path.exists():
+                atomic(path, manifest)
+            elif path.is_symlink() or path.read_bytes() != manifest:
+                raise ValueError("Published source manifest does not match")
+        if not prior:
+            data = ("\n".join(existing + entries) + "\n").encode("ascii")
+            if len(data) > 16*1024**2:
+                raise ValueError("Release catalog exceeds its limit")
+            atomic(catalog, data)
+    return catalog
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["prepare", "verify", "publish"])
+    parser.add_argument("command", choices=["prepare", "verify", "publish", "attest"])
     parser.add_argument("bundle", type=Path)
     parser.add_argument("root", type=Path, nargs="?")
     parser.add_argument("catalog", type=Path, nargs="?")
+    parser.add_argument("--repository", type=Path)
     args = parser.parse_args()
     if args.command == "publish":
         if args.root is None or args.catalog is None:
             parser.error("publish requires an artifact root and catalog")
         print(publish(args.bundle, args.root, args.catalog))
+    elif args.command == "attest":
+        if args.root is None or args.catalog is None or args.repository is None:
+            parser.error("attest requires a release directory, trusted build metadata, and --repository")
+        if args.catalog.stat().st_size > 16384:
+            parser.error("build metadata exceeds its limit")
+        metadata = json.loads(args.catalog.read_text())
+        print(provision_release(args.bundle, args.root, metadata["bundleDigest"], metadata["steps"],
+                                metadata["source"], args.repository))
     else:
         print((prepare if args.command == "prepare" else verify)(args.bundle))

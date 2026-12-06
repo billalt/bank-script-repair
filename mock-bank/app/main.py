@@ -201,7 +201,9 @@ async def transactions(request: Request, account_id: str) -> Response:
     return render_page(
         request,
         "transactions",
-        {"account": account, "transactions": transactions_for(mode, account_id)},
+        {"account": account, "transactions": transactions_for(mode, account_id),
+         "marked_footer": mode.startswith("marked-footer"),
+         "fixture_account_number": "00000000" if mode == "marked-footer-unrelated" else account.account_number},
     )
 
 

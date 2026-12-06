@@ -20,6 +20,7 @@ public final class BankScriptException extends Exception {
     private final String selector;
     private final FailureReason failureReason;
     private final String safePagePath;
+    private final String stepId;
     private final EnumSet<CleanupResource> cleanupFailures = EnumSet.noneOf(CleanupResource.class);
 
     public enum CleanupResource {
@@ -41,6 +42,11 @@ public final class BankScriptException extends Exception {
             String selector,
             FailureReason failureReason,
             String safePagePath) {
+        this(bankId, scriptVersion, operation, selector, failureReason, safePagePath, null);
+    }
+
+    public BankScriptException(String bankId, String scriptVersion, BankOperation operation, String selector,
+                               FailureReason failureReason, String safePagePath, String stepId) {
         super(message(operation, failureReason), null, false, true);
         Validation.requireText(bankId, "bankId");
         Validation.requireText(scriptVersion, "scriptVersion");
@@ -58,6 +64,10 @@ public final class BankScriptException extends Exception {
         this.selector = selector;
         this.failureReason = failureReason;
         this.safePagePath = safePagePath;
+        if (stepId != null && !stepId.matches("[a-z][a-z0-9.-]{0,63}")) {
+            throw new IllegalArgumentException("Invalid failure step ID");
+        }
+        this.stepId = stepId;
     }
 
     private static String message(BankOperation operation, FailureReason failureReason) {
@@ -94,6 +104,8 @@ public final class BankScriptException extends Exception {
     public List<CleanupResource> cleanupFailures() {
         return List.copyOf(cleanupFailures);
     }
+
+    public String stepId() { return stepId; }
 
     public String safePagePath() {
         return safePagePath;

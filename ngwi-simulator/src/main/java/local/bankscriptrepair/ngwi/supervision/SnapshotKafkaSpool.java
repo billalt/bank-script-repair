@@ -18,7 +18,9 @@ import org.slf4j.LoggerFactory;
 
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.hintsdk.HtmlSnapshotCollector;
+import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.Observed;
+import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.ObservationEvent;
 
 /** Accessed by Kafka delivery workers. The private spool owns files across process restarts. */
 final class SnapshotKafkaSpool implements AutoCloseable {
@@ -52,7 +54,7 @@ final class SnapshotKafkaSpool implements AutoCloseable {
         return open() && !entries.isEmpty();
     }
 
-    synchronized boolean append(Observed event, byte[] payload) {
+    synchronized boolean append(ObservationEvent event, byte[] payload) {
         if (!open()) return recordDrop(DropReason.UNAVAILABLE);
         String id = fileId(event);
         boolean failure = event.observation().outcome() == Outcome.FAILURE;
@@ -99,7 +101,7 @@ final class SnapshotKafkaSpool implements AutoCloseable {
                 var event = decode(entry.file, payload);
                 if (event != null && entry.failure == (event.observation().outcome() == Outcome.FAILURE)) {
                     entry.inFlight = true;
-                    return new Replay(entry.file.id(), event.observation().run().bankId(), payload);
+                    return new Replay(entry.file.id(), event.topic(), event.observation().run().bankId(), payload);
                 }
                 drop(entry, DropReason.INVALID_ENTRY);
             }
@@ -161,11 +163,15 @@ final class SnapshotKafkaSpool implements AutoCloseable {
         }
     }
 
-    private Observed decode(SnapshotSpool.FileEntry file, byte[] payload) {
+    private ObservationEvent decode(SnapshotSpool.FileEntry file, byte[] payload) {
         if (payload.length != file.size() || payload.length > SnapshotSpool.MAX_PAYLOAD) return null;
         try {
             var json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(payload)).toString();
-            var event = SnapshotReceipts.JSON.readValue(json, Observed.class);
+            var tree = SnapshotReceipts.JSON.readTree(json);
+            if (tree == null || !tree.isObject()) return null;
+            ObservationEvent event = tree.path("schemaVersion").asInt() == 2
+                    ? SnapshotReceipts.JSON.treeToValue(tree, SnapshotKafkaEvents.ClassifiedObservation.class)
+                    : SnapshotReceipts.JSON.treeToValue(tree, Observed.class);
             if (event == null || event.observation() == null || event.observation().run() == null) return null;
             var input = event.observation();
             if (!event.matchesIdentity(input.run().bankId()) || input.observationNo() < 0
@@ -180,7 +186,7 @@ final class SnapshotKafkaSpool implements AutoCloseable {
         }
     }
 
-    private static String fileId(Observed event) {
+    private static String fileId(ObservationEvent event) {
         return event.observation().run().runId() + "-" + event.observation().observationNo();
     }
 
@@ -270,5 +276,5 @@ final class SnapshotKafkaSpool implements AutoCloseable {
         }
     }
 
-    record Replay(String id, String key, byte[] payload) {}
+    record Replay(String id, String topic, String key, byte[] payload) {}
 }

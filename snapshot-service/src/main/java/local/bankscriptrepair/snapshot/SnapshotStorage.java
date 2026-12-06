@@ -9,6 +9,8 @@ import org.springframework.stereotype.Service;
 
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.hintsdk.DomNormalizationPolicies;
+import local.bankscriptrepair.hintsdk.FailureContext;
+import local.bankscriptrepair.hintsdk.ReleaseEvidence;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 
@@ -18,19 +20,29 @@ final class SnapshotStorage {
     private final SnapshotObjects objects;
     private final SnapshotSettings settings;
     private final boolean publishNormalizedFailures;
+    private final boolean publishClassifiedFailures;
+    private final ReleaseEvidence releases;
     private final DomNormalizationPolicies normalizationPolicies;
 
     SnapshotStorage(SnapshotRepository repository, SnapshotObjects objects, SnapshotSettings settings,
                     @Value("${snapshot.kafka.normalized-failures:false}") boolean publishNormalizedFailures,
-                    @Value("${dom.normalization.policy-file:}") String policyFile) {
+                    @Value("${dom.normalization.policy-file:}") String policyFile,
+                    @Value("${snapshot.kafka.classified-failures:false}") boolean publishClassifiedFailures,
+                    @Value("${failure.release-catalog:}") String releaseCatalog) {
         this.repository = repository;
         this.objects = objects;
         this.settings = settings;
         this.publishNormalizedFailures = publishNormalizedFailures;
+        this.publishClassifiedFailures = publishClassifiedFailures;
+        this.releases = ReleaseEvidence.load(releaseCatalog);
         this.normalizationPolicies = DomNormalizationPolicies.load(policyFile);
     }
 
-    SnapshotObservation ingest(HtmlSnapshot snapshot, int observationNo, boolean enqueueEvents) {
+    SnapshotObservation ingest(HtmlSnapshot snapshot, int observationNo, boolean enqueueEvents, FailureContext context) {
+        if (context != null && (!enqueueEvents || !publishClassifiedFailures || snapshot.outcome() != Outcome.FAILURE
+                || snapshot.operation() != context.operation() || !releases.trusts(snapshot.run().artifactDigest(), context))) {
+            throw SnapshotFailure.invalid();
+        }
         byte[] html = snapshot.sanitizedHtml().getBytes(StandardCharsets.UTF_8);
         var row = new SnapshotObservation(snapshot.run(), observationNo, snapshot.observedAt(), snapshot.operation(),
                 snapshot.pageRole(), snapshot.outcome(), snapshot.structuralSha256(), SnapshotObjects.sha256(html), html.length);
@@ -39,9 +51,11 @@ final class SnapshotStorage {
             throw SnapshotFailure.conflict();
         }
         objects.putVerified(row, html);
-        var normalization = enqueueEvents && publishNormalizedFailures && snapshot.outcome() == Outcome.FAILURE
+        var normalization = enqueueEvents && (publishNormalizedFailures || publishClassifiedFailures) && snapshot.outcome() == Outcome.FAILURE
                 ? normalizationPolicies.normalize(snapshot.sanitizedHtml(), snapshot.run(), snapshot.pageRole()) : null;
-        repository.insert(row, enqueueEvents, normalization);
+        String profile = normalization != null && normalization.sha256() != null
+                ? normalizationPolicies.profileId(snapshot.run(), snapshot.pageRole()) : null;
+        repository.insert(row, enqueueEvents, normalization, publishNormalizedFailures, publishClassifiedFailures, profile, context);
         return row;
     }
 

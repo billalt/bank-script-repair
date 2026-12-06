@@ -2,6 +2,7 @@ package local.bankscriptrepair.snapshot;
 
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
 import local.bankscriptrepair.hintsdk.DomNormalization;
+import local.bankscriptrepair.hintsdk.FailureContext;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -52,6 +53,12 @@ class SnapshotRepository {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void insert(SnapshotObservation observation, boolean enqueueEvents, DomNormalization.Result normalization) {
+        insert(observation, enqueueEvents, normalization, true, false, null, null);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void insert(SnapshotObservation observation, boolean enqueueEvents, DomNormalization.Result normalization,
+                       boolean publishV2, boolean publishV3, String profileId, FailureContext context) {
         jdbc.sql("SET LOCAL synchronous_commit = on").update();
         var run = observation.run();
         int inserted = jdbc.sql("""
@@ -72,6 +79,15 @@ class SnapshotRepository {
                 .filter(observation::equals).isEmpty()) {
             throw SnapshotFailure.conflict();
         }
+        if (context != null) {
+            int matched = jdbc.sql("""
+                    UPDATE snapshot_observation SET failure_context=CAST(:context AS jsonb)
+                    WHERE run_id=:run AND observation_no=:no
+                      AND (failure_context IS NULL OR failure_context=CAST(:context AS jsonb))
+                    """).param("run", run.runId()).param("no", observation.observationNo())
+                    .param("context", SnapshotIngestion.JSON.writeValueAsString(context)).update();
+            if (matched != 1) throw SnapshotFailure.conflict();
+        }
         if (enqueueEvents) {
             var kind = observation.outcome() == Outcome.FAILURE ? "failure-stored" : "stored";
             var event = new SnapshotKafkaEvents.Stored(SnapshotKafkaEvents.VERSION,
@@ -80,9 +96,18 @@ class SnapshotRepository {
                     observation.pageRole(), observation.outcome(), observation.structuralSha256(),
                     observation.contentSha256(), observation.byteLength());
             enqueue(event.eventId(), event.topic(), run, observation.observationNo(), event);
-            if (normalization != null) {
+            if (publishV2 && normalization != null) {
                 enqueue(event.eventId() + "/v2", SnapshotKafkaEvents.FAILURE_STORED_V2, run, observation.observationNo(),
                         new SnapshotKafkaEvents.NormalizedFailure(2, event, normalization));
+            }
+            if (publishV3 && normalization != null) {
+                // A legacy replay may arrive after a classified write. Use the durable context.
+                var accepted = jdbc.sql("""
+                        SELECT failure_context::text FROM snapshot_observation WHERE run_id=:run AND observation_no=:no
+                        """).param("run", run.runId()).param("no", observation.observationNo()).query(String.class)
+                        .optional().map(value -> SnapshotIngestion.JSON.readValue(value, FailureContext.class)).orElse(null);
+                enqueue(event.eventId() + "/v3", SnapshotKafkaEvents.FAILURE_STORED_V3, run, observation.observationNo(),
+                        new SnapshotKafkaEvents.ClassifiedFailure(3, event, normalization, profileId, accepted));
             }
         }
     }

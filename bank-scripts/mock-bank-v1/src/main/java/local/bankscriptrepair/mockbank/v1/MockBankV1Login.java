@@ -132,7 +132,8 @@ final class MockBankV1Login {
 
             Response loginResponse = submit(page, submit, loginUrl, accountsUrl, config, guard);
             if (loginResponse.status() == 401) {
-                throw failure(FailureReason.AUTHENTICATION_FAILED, V1Selectors.LOGIN_BUTTON, LOGIN_PATH);
+                throw new BankScriptException("mock-bank", "v1", BankOperation.LOGIN, V1Selectors.LOGIN_BUTTON,
+                        FailureReason.AUTHENTICATION_FAILED, LOGIN_PATH, "login.check-authentication");
             }
             if (loginResponse.status() != 204 || guard.blocked()) {
                 throw failure(FailureReason.NAVIGATION_FAILED, V1Selectors.LOGIN_BUTTON, LOGIN_PATH);

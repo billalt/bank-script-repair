@@ -90,6 +90,10 @@ final class SnapshotEvidenceClient implements AutoCloseable {
         return normalizationPolicies.normalize(new String(html, StandardCharsets.US_ASCII), pinned.run(), pinned.pageRole());
     }
 
+    String profileId(EvidenceReference pinned) {
+        return normalizationPolicies.profileId(pinned.run(), pinned.pageRole());
+    }
+
     private Optional<byte[]> request(String path, int limit) throws InterruptedException {
         var request = HttpRequest.newBuilder(URI.create(base.toASCIIString() + path)).timeout(REQUEST_TIMEOUT)
                 .header("Authorization", "Bearer " + token).GET().build();

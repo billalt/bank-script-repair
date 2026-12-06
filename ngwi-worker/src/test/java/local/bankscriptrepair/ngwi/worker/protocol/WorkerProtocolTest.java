@@ -75,6 +75,20 @@ class WorkerProtocolTest {
 
     private final WorkerProtocol protocol = new WorkerProtocol();
 
+    @Test void stepIsNegotiatedAndNeverAppearsInAVersionOneResult() throws Exception {
+        var protocol = new WorkerProtocol();
+        var legacy = protocol.readRequest(jsonFrame(REQUEST_JSON));
+        var optedIn = protocol.readRequest(jsonFrame(REQUEST_JSON.replace("\"protocolVersion\":1", "\"protocolVersion\":2")));
+        var failure = new local.bankscriptrepair.bankscript.api.BankScriptException(legacy.script().bankId(),
+                legacy.script().scriptVersion(), local.bankscriptrepair.bankscript.api.BankOperation.LOGIN, null,
+                local.bankscriptrepair.bankscript.api.FailureReason.AUTHENTICATION_FAILED, null, "login.check-authentication");
+        var legacyResult = WorkerResult.scriptFailure(legacy, failure);
+        assertNull(legacyResult.scriptFailure().stepId());
+        var framed = new ByteArrayOutputStream();
+        protocol.writeResult(framed, WorkerResult.scriptFailure(optedIn, failure));
+        assertEquals("login.check-authentication", protocol.readResult(input(framed.toByteArray())).scriptFailure().stepId());
+    }
+
     @Test
     void roundTripsRequestIncludingTrustedConfiguration() throws Exception {
         var output = new ByteArrayOutputStream();
@@ -235,7 +249,7 @@ class WorkerProtocolTest {
         assertThrows(IllegalArgumentException.class,
                 () -> new ScriptIdentity("mock-bank", "v1", "r1", "A".repeat(64)));
         assertThrows(IllegalArgumentException.class,
-                () -> new WorkerRequest(VERSION + 1, RUN_ID, IDENTITY, CLASS_NAME, BUNDLE, request().config()));
+                () -> new WorkerRequest(WorkerRequest.CLASSIFIED_PROTOCOL_VERSION + 1, RUN_ID, IDENTITY, CLASS_NAME, BUNDLE, request().config()));
         assertThrows(IllegalArgumentException.class,
                 () -> new WorkerRequest(VERSION, RUN_ID, IDENTITY, "example.bank.Bad\u200c",
                         BUNDLE, request().config()));
@@ -289,7 +303,7 @@ class WorkerProtocolTest {
     private static Stream<String> invalidRequests() {
         return Stream.of("null", "[]", "{", REQUEST_JSON + "{}", REQUEST_JSON + "null",
                 REQUEST_JSON.replace("\"protocolVersion\":1,", ""),
-                REQUEST_JSON.replace("\"protocolVersion\":1", "\"protocolVersion\":2"),
+                REQUEST_JSON.replace("\"protocolVersion\":1", "\"protocolVersion\":3"),
                 REQUEST_JSON.replace("\"protocolVersion\":1", "\"protocolVersion\":null"),
                 REQUEST_JSON.replace("\"protocolVersion\":1", "\"protocolVersion\":1.0"),
                 REQUEST_JSON.replace("\"protocolVersion\":1", "\"protocolVersion\":\"1\""),

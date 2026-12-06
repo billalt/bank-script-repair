@@ -38,6 +38,8 @@ final class RunSnapshotDelivery implements AutoCloseable {
         this.dispatch = dispatch;
     }
 
+    int protocolVersion() { return dispatch == null ? WorkerRequest.PROTOCOL_VERSION : dispatch.protocolVersion(); }
+
     WorkerRequest plan(WorkerRequest request, Deadline deadline) {
         if (policy == null || deadline.expired()) return request;
         try {
@@ -77,7 +79,7 @@ final class RunSnapshotDelivery implements AutoCloseable {
                         transferred.put(snapshot.operation(), reservation);
                     }
                 }
-                reservations.keySet().removeAll(dispatch.dispatch(captures, transferred));
+                reservations.keySet().removeAll(dispatch.dispatch(captures, transferred, result));
                 return;
             }
             var snapshots = SnapshotEvidence.decode(request, result);

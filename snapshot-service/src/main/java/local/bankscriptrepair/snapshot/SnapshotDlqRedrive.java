@@ -29,7 +29,7 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
-import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.Observed;
+import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.ObservationEvent;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.Rejected;
 
 /** One explicitly selected DLQ record. Uses direct assignment and never writes consumer offsets. */
@@ -146,7 +146,7 @@ final class SnapshotDlqRedrive {
         }
     }
 
-    static Observed validateSource(ConsumerRecord<String, byte[]> source, Rejected rejected, Set<String> selectors) {
+    static ObservationEvent validateSource(ConsumerRecord<String, byte[]> source, Rejected rejected, Set<String> selectors) {
         byte[] payload = source.value();
         if (!source.topic().equals(rejected.sourceTopic()) || source.partition() != rejected.sourcePartition()
                 || source.offset() != rejected.sourceOffset() || payload == null
@@ -155,7 +155,7 @@ final class SnapshotDlqRedrive {
             throw new RedriveFailure("Retained source does not match the DLQ reference");
         }
         try {
-            var event = SnapshotIngestion.decode(payload, Observed.class);
+            var event = SnapshotIngestion.decodeObservation(source.topic(), payload);
             if (event == null || !event.matchesIdentity(source.key())) throw SnapshotFailure.invalid();
             SnapshotIngestion.validate(event.observation(), selectors);
             return event;
