@@ -37,6 +37,12 @@ final class SnapshotController {
         this.ingestion = ingestion;
     }
 
+    @GetMapping("/{runId}/{observationNo}")
+    SnapshotObservation metadata(@PathVariable("runId") UUID runId, @PathVariable("observationNo") int observationNo) {
+        SnapshotIngestion.validateNumber(observationNo);
+        return storage.metadata(new SnapshotObservation.Id(runId, observationNo));
+    }
+
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
     SnapshotObservation ingest(HttpServletRequest request) {
         return ingestion.store(SnapshotIngestion.decode(read(request), SnapshotSubmission.class), false);
@@ -73,7 +79,18 @@ final class SnapshotController {
     }
 
     @ExceptionHandler(SnapshotFailure.class)
-    ResponseEntity<Map<String, String>> failure(SnapshotFailure failure) {
+    ResponseEntity<Map<String, String>> failure(SnapshotFailure failure, HttpServletRequest request) {
+        if (failure.code.equals("SNAPSHOT_CONTENT_CORRUPT") || failure.code.equals("SNAPSHOT_CONTENT_MISSING")) {
+            if (Boolean.TRUE.equals(request.getAttribute(SnapshotAccessFilter.EVIDENCE_READER))) {
+                return ResponseEntity.status(failure.code.equals("SNAPSHOT_CONTENT_MISSING") ? 404 : 422)
+                        .body(Map.of("code", failure.code));
+            }
+            return failure(SnapshotFailure.unavailable());
+        }
+        return failure(failure);
+    }
+
+    private ResponseEntity<Map<String, String>> failure(SnapshotFailure failure) {
         return ResponseEntity.status(failure.status).body(Map.of("code", failure.code));
     }
 

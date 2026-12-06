@@ -1,0 +1,766 @@
+package local.bankscriptrepair.incident;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.sql.DriverManager;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.clients.admin.RecordsToDelete;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.jdbc.core.simple.JdbcClient;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import local.bankscriptrepair.bankscript.api.BankOperation;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
+import local.bankscriptrepair.hintsdk.HtmlSnapshot.RunIdentity;
+import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.Stored;
+
+import static local.bankscriptrepair.incident.FailureEventTest.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+@EnabledIfEnvironmentVariable(named = "INCIDENT_IT", matches = "true")
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+@Timeout(70)
+class IncidentIT {
+    private static final String SOURCE = IncidentConsumer.SOURCE;
+    private static final String DLQ = IncidentPublishing.DLQ;
+    private static final String REQUESTS = IncidentPublishing.REQUESTS;
+    private static final TopicPartition P0 = new TopicPartition(SOURCE, 0);
+    private static final TopicPartition P1 = new TopicPartition(SOURCE, 1);
+    private static final AtomicLong OFFSETS = new AtomicLong();
+    private final String bootstrap = System.getenv("INCIDENT_KAFKA_BOOTSTRAP");
+    private ConfigurableApplicationContext database;
+    private Admin admin;
+    private KafkaProducer<String, byte[]> producer;
+    private JdbcClient db;
+    private ActivationLedger ledger;
+    private IncidentIntake intake;
+
+    @BeforeAll void setup() throws Exception {
+        assertTrue(System.getenv("INCIDENT_DB_URL").endsWith("/incident_gate2_it"),
+                "Integration tests require a disposable incident_gate2_it database");
+        database = app(false, "disabled");
+        db = database.getBean(JdbcClient.class);
+        ledger = database.getBean(ActivationLedger.class);
+        intake = database.getBean(IncidentIntake.class);
+        admin = Admin.create(Map.of("bootstrap.servers", bootstrap, "request.timeout.ms", 3000, "default.api.timeout.ms", 5000));
+        for (String name : List.of(SOURCE, DLQ, REQUESTS)) createTopic(name, 2);
+        producer = new KafkaProducer<>(Map.of("bootstrap.servers", bootstrap, "acks", "all", "max.block.ms", 4000),
+                new StringSerializer(), new ByteArraySerializer());
+    }
+
+    @BeforeEach void clean() {
+        db.sql("TRUNCATE script_registration, incident_inbox CASCADE").update();
+    }
+
+    @AfterAll void close() {
+        if (producer != null) producer.close(Duration.ofSeconds(2));
+        if (admin != null) admin.close(Duration.ofSeconds(2));
+        if (database != null) database.close();
+    }
+
+    @Test void concurrentReplicasDeduplicateAndBoundEvidenceWhileCountingAllAcceptedEvents() throws Exception {
+        activate("bank", 0, "r1", A);
+        var time = now();
+        var duplicate = decoded("bank", "r1", A, A, UUID.randomUUID(), time);
+        try (var peer = app(false, "disabled"); var threads = Executors.newFixedThreadPool(8)) {
+            var other = peer.getBean(IncidentIntake.class);
+            var release = new CountDownLatch(1);
+            var results = new ArrayList<java.util.concurrent.Future<IncidentIntake.Result>>();
+            for (int i = 0; i < 20; i++) {
+                var target = i % 2 == 0 ? intake : other;
+                var event = i < 10 ? duplicate : decoded("bank", "r1", A, A, UUID.randomUUID(), time.plusNanos(i));
+                results.add(threads.submit(() -> {
+                    release.await();
+                    return target.accept(event, new IncidentIntake.Source(SOURCE, 0, OFFSETS.incrementAndGet()));
+                }));
+            }
+            release.countDown();
+            int accepted = 0;
+            for (var result : results) if (result.get(12, TimeUnit.SECONDS) == IncidentIntake.Result.ACCEPTED) accepted++;
+            assertEquals(11, accepted);
+        }
+        assertEquals(11, count("incident_inbox"));
+        assertEquals(1, count("incident"));
+        assertEquals(1, count("diagnosis_job"));
+        assertEquals(1, count("incident_outbox"));
+        assertEquals(8, count("incident_evidence"));
+        assertEquals(11L, db.sql("SELECT failure_count FROM incident").query(Long.class).single());
+        assertEquals(time.getNano() + 19, db.sql("SELECT last_nano FROM incident").query(Integer.class).single());
+        assertEquals(db.sql("SELECT anchor_run_id FROM incident").query(UUID.class).single(),
+                db.sql("SELECT run_id FROM incident_evidence WHERE is_anchor").query(UUID.class).single());
+        var conflict = decoded("bank", "r1", A, B, duplicate.runId(), time);
+        assertEquals(FailureEvent.Rejection.IDENTITY_CONFLICT,
+                assertThrows(FailureEvent.Rejected.class, () -> accept(conflict)).reason);
+    }
+
+    @Test void outboxFailureRollsBackIntakeAndCanBeRetried() {
+        activate("bank", 0, "r1", A);
+        var event = decoded("bank", "r1", A, A, UUID.randomUUID(), now());
+        db.sql("ALTER TABLE incident_outbox ADD CONSTRAINT deny_fixture CHECK (artifact_digest <> '" + A + "')").update();
+        try {
+            assertThrows(org.springframework.dao.DataAccessException.class, () -> accept(event));
+            for (String table : List.of("incident_inbox", "incident", "incident_evidence", "diagnosis_job", "incident_outbox")) {
+                assertEquals(0, count(table), table);
+            }
+        } finally {
+            db.sql("ALTER TABLE incident_outbox DROP CONSTRAINT deny_fixture").update();
+        }
+        assertEquals(IncidentIntake.Result.ACCEPTED, accept(event));
+    }
+
+    @Test void replacementAndRollbackNeverReactivateHistoricalV1AndVerifyTheAttestedTarget() {
+        var slot = slot("bank");
+        activate("bank", 0, "r1", A);
+        assertEquals(IncidentIntake.Result.ACCEPTED, accept(decoded("bank", "r1", A, A, UUID.randomUUID(), now())));
+        var change = UUID.randomUUID();
+        assertThrows(IllegalStateException.class, () -> ledger.begin(slot, 0, change, new ActivationLedger.Artifact("r2", B)));
+        ledger.begin(slot, 1, change, new ActivationLedger.Artifact("r2", B));
+        assertThrows(IncidentIntake.TransitionPending.class,
+                () -> accept(decoded("bank", "r1", A, A, UUID.randomUUID(), now())));
+        assertThrows(IllegalStateException.class, () -> ledger.confirm(slot, change, new ActivationLedger.Artifact("r1", A)));
+        assertEquals(2, ledger.confirm(slot, change, new ActivationLedger.Artifact("r2", B)));
+        assertEquals(2, ledger.confirm(slot, change, new ActivationLedger.Artifact("r2", B)));
+        assertEquals(IncidentIntake.Result.HISTORICAL, accept(decoded("bank", "r1", A, A, UUID.randomUUID(), now())));
+        assertEquals("SUPERSEDED", db.sql("SELECT state FROM incident").query(String.class).single());
+        assertEquals("CANCELLED", db.sql("SELECT state FROM diagnosis_job").query(String.class).single());
+        activate("bank", 2, "r1", A);
+        assertEquals(IncidentIntake.Result.HISTORICAL, accept(decoded("bank", "r1", A, A, UUID.randomUUID(), now())));
+        assertEquals(1, count("incident"));
+        assertEquals(1, count("diagnosis_job"));
+        var abandoned = UUID.randomUUID();
+        ledger.begin(slot, 3, abandoned, new ActivationLedger.Artifact(null, null));
+        ledger.abort(slot, abandoned, new ActivationLedger.Artifact("r1", A));
+        assertEquals(3L, db.sql("SELECT epoch FROM script_registration").query(Long.class).single());
+    }
+
+    @Test void capsFingerprintStormWithoutCountingAnOverflowReplayTwice() {
+        activate("bank", 0, "r1", A);
+        Instant time = now();
+        for (int i = 0; i < 64; i++) {
+            assertEquals(IncidentIntake.Result.ACCEPTED, accept(decoded("bank", "r1", A, "%064x".formatted(i),
+                    UUID.randomUUID(), time)));
+        }
+        var overflow = decoded("bank", "r1", A, A, UUID.randomUUID(), time);
+        assertEquals(IncidentIntake.Result.OVERFLOW, accept(overflow));
+        assertEquals(IncidentIntake.Result.DUPLICATE, accept(overflow));
+        assertEquals(64, count("incident"));
+        assertEquals(64, count("diagnosis_job"));
+        assertEquals(1L, db.sql("SELECT overflow_count FROM script_activation").query(Long.class).single());
+    }
+
+    @Test void crossBankAndCrossFingerprintJobsShareOneFencedArtifactSlot() throws Exception {
+        activate("bank", 0, "r1", A);
+        activate("other", 0, "r1", A);
+        accept(decoded("bank", "r1", A, A, UUID.randomUUID(), now()));
+        accept(decoded("bank", "r1", A, B, UUID.randomUUID(), now()));
+        accept(decoded("other", "r1", A, A, UUID.randomUUID(), now()));
+        var jobs = db.sql("""
+                SELECT job_id FROM diagnosis_job JOIN incident USING (incident_id)
+                ORDER BY bank_id, fingerprint
+                """).query(UUID.class).list();
+        var workers = database.getBean(WorkflowOwnership.class);
+        try (var peer = app(false, "disabled"); var threads = Executors.newFixedThreadPool(2)) {
+            var second = peer.getBean(WorkflowOwnership.class);
+            var release = new CountDownLatch(1);
+            var one = threads.submit(() -> { release.await(); return workers.claim(jobs.get(0)); });
+            var two = threads.submit(() -> { release.await(); return second.claim(jobs.getLast()); });
+            release.countDown();
+            var firstClaim = one.get(8, TimeUnit.SECONDS);
+            var secondClaim = two.get(8, TimeUnit.SECONDS);
+            assertNotEquals(firstClaim.isPresent(), secondClaim.isPresent());
+            var owner = firstClaim.or(() -> secondClaim).orElseThrow();
+            assertTrue(workers.reconcile(owner));
+            assertTrue(second.claim(jobs.get(1)).isEmpty());
+            assertFalse(workers.complete(owner));
+            assertTrue(workers.releaseStopped(owner));
+            var next = second.claim(jobs.get(1)).orElseThrow();
+            assertTrue(next.fence() > owner.fence());
+            assertFalse(workers.releaseStopped(owner));
+            assertFalse(workers.reconcile(owner));
+            assertFalse(workers.complete(owner));
+            assertTrue(second.complete(next));
+        }
+    }
+
+    @Test void intakeRoleCanLockButCannotChangeAuthoritativeRegistration() throws Exception {
+        activate("bank", 0, "r1", A);
+        String runtime = "fixture_runtime_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = DriverManager.getConnection(System.getenv("INCIDENT_DB_URL"),
+                System.getenv("INCIDENT_DB_USER"), System.getenv("INCIDENT_DB_PASSWORD"));
+             var sql = connection.createStatement()) {
+            sql.execute("CREATE ROLE " + runtime);
+            try {
+                sql.execute("GRANT USAGE ON SCHEMA public TO " + runtime);
+                sql.execute("GRANT SELECT, UPDATE(lock_guard) ON script_registration TO " + runtime);
+                sql.execute("SET ROLE " + runtime);
+                assertTrue(sql.executeQuery("SELECT epoch FROM script_registration FOR UPDATE").next());
+                var denied = assertThrows(java.sql.SQLException.class,
+                        () -> sql.execute("UPDATE script_registration SET state='RETIRED'"));
+                assertEquals("42501", denied.getSQLState());
+            } finally {
+                sql.execute("RESET ROLE");
+                sql.execute("REVOKE ALL ON script_registration FROM " + runtime);
+                sql.execute("REVOKE ALL ON SCHEMA public FROM " + runtime);
+                sql.execute("DROP ROLE " + runtime);
+            }
+        }
+    }
+
+    @Test void aClosedIncidentOnlyRecordsLateCountAndExpiredEventsCannotCreateNewWork() {
+        activate("bank", 0, "r1", A);
+        var time = now();
+        accept(decoded("bank", "r1", A, A, UUID.randomUUID(), time));
+        var incident = db.sql("SELECT incident_id FROM incident").query(UUID.class).single();
+        var job = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
+        var ownership = database.getBean(WorkflowOwnership.class);
+        var owner = ownership.claim(job).orElseThrow();
+        assertTrue(ledger.resolve(incident));
+        assertFalse(ledger.resolve(incident));
+        assertEquals(System.getenv("INCIDENT_DB_USER"),
+                db.sql("SELECT resolved_by::text FROM incident").query(String.class).single());
+        assertFalse(ownership.complete(owner));
+        assertEquals("RECONCILING", db.sql("SELECT state FROM diagnosis_job").query(String.class).single());
+        assertEquals(job, db.sql("SELECT job_id FROM artifact_work_slot").query(UUID.class).single());
+        assertTrue(ownership.releaseStopped(owner));
+        assertEquals(IncidentIntake.Result.HISTORICAL, accept(decoded("bank", "r1", A, A, UUID.randomUUID(), time)));
+        var expired = decoded("bank", "r1", A, A, UUID.randomUUID(), time.minus(Duration.ofDays(31)));
+        assertEquals(FailureEvent.Rejection.EXPIRED_EVENT,
+                assertThrows(FailureEvent.Rejected.class, () -> accept(expired)).reason);
+        assertEquals(1L, db.sql("SELECT late_count FROM incident").query(Long.class).single());
+        assertEquals(1L, db.sql("SELECT failure_count FROM incident").query(Long.class).single());
+        assertEquals(1, count("diagnosis_job"));
+    }
+
+    @Test void ambiguousPublicationReplaysTheSameOutboxIdAndFencesThePreviousPublisher() throws Exception {
+        activate("bank", 0, "r1", A);
+        accept(decoded("bank", "r1", A, A, UUID.randomUUID(), now()));
+        var outbox = database.getBean(IncidentOutbox.class);
+        var first = outbox.claim().orElseThrow();
+        var original = producer.send(new ProducerRecord<>(REQUESTS, first.key(), first.payload())).get(6, TimeUnit.SECONDS);
+        assertFalse(outbox.claim().isPresent());
+        db.sql("UPDATE incident_outbox SET available_at=clock_timestamp()").update();
+        var second = outbox.claim().orElseThrow();
+        var replay = producer.send(new ProducerRecord<>(REQUESTS, second.key(), second.payload())).get(6, TimeUnit.SECONDS);
+        assertFalse(outbox.sent(first));
+        outbox.retry(first);
+        assertTrue(outbox.sent(second));
+        assertEquals(first.id(), second.id());
+        try (var reader = reader()) {
+            var partition = new TopicPartition(REQUESTS, original.partition());
+            reader.assign(List.of(partition));
+            reader.seek(partition, original.offset());
+            var received = new ArrayList<ConsumerRecord<String, byte[]>>();
+            await(() -> {
+                reader.poll(Duration.ofMillis(250)).forEach(received::add);
+                return received.size() >= 2;
+            });
+            assertArrayEquals(received.get(0).value(), received.get(1).value());
+            assertEquals(replay.offset(), received.get(1).offset());
+        }
+    }
+
+    @Test void replayAfterACommitWithoutOffsetAndRebalanceDoesNotCountAgain() throws Exception {
+        activate("bank", 0, "r1", A);
+        String group = groupAtEnd();
+        var event = decoded("bank", "r1", A, A, UUID.randomUUID(), now());
+        long offset = send(P0, "bank", encoded("bank", "r1", A, A, event.runId(), event.observed()));
+        assertEquals(IncidentIntake.Result.ACCEPTED, intake.accept(event, new IncidentIntake.Source(SOURCE, 0, offset)));
+        try (var one = app(true, group)) {
+            await(() -> committed(group, P0) > offset);
+            try (var two = app(true, group)) {
+                await(() -> members(group) == 2);
+                long after = send(P1, "bank", encoded("bank", "r1", A, A, UUID.randomUUID(), now()));
+                await(() -> committed(group, P1) > after);
+            }
+        }
+        try (var restarted = app(true, group)) {
+            long again = send(P0, "bank", encoded("bank", "r1", A, A, event.runId(), event.observed()));
+            await(() -> committed(group, P0) > again);
+            assertEquals(2L, db.sql("SELECT failure_count FROM incident").query(Long.class).single());
+            assertEquals(1, count("diagnosis_job"));
+        }
+    }
+
+    @Test void normalStopLeavesTheKafkaGroupPromptly() throws Exception {
+        String group = groupAtEnd();
+        try (var deployment = app(true, group)) {
+            await(() -> members(group) == 1);
+            deployment.getBean(IncidentConsumer.class).stop();
+            await(() -> members(group) == 0);
+        }
+    }
+
+    @Test void realDatabaseOutageHoldsOffsetAndThenRecovers() throws Exception {
+        activate("bank", 0, "r1", A);
+        String group = groupAtEnd();
+        var observed = now();
+        try (var deployment = app(true, group);
+             var connection = DriverManager.getConnection(System.getenv("INCIDENT_IT_ADMIN_URL"),
+                     System.getenv("INCIDENT_DB_USER"), System.getenv("INCIDENT_DB_PASSWORD"));
+             var statement = connection.createStatement()) {
+            await(() -> members(group) == 1);
+            statement.execute("ALTER DATABASE incident_gate2_it ALLOW_CONNECTIONS false");
+            long offset;
+            try {
+                statement.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='incident_gate2_it'");
+                offset = send(P0, "bank", encoded("bank", "r1", A, A, UUID.randomUUID(), observed));
+                Thread.sleep(1600);
+                assertTrue(committed(group, P0) <= offset);
+            } finally {
+                statement.execute("ALTER DATABASE incident_gate2_it ALLOW_CONNECTIONS true");
+            }
+            await(() -> committed(group, P0) > offset);
+            assertEquals(1, count("incident"));
+        }
+    }
+
+    @Test void aTransitionPausesOnlyItsPartitionAndTheRetiredRecordRemainsHistorical() throws Exception {
+        activate("bank", 0, "r1", A);
+        activate("other", 0, "r1", A);
+        var change = UUID.randomUUID();
+        var replacement = new ActivationLedger.Artifact("r2", B);
+        ledger.begin(slot("bank"), 1, change, replacement);
+        String group = groupAtEnd();
+        try (var deployment = app(true, group)) {
+            long delayed = send(P0, "bank", encoded("bank", "r1", A, A, UUID.randomUUID(), now()));
+            long healthy = send(P1, "other", encoded("other", "r1", A, A, UUID.randomUUID(), now()));
+            await(() -> committed(group, P1) > healthy);
+            assertTrue(committed(group, P0) <= delayed);
+            ledger.confirm(slot("bank"), change, replacement);
+            await(() -> committed(group, P0) > delayed);
+            assertEquals(1, count("incident"));
+            assertEquals(1, db.sql("SELECT count(*) FROM incident_inbox WHERE disposition='HISTORICAL'")
+                    .query(Integer.class).single());
+        }
+    }
+
+    @Test void originalOffsetWaitsForDlqAndValidatedRedrivePreservesIdentity() throws Exception {
+        String group = groupAtEnd();
+        var run = UUID.randomUUID();
+        var original = encoded("bank", "r1", A, A, run, now().plusSeconds(45));
+        try (var deployment = app(true, group)) {
+            await(() -> members(group) == 1);
+            admin.deleteTopics(List.of(DLQ)).all().get(6, TimeUnit.SECONDS);
+            long offset;
+            try {
+                offset = send(P0, "bank", original);
+                Thread.sleep(1700);
+                assertTrue(committed(group, P0) <= offset);
+            } finally {
+                createTopic(DLQ, 2);
+            }
+            await(() -> committed(group, P0) > offset);
+            assertEquals(0, count("incident_inbox"));
+            var rejection = readRejection(offset);
+            String metadata = new String(rejection.value(), StandardCharsets.UTF_8);
+            assertTrue(metadata.contains("UNKNOWN_REGISTRATION"));
+            assertFalse(metadata.contains(run.toString()));
+            activate("bank", 0, "r1", A);
+            try (var consumer = reader()) {
+                assertEquals("failure-stored/" + run + "/0",
+                        IncidentRedrive.redrive(consumer, producer, rejection.partition(), rejection.offset()));
+            }
+            await(() -> count("incident_outbox") == 1
+                    && db.sql("SELECT sent_at IS NOT NULL FROM incident_outbox").query(Boolean.class).single());
+            assertEquals(run, db.sql("SELECT anchor_run_id FROM incident").query(UUID.class).single());
+            admin.deleteRecords(Map.of(P0, RecordsToDelete.beforeOffset(offset + 1))).all().get(6, TimeUnit.SECONDS);
+            try (var consumer = reader()) {
+                assertThrows(RuntimeException.class, () -> IncidentRedrive.redrive(consumer, producer,
+                        rejection.partition(), rejection.offset()));
+            }
+        }
+    }
+
+    @Test void invalidCommittedOffsetStopsInsteadOfJumpingToRetainedData() throws Exception {
+        activate("bank", 0, "r1", A);
+        String group = groupAtEnd();
+        long expired = send(P0, "bank", encoded("bank", "r1", A, A, UUID.randomUUID(), now()));
+        long live = send(P0, "bank", encoded("bank", "r1", A, A, UUID.randomUUID(), now()));
+        admin.alterConsumerGroupOffsets(group, Map.of(P0, new OffsetAndMetadata(expired))).all().get(6, TimeUnit.SECONDS);
+        admin.deleteRecords(Map.of(P0, RecordsToDelete.beforeOffset(live))).all().get(6, TimeUnit.SECONDS);
+        try (var deployment = app(true, group)) {
+            await(() -> !deployment.getBean(IncidentConsumer.class).isRunning());
+            assertEquals(expired, committed(group, P0));
+            assertEquals(0, count("incident"));
+        }
+    }
+
+    @Test void duplicateKafkaRequestsAndConcurrentWorkersProduceOneFencedResult() throws Exception {
+        try (var snapshots = activatedEvidence()) {
+            groupAtEnd(snapshots.group);
+            try (var one = diagnosisApp(snapshots, true); var two = diagnosisApp(snapshots, true)) {
+                var job = submit(snapshots);
+                var request = db.sql("SELECT payload::text FROM incident_outbox WHERE job_id=:job")
+                        .param("job", job).query(String.class).single().getBytes(StandardCharsets.UTF_8);
+                for (int i = 0; i < 2; i++) {
+                    producer.send(new ProducerRecord<>(REQUESTS, A, request)).get(6, TimeUnit.SECONDS);
+                }
+                await(() -> "STRUCTURE_CHANGED".equals(finding(job)) && diagnosisValue(job, "notified_at IS NOT NULL").equals("true"));
+                assertEquals("1", diagnosisValue(job, "fence"));
+                assertEquals(1, snapshots.lookups.get());
+                assertEquals(1, snapshots.baselineReads.get());
+                assertEquals(1, count("diagnosis_job"));
+                assertEquals("NEEDS_REVIEW", db.sql("SELECT state FROM incident").query(String.class).single());
+            }
+        }
+    }
+
+    @Test void baselineWaitIsBoundedAndMissingOrCorruptEvidenceHasAnExplicitResult() throws Exception {
+        try (var snapshots = activatedEvidence()) {
+            snapshots.baselineAvailable = false;
+            try (var worker = diagnosisApp(snapshots, false)) {
+                var job = submit(snapshots);
+                await(() -> diagnosisValue(job, "state").equals("WAITING") && snapshots.lookups.get() == 1
+                        && diagnosisValue(job, "available_at>clock_timestamp()").equals("true"));
+                assertEquals("0", diagnosisValue(job, "retry_count"));
+                db.sql("UPDATE diagnosis_job SET created_at=clock_timestamp()-interval '11 minutes', available_at=clock_timestamp()")
+                        .update();
+                await(() -> "NO_BASELINE".equals(finding(job)));
+                assertEquals("ABSENT", diagnosisValue(job, "baseline_state"));
+            }
+        }
+
+        for (int status : List.of(404, 200)) {
+            clean();
+            try (var snapshots = activatedEvidence()) {
+                snapshots.failureStatus = status;
+                snapshots.corruptFailure = status == 200;
+                try (var worker = diagnosisApp(snapshots, false)) {
+                    var job = submit(snapshots);
+                    await(() -> (status == 404 ? "EVIDENCE_MISSING" : "EVIDENCE_CORRUPT").equals(finding(job)));
+                    assertEquals(0, snapshots.lookups.get());
+                    assertEquals("0", diagnosisValue(job, "retry_count"));
+                }
+            }
+        }
+    }
+
+    @Test void temporarySnapshotOutageRetriesTheAlreadyPinnedBaseline() throws Exception {
+        try (var snapshots = activatedEvidence()) {
+            snapshots.baselineStatus = 503;
+            snapshots.largeErrorBody = true;
+            var job = submit(snapshots);
+            try (var worker = diagnosisApp(snapshots, false)) {
+                await(() -> diagnosisValue(job, "retry_count").equals("1"));
+                assertEquals("FOUND", diagnosisValue(job, "baseline_state"));
+                snapshots.baselineAvailable = false;
+                snapshots.baselineStatus = 200;
+                await(() -> "STRUCTURE_CHANGED".equals(finding(job)));
+                assertEquals(1, snapshots.lookups.get());
+                assertTrue(snapshots.baselineReads.get() >= 2);
+            }
+        }
+    }
+
+    @Test void missingOrCorruptPinnedBaselineRequiresReviewWithoutSelectingAnother() throws Exception {
+        for (int status : List.of(404, 422)) {
+            clean();
+            try (var snapshots = activatedEvidence()) {
+                snapshots.baselineStatus = status;
+                var job = submit(snapshots);
+                try (var worker = diagnosisApp(snapshots, false)) {
+                    String expected = status == 404 ? "EVIDENCE_MISSING" : "EVIDENCE_CORRUPT";
+                    await(() -> expected.equals(finding(job)));
+                    assertEquals("FOUND", diagnosisValue(job, "baseline_state"));
+                    assertEquals(1, snapshots.lookups.get());
+                    assertEquals(1, snapshots.baselineReads.get());
+                    assertEquals("0", diagnosisValue(job, "retry_count"));
+                }
+            }
+        }
+    }
+
+    @Test void restartRecoversAnExpiredClaimAndRejectsTheStaleOwnerAndRetiredWork() throws Exception {
+        try (var snapshots = activatedEvidence()) {
+            var job = submit(snapshots);
+            var ownership = database.getBean(WorkflowOwnership.class);
+            var abandoned = ownership.claimReadOnly(job).orElseThrow();
+            assertTrue(ownership.pinBaseline(abandoned, snapshots.baseline));
+            db.sql("UPDATE diagnosis_job SET lease_until=clock_timestamp()-interval '1 second'").update();
+            try (var restarted = diagnosisApp(snapshots, false)) {
+                await(() -> "STRUCTURE_CHANGED".equals(finding(job)));
+            }
+            assertEquals("2", diagnosisValue(job, "fence"));
+            assertEquals("1", diagnosisValue(job, "retry_count"));
+            assertEquals(0, snapshots.lookups.get());
+            assertFalse(ownership.pinBaseline(abandoned, null));
+            ownership.finishReadOnly(abandoned, DiagnosisFinding.EVIDENCE_CORRUPT, false);
+            assertEquals("STRUCTURE_CHANGED", finding(job));
+
+            try (var another = new EvidenceFixture(now())) {
+                assertEquals(IncidentIntake.Result.ACCEPTED, accept(another.failureEvent("<body><main></main></body>")));
+                var waiting = db.sql("SELECT job_id FROM diagnosis_job WHERE state='WAITING'").query(UUID.class).single();
+                activate("bank", 1, "r2", B);
+                assertTrue(ownership.claimReadOnly(waiting).isEmpty());
+                assertEquals("CANCELLED", diagnosisValue(waiting, "state"));
+            }
+        }
+    }
+
+    private EvidenceFixture activatedEvidence() throws IOException {
+        activate("bank", 0, "r1", A);
+        return new EvidenceFixture(now());
+    }
+
+    private UUID submit(EvidenceFixture snapshots) {
+        assertEquals(IncidentIntake.Result.ACCEPTED, accept(snapshots.failureEvent(EvidenceFixture.FAILURE_HTML)));
+        return db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
+    }
+
+    private String finding(UUID job) {
+        return diagnosisValue(job, "result->>'finding'");
+    }
+
+    private String diagnosisValue(UUID job, String expression) {
+        return db.sql("SELECT (" + expression + ")::text FROM diagnosis_job WHERE job_id=:job").param("job", job)
+                .query(String.class).optional().orElse("");
+    }
+
+    private ConfigurableApplicationContext diagnosisApp(EvidenceFixture snapshots, boolean kafka) {
+        return new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.NONE)
+                .run("--incident.kafka.enabled=" + kafka, "--incident.kafka.group=" + snapshots.group,
+                        "--incident.diagnosis.enabled=true", "--incident.diagnosis.group=" + snapshots.group + "-diagnosis",
+                        "--incident.diagnosis.snapshot-url=http://127.0.0.1:" + snapshots.server.getAddress().getPort()
+                                + EvidenceFixture.API, "--incident.diagnosis.read-token=" + EvidenceFixture.TOKEN,
+                        "--logging.level.org.apache.kafka=WARN");
+    }
+
+    private static final class EvidenceFixture implements AutoCloseable {
+        static final String API = "/internal/v1/snapshots";
+        static final String TOKEN = "test-evidence-credential-" + "r".repeat(16);
+        static final String FAILURE_HTML = "<body><form></form></body>";
+        static final String BASELINE_HTML = "<body></body>";
+        final HttpServer server;
+        final String group = "incident-evidence-it-" + UUID.randomUUID();
+        final EvidenceReference failure;
+        final EvidenceReference baseline;
+        final AtomicInteger lookups = new AtomicInteger();
+        final AtomicInteger baselineReads = new AtomicInteger();
+        volatile int baselineStatus = 200;
+        volatile boolean largeErrorBody;
+        volatile int failureStatus = 200;
+        volatile boolean baselineAvailable = true;
+        volatile boolean corruptFailure;
+
+        EvidenceFixture(Instant observed) throws IOException {
+            failure = reference(FAILURE_HTML, observed, Outcome.FAILURE);
+            baseline = reference(BASELINE_HTML, observed.minusNanos(1), Outcome.SUCCESS);
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext(API, this::respond);
+            server.start();
+        }
+
+        FailureEvent failureEvent(String html) {
+            var ref = html.equals(FAILURE_HTML) ? failure : reference(html, failure.observedAt(), Outcome.FAILURE);
+            var event = new Stored(1, "failure-stored/" + ref.run().runId() + "/0", ref.run(), 0,
+                    ref.observedAt().toString(), ref.operation(), ref.pageRole(), ref.outcome(),
+                    ref.structuralSha256(), ref.contentSha256(), ref.byteLength());
+            return FailureEvent.decode("bank", FailureEvent.JSON.writeValueAsBytes(event));
+        }
+
+        static EvidenceReference reference(String html, Instant observed, Outcome outcome) {
+            return new EvidenceReference(new RunIdentity(UUID.randomUUID(), "bank", "v1", "r1", A), 0,
+                    observed.getEpochSecond(), observed.getNano(), BankOperation.LOGIN, PageRole.LOGIN_FORM,
+                    outcome, digest("ngwi-html-structure-v1\n" + html), digest(html), html.length());
+        }
+
+        private static String digest(String value) {
+            return FailureEvent.digest(value.getBytes(StandardCharsets.US_ASCII));
+        }
+
+        private void respond(HttpExchange exchange) throws IOException {
+            try (exchange) {
+                if (!("Bearer " + TOKEN).equals(exchange.getRequestHeaders().getFirst("Authorization"))
+                        || !"GET".equals(exchange.getRequestMethod())) {
+                    reply(exchange, 403, new byte[0]);
+                    return;
+                }
+                var path = exchange.getRequestURI().getPath().substring(API.length());
+                if (path.equals("/baseline")) {
+                    lookups.incrementAndGet();
+                    String scope = "bankId=bank&scriptVersion=v1&artifactDigest=" + A + "&operation=LOGIN"
+                            + "&pageRole=LOGIN_FORM&before=" + failure.observedAt();
+                    if (!scope.equals(exchange.getRequestURI().getRawQuery())) reply(exchange, 400, new byte[0]);
+                    else if (baselineAvailable) reply(exchange, 200, metadata(baseline));
+                    else reply(exchange, 404, new byte[0]);
+                } else if (path.equals("/" + failure.run().runId() + "/0")) {
+                    reply(exchange, 200, metadata(failure));
+                } else if (path.equals("/" + baseline.run().runId() + "/0")) {
+                    reply(exchange, 200, metadata(baseline));
+                } else if (path.equals("/" + failure.run().runId() + "/0/html")) {
+                    String html = corruptFailure ? FAILURE_HTML.replace("form", "main") : FAILURE_HTML;
+                    reply(exchange, failureStatus, html.getBytes(StandardCharsets.US_ASCII));
+                } else if (path.equals("/" + baseline.run().runId() + "/0/html")) {
+                    baselineReads.incrementAndGet();
+                    int status = baselineStatus;
+                    byte[] body = status >= 500 && largeErrorBody ? new byte[4096]
+                            : BASELINE_HTML.getBytes(StandardCharsets.US_ASCII);
+                    reply(exchange, status, body);
+                } else {
+                    reply(exchange, 404, new byte[0]);
+                }
+            }
+        }
+
+        private static byte[] metadata(EvidenceReference ref) {
+            return FailureEvent.JSON.writeValueAsBytes(new SnapshotEvidenceClient.Metadata(ref.run(), ref.observationNo(),
+                    ref.observedAt().toString(), ref.operation(), ref.pageRole(), ref.outcome(), ref.structuralSha256(),
+                    ref.contentSha256(), ref.byteLength()));
+        }
+
+        private static void reply(HttpExchange exchange, int status, byte[] body) throws IOException {
+            exchange.sendResponseHeaders(status, body.length == 0 ? -1 : body.length);
+            if (body.length > 0) exchange.getResponseBody().write(body);
+        }
+
+        @Override public void close() {
+            server.stop(0);
+        }
+    }
+
+    private void createTopic(String topic, int count) throws Exception {
+        try {
+            admin.createTopics(List.of(new NewTopic(topic, count, (short) 1))).all().get(6, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.ExecutionException error) {
+            if (!(error.getCause() instanceof org.apache.kafka.common.errors.TopicExistsException)) throw error;
+        }
+    }
+
+    private ConsumerRecord<String, byte[]> readRejection(long offset) {
+        try (var consumer = reader()) {
+            var partitions = List.of(new TopicPartition(DLQ, 0), new TopicPartition(DLQ, 1));
+            consumer.assign(partitions);
+            consumer.seekToBeginning(partitions);
+            long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+            while (System.nanoTime() - deadline < 0) {
+                for (var record : consumer.poll(Duration.ofMillis(250))) {
+                    var value = FailureEvent.JSON.readValue(record.value(), IncidentConsumer.RejectionRecord.class);
+                    if (value.sourcePartition() == 0 && value.sourceOffset() == offset) return record;
+                }
+            }
+            throw new AssertionError("Expected rejection was not published");
+        }
+    }
+
+    private ConfigurableApplicationContext app(boolean kafka, String group) {
+        return new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.NONE)
+                .run("--incident.kafka.enabled=" + kafka, "--incident.kafka.group=" + group,
+                        "--logging.level.org.apache.kafka=WARN");
+    }
+
+    private KafkaConsumer<String, byte[]> reader() {
+        return new KafkaConsumer<>(Map.of("bootstrap.servers", bootstrap, "enable.auto.commit", false,
+                "auto.offset.reset", "none", "isolation.level", "read_committed"),
+                new StringDeserializer(), new ByteArrayDeserializer());
+    }
+
+    private String groupAtEnd() throws Exception {
+        String group = "incident-it-" + UUID.randomUUID();
+        groupAtEnd(group);
+        return group;
+    }
+
+    private void groupAtEnd(String group) throws Exception {
+        var end = admin.listOffsets(Map.of(P0, OffsetSpec.latest(), P1, OffsetSpec.latest())).all().get(6, TimeUnit.SECONDS);
+        admin.alterConsumerGroupOffsets(group, Map.of(P0, new OffsetAndMetadata(end.get(P0).offset()),
+                P1, new OffsetAndMetadata(end.get(P1).offset()))).all().get(6, TimeUnit.SECONDS);
+    }
+
+    private long send(TopicPartition partition, String bank, byte[] value) throws Exception {
+        return producer.send(new ProducerRecord<>(SOURCE, partition.partition(), bank, value))
+                .get(6, TimeUnit.SECONDS).offset();
+    }
+
+    private long committed(String group, TopicPartition partition) {
+        try {
+            var offsets = admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata().get(5, TimeUnit.SECONDS);
+            return offsets.containsKey(partition) ? offsets.get(partition).offset() : -1;
+        } catch (Exception error) {
+            throw new AssertionError("Could not inspect offsets", error);
+        }
+    }
+
+    private int members(String group) {
+        try {
+            return admin.describeConsumerGroups(List.of(group)).describedGroups().get(group).get(5, TimeUnit.SECONDS)
+                    .members().size();
+        } catch (Exception error) {
+            return 0;
+        }
+    }
+
+    private IncidentIntake.Result accept(FailureEvent event) {
+        return intake.accept(event, new IncidentIntake.Source(SOURCE, 0, OFFSETS.incrementAndGet()));
+    }
+
+    private void activate(String bank, long epoch, String revision, String digest) {
+        var artifact = new ActivationLedger.Artifact(revision, digest);
+        var change = UUID.randomUUID();
+        ledger.begin(slot(bank), epoch, change, artifact);
+        ledger.confirm(slot(bank), change, artifact);
+    }
+
+    private static ActivationLedger.Slot slot(String bank) {
+        return new ActivationLedger.Slot(bank, "v1");
+    }
+
+    private Instant now() {
+        return db.sql("SELECT clock_timestamp()").query(OffsetDateTime.class).single().toInstant();
+    }
+
+    private int count(String table) {
+        return db.sql("SELECT count(*) FROM " + table).query(Integer.class).single();
+    }
+
+    private static void await(BooleanSupplier done) {
+        long deadline = System.nanoTime() + Duration.ofSeconds(35).toNanos();
+        while (System.nanoTime() - deadline < 0) {
+            if (done.getAsBoolean()) return;
+            try {
+                Thread.sleep(80);
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(error);
+            }
+        }
+        fail("Incident integration condition did not converge");
+    }
+}

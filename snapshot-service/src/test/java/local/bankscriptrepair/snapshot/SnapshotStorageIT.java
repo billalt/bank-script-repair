@@ -60,6 +60,7 @@ class SnapshotStorageIT {
     private HttpClient http;
     private URI base;
     private String token;
+    private final String evidenceToken = UUID.randomUUID().toString();
 
     @BeforeAll void start() {
         token = required("SNAPSHOT_API_TOKEN");
@@ -68,7 +69,7 @@ class SnapshotStorageIT {
                 required("SNAPSHOT_S3_ACCESS_KEY"), required("SNAPSHOT_S3_SECRET_KEY")));
         objects.createBucket(request -> request.bucket(bucket));
         app = new SpringApplicationBuilder(SnapshotServiceApplication.class).run("--server.port=0",
-                "--snapshot.s3.bucket=" + bucket, "--snapshot.trusted-selectors=loginForm", "--snapshot.orphan-grace=0s",
+                "--snapshot.s3.bucket=" + bucket, "--snapshot.evidence-read-token=" + evidenceToken, "--snapshot.trusted-selectors=loginForm", "--snapshot.orphan-grace=0s",
                 "--spring.datasource.hikari.connection-init-sql=SET statement_timeout = '2s'; SET synchronous_commit = off");
         db = app.getBean(JdbcClient.class);
         int port = ((WebServerApplicationContext) app).getWebServer().getPort();
@@ -221,10 +222,19 @@ class SnapshotStorageIT {
         assertEquals(0, count(run.runId().toString()));
         remove(evidence.key());
         assertStatus(200, send(post(input.toString(), token)));
+        String path = "/" + run.runId() + "/0";
+        var metadata = send(evidenceRequest(path));
+        assertStatus(200, metadata);
+        assertEquals(run.runId().toString(), JSON.readTree(metadata.body()).path("run").path("runId").asString());
+        assertEquals(evidence.html(), send(evidenceRequest(path + "/html")).body());
+        assertStatus(401, send(post(input.toString(), evidenceToken)));
+        assertStatus(401, send(evidenceRequest("/orphans")));
         objects.putObject(request -> request.bucket(bucket).key(evidence.key()),
                 RequestBody.fromString("x".repeat(evidence.html().length())));
         assertStatus(503, send(request("/" + run.runId() + "/0/html").GET().build()));
+        assertStatus(422, send(evidenceRequest(path + "/html")));
         remove(evidence.key());
+        assertStatus(404, send(evidenceRequest(path + "/html")));
         assertStatus(503, send(request("/" + run.runId() + "/0/html").GET().build()));
     }
 
@@ -424,6 +434,11 @@ class SnapshotStorageIT {
 
     private HttpResponse<String> send(HttpRequest request) throws Exception {
         return http.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpRequest evidenceRequest(String path) {
+        return HttpRequest.newBuilder(URI.create(base + path)).timeout(Duration.ofSeconds(10))
+                .header("Authorization", "Bearer " + evidenceToken).GET().build();
     }
 
     private static void assertStatus(int expected, HttpResponse<String> response) {

@@ -25,12 +25,15 @@ The Compose MinIO image is a third-party, source-built AGPLv3 Community release 
 
 ## Private API
 
-Every request requires a loopback client and the bearer token. JSON requests use UTF-8. All paths start with `/internal/v1/snapshots`.
+Every request requires a loopback client and a bearer token. JSON requests use UTF-8. All paths start with `/internal/v1/snapshots`.
 
 - `POST` on the base path submits one observation. The object contains `run` (run ID, bank ID, script version, artifact revision and digest), `observationNo`, `observedAt` (ISO-8601), `operation`, `pageRole`, `outcome`, `projection`, and `structuralSha256`. Keep the original observation number on retry. HTTP 200 acknowledges verified object bytes and committed metadata. HTTP 409 means the identity already refers to different evidence. HTTP 503 allows a bounded retry with the same identity.
 - `GET /baseline` accepts `bankId`, `scriptVersion`, `artifactDigest`, `operation`, `pageRole`, and ISO-8601 `before`. It returns metadata for the latest matching success strictly before that instant.
+- `GET /{runId}/{observationNo}` returns exact observation metadata.
 - `GET /{runId}/{observationNo}/html` returns hash-verified bytes as an attachment with caching and MIME sniffing disabled.
 - `GET /orphans?limit=100` reports unreferenced canonical objects from one object-list page. Pass the opaque `nextCursor` as `cursor`, including after an empty page. The default grace period is one hour (`snapshot.orphan-grace`). Reports are advisory during concurrent writes. The service never deletes objects.
+
+An optional, distinct `SNAPSHOT_EVIDENCE_READ_TOKEN` grants GET access to baseline and exact observation metadata and HTML. It grants no ingestion or orphan-report access. For this credential, HTTP 404 means missing evidence, 422 means failed integrity checks, and 503 means temporary storage failure. The original token retains the existing download status behavior.
 
 Request bodies are capped at 512 KiB, and rendered snapshots at 128 KiB. The storage clients have finite connection and operation timeouts. A failure between object write and metadata commit can leave an orphan. Submitting the same observation again reuses the verified object, or repairs a missing object from valid evidence. Independent stores can lose data independently through operator error or volume loss.
 

@@ -7,10 +7,15 @@ import java.util.Set;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 @ConfigurationProperties("snapshot")
-record SnapshotSettings(String apiToken, Set<String> trustedSelectors, Duration orphanGrace, S3 s3) {
+record SnapshotSettings(String apiToken, String evidenceReadToken, Set<String> trustedSelectors, Duration orphanGrace, S3 s3) {
     SnapshotSettings {
         if (apiToken == null || !apiToken.matches("[A-Za-z0-9_-]{32,256}")) {
             throw new IllegalArgumentException("A private snapshot API token is required");
+        }
+        evidenceReadToken = evidenceReadToken == null || evidenceReadToken.isEmpty() ? null : evidenceReadToken;
+        if (evidenceReadToken != null && (!evidenceReadToken.matches("[A-Za-z0-9_-]{32,256}")
+                || evidenceReadToken.equals(apiToken))) {
+            throw new IllegalArgumentException("Snapshot evidence requires a distinct read token");
         }
         trustedSelectors = trustedSelectors == null ? Set.of() : Set.copyOf(trustedSelectors);
         if (trustedSelectors.size() > 512 || trustedSelectors.stream().anyMatch(

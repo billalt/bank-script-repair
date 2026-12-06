@@ -66,19 +66,17 @@ final class SnapshotObjects {
 
     byte[] readVerified(SnapshotObservation observation) {
         int length = observation.byteLength();
+        if (length < 1 || length > HtmlSnapshotCollector.MAX_STORED_HTML_BYTES) throw SnapshotFailure.corrupt();
         var request = GetObjectRequest.builder().bucket(bucket).key(key(observation.contentSha256())).build();
-        return client.getObject(request, (response, stream) -> {
-            if (length < 1 || length > HtmlSnapshotCollector.MAX_STORED_HTML_BYTES
-                    || response.contentLength() == null || response.contentLength() != length) {
+        byte[] html = client.getObject(request, (response, stream) -> {
+            if (response.contentLength() == null || response.contentLength() != length) {
                 stream.abort();
-                throw SnapshotFailure.unavailable();
+                return new byte[0];
             }
-            byte[] html = stream.readNBytes(length + 1);
-            if (html.length != length || !sha256(html).equals(observation.contentSha256())) {
-                throw SnapshotFailure.unavailable();
-            }
-            return html;
+            return stream.readNBytes(length + 1);
         });
+        if (html.length != length || !sha256(html).equals(observation.contentSha256())) throw SnapshotFailure.corrupt();
+        return html;
     }
 
     Page list(int limit, String cursor) {

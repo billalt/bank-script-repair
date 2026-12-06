@@ -123,6 +123,7 @@ class ComposeTest(unittest.TestCase):
         ]))
         self.stack.ownership = Mock(return_value="test-owner")
         self.stack.prepare_minio = Mock()
+        self.stack.prepare_incident_database = Mock()
 
     def compose(self, *args, **options):
         command = args[0]
@@ -267,6 +268,7 @@ class BuildTest(unittest.TestCase):
     def test_dependency_aware_fingerprints(self):
         cases = {
             "snapshot-service": {"snapshot-service"},
+            "incident-manager": {"incident-manager"},
             "ngwi-simulator": {"ngwi-simulator"},
             "ngwi-worker": {"ngwi-simulator", "worker-context"},
             dev.SCRIPT_MODULE: {"bank-script"},
@@ -351,7 +353,8 @@ class RestartTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
             stack = Stack(state, "ngwi-dev-test")
-            stack.ports = {"bank": 18081, "snapshot": 18082, "ngwi": 18080, "redis": 16380, "kafka": 19092}
+            stack.ports = {"bank": 18081, "snapshot": 18082, "ngwi": 18080, "redis": 16380, "kafka": 19092,
+                           "incident": 18083, "postgres": 15433}
             stack.env = {key: "fixture" for key in dev.SECRETS}
             stack.image_id = "sha256:" + "2" * 64
             stack.socket = "/fixture/docker.sock"

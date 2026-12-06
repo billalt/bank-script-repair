@@ -1,0 +1,58 @@
+# Incident Manager
+
+The Incident Manager consumes Component 8's `ngwi.snapshot.failure-stored.v1` events. It records durable incident counts, retains bounded references to stored evidence, and publishes diagnosis requests from a transactional outbox.
+
+## Local development
+
+`./dev.sh up` provisions the Incident Manager database and local role on the managed PostgreSQL instance and creates the incident Kafka topics. It starts the service on loopback at port 18083. Set `DEV_INCIDENT_PORT` before initial startup to override the port. Use `./dev.sh logs incident` and the read-only `GET /actuator/health` endpoint. `./dev.sh test` uses an isolated stack, enrolls the effective synthetic Mock Bank registration, and verifies diagnosis through the Snapshot Service and incident outboxes. Regular startup leaves registration activation under operator control.
+
+For a standalone deployment, provision a PostgreSQL database and the three Kafka topics below. Supply the JDBC URL and credentials through `INCIDENT_DB_URL`, `INCIDENT_DB_USER`, and `INCIDENT_DB_PASSWORD`. Set `INCIDENT_KAFKA_ENABLED=true` and `INCIDENT_KAFKA_BOOTSTRAP`. Build with `./mvnw -pl incident-manager -am -DskipTests package`.
+
+- Read `ngwi.snapshot.failure-stored.v1` with consumer group `ngwi-incident-manager-v1`.
+- Publish diagnosis notifications to `ngwi.incident.diagnosis-requested.v1`, keyed by artifact digest. Read them in `ngwi-incident-diagnosis-v1` when diagnosis is enabled.
+- Publish metadata-only rejection records to `ngwi.incident.failure.dlq.v1`, keyed by source coordinates.
+
+Use authenticated TLS and dedicated Kafka identities for intake/publishing, monitoring, and redrive. Source ACLs need read access and the intake group, and the diagnosis consumer needs read access to the request topic and its own group. The publisher needs write access to both output topics and broker policy permissions for an idempotent producer. Configure the Kafka client via the private Spring `spring.kafka.properties` map. Keep source records and Kafka credentials in restricted locations.
+
+## Authoritative activation
+
+The Incident Manager accepts activation only from its PostgreSQL ledger. The deployment operator uses a PostgreSQL control role to submit changes. Keep that role separate from Kafka intake in production. Apply Flyway using a migration owner and disable application-side Flyway with `SPRING_FLYWAY_ENABLED=false` when running with restricted grants. On `script_registration`, the runtime requires `SELECT` and `UPDATE (lock_guard)` for row locking. The guard must always be true. Grant the runtime `SELECT` and `UPDATE (overflow_count)` on `script_activation`, and the required CRUD operations on the inbox, incidents, evidence, jobs, slots, and outbox. Runtime roles must lack activation-change write privileges. The control role needs registration and activation writes and the incident/job access used for retirement. Keep migration and control credentials outside the running service.
+
+Use the JAR with the operator's database credentials. Stage a UUID and the expected epoch. Use epoch 0 for a never-enrolled bank/version. The ledger records the invoking database login. Deploy the immutable artifact through the trusted catalog publisher, verify the effective bank/version/revision/digest on every serving instance, and confirm the same staged change. In the managed single-host stack, `GET /api/v1/scripts` is the effective inventory. The CLI confirmation is an operator attestation checked against the staged target. It does not discover eligible artifacts by consuming failure events.
+
+```sh
+java -jar "$INCIDENT_JAR" activation begin "$BANK" "$VERSION" "$EXPECTED_EPOCH" "$CHANGE_ID" "$REVISION" "$DIGEST"
+java -jar "$INCIDENT_JAR" activation confirm "$BANK" "$VERSION" "$CHANGE_ID" "$REVISION" "$DIGEST"
+```
+
+Retirement uses `- -` as the staged and confirmed identity after verifying the registration is absent. To abandon a transition, restore and verify the preceding registration, then invoke `activation abort` with the same arguments as `confirm` and the restored identity. Until a transition is reconciled, the affected Kafka partition waits. Confirmation supersedes eligible incidents and cancels queued jobs for the old epoch. Uncertain owners keep their digest slot. Reused digests stay history-only for v1, which has no trusted activation epoch. Regular banking runs continue using their pinned catalog registration.
+
+Resolve an incident on the current activation with `java -jar "$INCIDENT_JAR" resolve "$INCIDENT_ID"`. The ledger records the resolving database login and time. Matching events afterward affect only the late count. Resolution cancels waiting jobs and marks owned work for reconciliation without releasing its digest slot.
+
+## Retry and recovery
+
+The consumer uses `read_committed` and acknowledges a source offset after the database commit or Kafka acknowledgment of a terminal rejection. A temporary dependency failure pauses and rewinds the affected partition with bounded jitter. Broker replay or an ambiguous commit is safe within the inbox retention window. Outbox retries can duplicate a diagnosis notification with the same stable ID. The outbox is a notification path and owns no executor state.
+
+Inspect lag, invalid-offset health, rejection reason counts, transition age, incident overflow, and oldest unsent outbox age. If a retained-offset gap stops intake, confirm the missing range and explicitly select a supported recovery offset with that group stopped. For a terminal event, fix the rejection cause first and then use a separate redrive principal with topic read/write access:
+
+```sh
+java -jar "$INCIDENT_JAR" redrive "$DLQ_PARTITION" "$DLQ_OFFSET"
+```
+
+The CLI reads both exact offsets, verifies the source hash and envelope, and republishes the original Kafka key and value. It makes no group commits. Set `INCIDENT_REDRIVE_KAFKA_CONFIG` to a private Kafka properties file when authentication is required. A successful acknowledgment confirms republication. Inspect the incident or DLQ for the processing result. Source records must still be retained and within the replay window. The bounded evidence and inbox sweeps remove expired samples and deduplication rows. Terminal incident keys and outbox history remain durable in Gate 2 and need capacity monitoring.
+
+## Read-only diagnosis
+
+The managed stack configures diagnosis automatically with a separate read-only bearer credential. For standalone use, set `INCIDENT_DIAGNOSIS_ENABLED=true`, `INCIDENT_DIAGNOSIS_SNAPSHOT_URL=http://127.0.0.1:8082/internal/v1/snapshots`, and supply `INCIDENT_DIAGNOSIS_READ_TOKEN` from private configuration. Set the same credential as `SNAPSHOT_EVIDENCE_READ_TOKEN` on Snapshot Service. The worker needs no MinIO credential. Configure the Snapshot Service at a literal loopback address.
+
+PostgreSQL holds one job and one current fence per owned digest. Kafka replay can only mark the original job notified. A worker polls due jobs and may claim one at a time. It selects the most recent earlier matching success and stores that reference before reading the baseline HTML. An absent baseline gets a 10-minute grace period. The job retries temporary failures and expired leases at most five attempts including the initial attempt, with 2, 4, 8, and 16 seconds of backoff. Restart recovers read-only work after its 45-second lease expires. A superseded owner cannot persist a pin or finding.
+
+Inspect `diagnosis_job.state`, `available_at`, `lease_until`, `retry_count`, `baseline_state`, and `result->>'finding'` to distinguish backlog, missing evidence, integrity problems, denied access, and exhaustion. Findings move open incidents to `NEEDS_REVIEW`. A missing pinned object requires evidence recovery or operator review. Jobs keep the same pin across retries. Keep observation metadata and object storage available for the supported diagnosis window. Capacity tuning, production alerting, and coordinated archival remain readiness work.
+
+## Acceptance tests
+
+Use a disposable database named `incident_gate2_it` and an isolated Kafka broker. Set `INCIDENT_IT=true`, the service database and Kafka settings, and `INCIDENT_IT_ADMIN_URL` to the same PostgreSQL server's maintenance database. The test role must be able to create fixture roles and interrupt and restore connections to the disposable database. The suite truncates its incident tables and changes retention offsets on its fixed incident topic fixtures.
+
+```sh
+./mvnw -pl incident-manager -am -Pdocker-it verify -Dit.test=IncidentIT -Dfailsafe.failIfNoSpecifiedTests=false
+```

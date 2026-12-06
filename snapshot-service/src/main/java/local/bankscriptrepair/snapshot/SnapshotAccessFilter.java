@@ -15,10 +15,14 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 @Component
 final class SnapshotAccessFilter extends OncePerRequestFilter {
+    static final String EVIDENCE_READER = SnapshotAccessFilter.class.getName() + ".evidenceReader";
     private final byte[] token;
+    private final byte[] readToken;
 
     SnapshotAccessFilter(SnapshotSettings settings) {
         token = settings.apiToken().getBytes(StandardCharsets.US_ASCII);
+        readToken = settings.evidenceReadToken() == null ? null
+                : settings.evidenceReadToken().getBytes(StandardCharsets.US_ASCII);
     }
 
     @Override protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
@@ -33,13 +37,25 @@ final class SnapshotAccessFilter extends OncePerRequestFilter {
         }
         var headers = request.getHeaders(HttpHeaders.AUTHORIZATION);
         String auth = headers.hasMoreElements() ? headers.nextElement() : "";
-        if (headers.hasMoreElements() || auth.length() > 263 || !auth.regionMatches(true, 0, "Bearer ", 0, 7)
-                || !MessageDigest.isEqual(token, auth.substring(7).getBytes(StandardCharsets.UTF_8))) {
-            response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer");
-            reject(response, 401, "SNAPSHOT_AUTH_REQUIRED");
-            return;
+        if (!headers.hasMoreElements() && auth.length() <= 263 && auth.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            byte[] provided = auth.substring(7).getBytes(StandardCharsets.UTF_8);
+            if (MessageDigest.isEqual(token, provided)) {
+                chain.doFilter(request, response);
+                return;
+            }
+            if (readToken != null && MessageDigest.isEqual(readToken, provided) && evidenceRead(request)) {
+                request.setAttribute(EVIDENCE_READER, true);
+                chain.doFilter(request, response);
+                return;
+            }
         }
-        chain.doFilter(request, response);
+        response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer");
+        reject(response, 401, "SNAPSHOT_AUTH_REQUIRED");
+    }
+
+    private static boolean evidenceRead(HttpServletRequest request) {
+        return request.getMethod().equals("GET") && request.getRequestURI().matches(
+                "/internal/v1/snapshots/(?:baseline|[a-f0-9-]{36}/(?:[0-9]|1[0-5])(?:/html)?)");
     }
 
     private static void reject(HttpServletResponse response, int status, String code) throws IOException {

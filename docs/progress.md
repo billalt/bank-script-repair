@@ -10,7 +10,37 @@
 - **Component 6 · Redis distributed snapshot sampling — complete.** The optional sampler, acceptance tests, final review, and full regression are complete through Step 6.4.
 - **Component 7 · Snapshot storage — complete.** The snapshot service, asynchronous delivery, and local development automation are complete through Step 7.5.
 - **Component 8 · Kafka delivery — complete through Gate 4.** The [approved direction](architecture.md#component-8--kafka-delivery-plan) targets 15,000 banks and covers durable offset handling, Redis cooldowns, and reliable post-storage failure events.
+- **Component 9 · Incident management and diagnosis — Gate 4 readiness verification complete.** The [Incident Manager](architecture.md#gate-4-measured-results) met the local intake target. Production approval depends on topology, diagnosis-capacity, and restore testing.
 - **Later work.** The LangGraph repair workflow and the dashboard.
+
+## Completed checkpoint · Component 9 Gate 4
+
+- The 15,000-bank benchmark admitted **24,075 distinct failures** from **26,750 Kafka deliveries**. The 20/s burst reached 195.3 ms p99. The concentrated 6,000-record storm reached 12.21 seconds p99, and the 20,000-record backlog drained in 84.49 seconds after restart began. [Measured load and production estimates](architecture.md#gate-4-measured-results)
+- Shutdown now lets Kafka leave its consumer group before interrupting a stalled intake thread. Diagnosis discards non-success HTTP bodies and retries transient gateway responses regardless of body size. Targeted regressions cover both behaviors and missing or corrupt pinned baselines.
+- Authenticated TLS and restricted ACL tests passed, along with exact-source redrive and a real broker stop and restart. A killed diagnosis JVM recovered in 47.86 seconds with a newer fence. Evidence retention guidance coordinates Snapshot Service metadata, MinIO, and durable diagnosis pins. The change introduces no automatic evidence deletion.
+- The full regression passed **644 tests**, including **422 Java unit tests**, **131 Java integration tests**, **71 Mock Bank Python tests**, and **20 local automation tests**, with zero failures or skips. The managed HTTPS smoke passed for V1 banking, V2 failure, restored V1, and read-only incident diagnosis.
+- The local results support a controlled pilot. Production capacity testing for diagnosis, multi-broker failover, and coordinated restore verification remain open.
+
+## Completed checkpoint · Component 9 Gate 3
+
+- Diagnosis workers validate and deduplicate Kafka notifications against PostgreSQL, which also drives recovery and due-job polling. The shared artifact digest slot fences stale writes and blocks new work for retired registrations.
+- The Snapshot Service exposes scoped, loopback-only evidence reads. The worker pins the failure and a time-scoped baseline, verifies metadata and both hashes, and persists a bounded finding. Missing and corrupt evidence, unavailable services, and expired claims have explicit recovery or review outcomes.
+- Verification passed **422 Java unit tests**, **28 real integration tests** across PostgreSQL, Kafka, and MinIO, and **20 local automation tests**, with zero failures or skips. The managed smoke passed through V1 and V2 banking, Kafka storage, the scoped evidence API, and a completed diagnosis with a pinned baseline.
+- Production-scale readiness, alert thresholds, authenticated Kafka deployment validation, and coordinated retention remain Gate 4 work. The diagnosis compares observed page structure and supplies no root-cause attribution.
+
+## Completed checkpoint · Component 9 Gate 2
+
+- The Java 21 Incident Manager strictly validates failure-stored v1. PostgreSQL commits the inbox, activation-scoped incident count, bounded evidence references, initial diagnosis job, and outbox atomically. Kafka offset commits follow durable handling. The consumer isolates delayed partitions and stops on expired committed offsets. The metadata-only DLQ supports exact-source redrive.
+- A database-backed activation procedure records the operator's deployment attestation. Retired registrations and ambiguous v1 digest reactivations stay historical. Audited incident resolution prevents delayed repeats from reopening incidents. Digest-scoped ownership primitives reject stale fences and keep uncertain owners in reconciliation. Gate 2 publishes notifications and launches no diagnosis worker.
+- Verification passed **420 Java unit tests**, **13 real PostgreSQL/Kafka acceptance tests**, and **20 local automation tests**, with zero failures or skips. The managed smoke passed across HTTPS Mock Bank, Snapshot Service, Kafka, PostgreSQL, MinIO, and the incident outbox. Acceptance covered multi-instance races, rollback, lost acknowledgments, restart and rebalance, a real database connection outage, activation and resolution, and DLQ recovery.
+- The [operator guide](../incident-manager/README.md) explains the controlled activation procedure, separated database roles, replay, and local configuration. The Gate 2 checkpoint deferred diagnosis execution, terminal incident and outbox archives, and production rollout validation.
+
+## Design checkpoint · Component 9 Gate 1
+
+- Reviewed the Component 8 failure event, snapshot baseline and reads, NGWI worker diagnostics, and catalog publication at commit `13c6c0772e108336a578d97df94c78e6d9802a18`.
+- Proposed a Java 21 Incident Manager with PostgreSQL event deduplication, activation-scoped fingerprints, atomic incident and diagnosis job creation, and transactional outbox publication. A durable digest-scoped slot serializes work across fingerprints and registrations. Uncertain ownership requires reconciliation.
+- V1 carries no failure type or activation epoch. It supports provisional grouping, with retired or ambiguous evidence restricted to history. The design includes a versioned enrichment path, bounded evidence and baseline pinning, and an evaluation of upstream failure sampling.
+- Gate 1 changed documentation only and proposed the later intake, orchestration, and readiness gates.
 
 ## Completed checkpoint · Component 8 Gate 4
 
@@ -127,4 +157,4 @@
 
 ## Next step
 
-**Component 8** is complete. The [Kafka integration plan](architecture.md#component-8--kafka-delivery-plan) records the production assumptions and remaining deployment limits.
+Component 9 engineering gates are complete. The remaining [production checks](architecture.md#gate-4-measured-results) depend on the intended deployment topology.

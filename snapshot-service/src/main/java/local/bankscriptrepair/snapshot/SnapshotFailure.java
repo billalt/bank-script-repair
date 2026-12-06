@@ -27,4 +27,8 @@ final class SnapshotFailure extends RuntimeException {
     static SnapshotFailure unavailable() {
         return new SnapshotFailure(HttpStatus.SERVICE_UNAVAILABLE, "SNAPSHOT_STORAGE_UNAVAILABLE");
     }
+
+    static SnapshotFailure corrupt() {
+        return new SnapshotFailure(HttpStatus.SERVICE_UNAVAILABLE, "SNAPSHOT_CONTENT_CORRUPT");
+    }
 }

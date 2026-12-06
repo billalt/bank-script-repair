@@ -7,6 +7,7 @@ import java.util.List;
 import org.springframework.stereotype.Service;
 
 import local.bankscriptrepair.hintsdk.HtmlSnapshot;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 
 @Service
 final class SnapshotStorage {
@@ -38,7 +39,15 @@ final class SnapshotStorage {
     }
 
     byte[] html(SnapshotObservation.Id id) {
-        return objects.readVerified(repository.find(id).orElseThrow(SnapshotFailure::notFound));
+        try {
+            return objects.readVerified(metadata(id));
+        } catch (NoSuchKeyException missing) {
+            throw new SnapshotFailure(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, "SNAPSHOT_CONTENT_MISSING");
+        }
+    }
+
+    SnapshotObservation metadata(SnapshotObservation.Id id) {
+        return repository.find(id).orElseThrow(SnapshotFailure::notFound);
     }
 
     SnapshotObjects.Page orphans(int limit, String cursor) {
