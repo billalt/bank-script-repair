@@ -56,3 +56,21 @@ Use a disposable database named `incident_gate2_it` and an isolated Kafka broker
 ```sh
 ./mvnw -pl incident-manager -am -Pdocker-it verify -Dit.test=IncidentIT -Dfailsafe.failIfNoSpecifiedTests=false
 ```
+
+## Opt-in repair proposal API
+
+Component 11 adds `/internal/v1/repair` for a private worker. Keep the API on a loopback or authenticated private TLS route. The repair API requires the worker bearer token and a random per-claim key with the artifact fence on job operations. Only new eligible READY rows are enrolled. Historical READY rows receive no automatic backfill.
+
+| Setting | Purpose |
+| --- | --- |
+| `INCIDENT_REPAIR_ENABLED` | Defaults to `false`. Enable alongside `INCIDENT_DIAGNOSIS_ENABLED` after all Incident Manager replicas have migrated and recognize repair slot ownership. Disable worker claims before rolling back binaries. |
+| `INCIDENT_REPAIR_TOKEN` | URL-safe bearer credential, injected into both services. |
+| `INCIDENT_REPAIR_POLICY`, `INCIDENT_REPAIR_POLICY_SIGNATURE`, `INCIDENT_REPAIR_POLICY_PUBLIC_KEY` | Paths to the approved TSV and its raw 64-byte Ed25519 signature, and the Base64 DER public key. |
+| `FAILURE_SOURCE_BLOBS` | Private read-only mount containing SHA-256-named Java bytes staged by the release publisher. The existing release catalog and source manifest settings remain required. |
+| `AI_LLM_MODEL` | Defaults to `gpt-5.4-mini` and must match the worker. The alternate supported model is `gpt-6.2-sol`. |
+| `INCIDENT_REPAIR_DAILY_MICRODOLLARS` | Reserved maximum spend per rolling 24 hours. Defaults to zero, which prevents model requests. |
+| `INCIDENT_REPAIR_REQUESTS_PER_MINUTE`, `INCIDENT_REPAIR_TOKENS_PER_MINUTE` | Rolling limits, defaulting to 8 requests and 100,000 reserved tokens. Four unexpired dispatch reservations can be concurrent globally. |
+
+The signed policy contains one TSV row per enrolled bank, artifact and failure step. Fields in order are bank ID, bundle SHA-256, source manifest SHA-256, operation, page role, step ID, manifest-relative Java path, one-based source line, previous ID, replacement ID, and expected HTML tag. The locator grammar accepts only reviewed CSS ID literals. Review all usages before enrolling a selector constant. The release publisher can add `--retain-source-blobs` to the existing `artifact.py attest` command to stage verified Git bytes in the release directory's `blobs/` subdirectory. Distribute only a read-only copy to Incident Manager. The signed repair policy binds eligibility to the attested manifest. The builder's artifact-to-source attestation still depends on the release trust process.
+
+Configure identical quota values on every replica. The first reservation records the shared quota tuple in `repair_quota`. To change a tuple, quiesce repair workers, update the stored configuration under operator control, and restart with the same values on all replicas. Keep `repair_send` records through the rolling quota window and associated investigation/replay periods. Repair admission is capped at 32 pending jobs per bank. Diagnose queue age and repair API request/outcome counters without labels containing job IDs or evidence.

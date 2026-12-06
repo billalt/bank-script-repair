@@ -73,6 +73,11 @@ final class SnapshotEvidenceClient implements AutoCloseable {
     }
 
     DomNormalization.Result verify(EvidenceReference pinned) throws InterruptedException {
+        return normalizationPolicies.normalize(new String(verifiedHtml(pinned), StandardCharsets.US_ASCII),
+                pinned.run(), pinned.pageRole());
+    }
+
+    byte[] verifiedHtml(EvidenceReference pinned) throws InterruptedException {
         String path = "/" + pinned.run().runId() + "/" + pinned.observationNo();
         var actual = metadata(request(path, MAX_METADATA).orElseThrow(() -> new EvidenceFailure(Fault.MISSING)));
         if (!actual.equals(pinned)) throw new EvidenceFailure(Fault.CORRUPT);
@@ -87,7 +92,7 @@ final class SnapshotEvidenceClient implements AutoCloseable {
             domain[STRUCTURAL_DOMAIN.length + i] = html[i];
         }
         if (!FailureEvent.digest(domain).equals(pinned.structuralSha256())) throw new EvidenceFailure(Fault.CORRUPT);
-        return normalizationPolicies.normalize(new String(html, StandardCharsets.US_ASCII), pinned.run(), pinned.pageRole());
+        return html;
     }
 
     String profileId(EvidenceReference pinned) {

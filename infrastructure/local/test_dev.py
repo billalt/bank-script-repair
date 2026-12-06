@@ -65,6 +65,11 @@ class ArtifactTest(unittest.TestCase):
             before = catalog.read_bytes()
             self.assertIn(("source\t" + value + "\tbank-source\t" + "a"*40).encode(), before)
             self.assertEqual(catalog, artifact.provision_release(self.bundle, destination, value, steps, source, self.root))
+            self.assertEqual(catalog, artifact.provision_release(
+                self.bundle, destination, value, steps, source, self.root, retain_source=True))
+            blob = destination / "blobs" / f"{sha}.java"
+            self.assertEqual(code, blob.read_bytes())
+            self.assertEqual(0o600, blob.stat().st_mode & 0o777)
             with self.assertRaisesRegex(ValueError, "immutable"):
                 artifact.provision_release(self.bundle, destination, value, [], source, self.root)
             self.assertEqual(before, catalog.read_bytes())

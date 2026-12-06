@@ -32,7 +32,9 @@ class DiagnosisQueue {
                 JOIN script_registration r USING (bank_id, script_version, epoch)
                 JOIN script_activation a USING (bank_id, script_version, epoch)
                 LEFT JOIN artifact_work_slot s ON s.artifact_digest=a.artifact_digest
+                LEFT JOIN repair_job x ON x.job_id=s.repair_id
                 WHERE r.state='ACTIVE' AND i.state IN ('OPEN','NEEDS_REVIEW') AND s.job_id IS NULL
+                  AND (s.repair_id IS NULL OR x.lease_until<=clock_timestamp())
                   AND j.state='WAITING' AND j.available_at<=statement_timestamp()
                 ORDER BY j.available_at, j.notified_at IS NULL, j.created_at, j.job_id LIMIT 8
                 """).query(UUID.class).list();

@@ -80,6 +80,7 @@ public class IncidentManagerApplication {
 
     private static ConfigurableApplicationContext operatorContext() {
         return new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.NONE)
-                .run("--incident.kafka.enabled=false", "--incident.diagnosis.enabled=false", "--spring.flyway.enabled=false");
+                .run("--incident.kafka.enabled=false", "--incident.diagnosis.enabled=false",
+                        "--incident.repair.enabled=false", "--spring.flyway.enabled=false");
     }
 }

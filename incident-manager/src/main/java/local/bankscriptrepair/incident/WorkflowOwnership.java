@@ -14,15 +14,17 @@ import local.bankscriptrepair.incident.ActivationLedger.Slot;
 class WorkflowOwnership {
     private final JdbcClient jdbc;
     private final ActivationLedger ledger;
+    private final RepairQueue repairs;
 
-    WorkflowOwnership(JdbcClient jdbc, ActivationLedger ledger) {
+    WorkflowOwnership(JdbcClient jdbc, ActivationLedger ledger, RepairQueue repairs) {
         this.jdbc = jdbc;
         this.ledger = ledger;
+        this.repairs = repairs;
     }
 
     record Ownership(UUID job, String digest, long fence) {}
     private record Location(Slot slot, long epoch, UUID incident, String digest) {}
-    private record Holder(UUID job, long fence) {}
+    private record Holder(UUID job, UUID repair, long fence) {}
 
     @Transactional
     public Optional<Ownership> claim(UUID job) {
@@ -43,7 +45,11 @@ class WorkflowOwnership {
                 || !IncidentIntake.eligible(lockIncident(location))) return Optional.empty();
 
         var holder = lockSlot(location.digest()).orElse(null);
-        if (holder != null && holder.job() != null) return Optional.empty();
+        if (holder != null && holder.repair() != null) {
+            RepairQueue.recoverSlot(jdbc, location.digest());
+            holder = lockSlot(location.digest()).orElseThrow();
+        }
+        if (holder != null && (holder.job() != null || holder.repair() != null)) return Optional.empty();
         long fence = Math.addExact(holder == null ? 0 : holder.fence(), 1);
         int acquired = jdbc.sql("""
                 UPDATE diagnosis_job SET state='RUNNING', fence=:fence,
@@ -145,6 +151,9 @@ class WorkflowOwnership {
                     WHERE incident_id=(SELECT incident_id FROM diagnosis_job WHERE job_id=:job)
                       AND state='OPEN'
                     """).param("job", job).update();
+            if (preparation != null && preparation.status() == DiagnosisInput.Status.READY) {
+                repairs.enqueue(job, preparation.json());
+            }
         }
         clearSlot(job);
     }
@@ -203,9 +212,9 @@ class WorkflowOwnership {
         jdbc.sql("""
                 INSERT INTO artifact_work_slot(artifact_digest) VALUES (:digest) ON CONFLICT DO NOTHING
                 """).param("digest", digest).update();
-        return jdbc.sql("SELECT job_id, fence FROM artifact_work_slot WHERE artifact_digest=:digest FOR UPDATE")
+        return jdbc.sql("SELECT job_id, repair_id, fence FROM artifact_work_slot WHERE artifact_digest=:digest FOR UPDATE")
                 .param("digest", digest).query((row, n) -> new Holder(row.getObject("job_id", UUID.class),
-                        row.getLong("fence"))).optional();
+                        row.getObject("repair_id", UUID.class), row.getLong("fence"))).optional();
     }
 
     private Optional<Location> locate(UUID job) {

@@ -96,6 +96,7 @@ class IncidentIT {
 
     @BeforeEach void clean() {
         db.sql("TRUNCATE script_registration, incident_inbox CASCADE").update();
+        db.sql("TRUNCATE repair_quota, repair_bank_gate").update();
     }
 
     @AfterAll void close() {
@@ -627,6 +628,183 @@ class IncidentIT {
         return "step\t" + A + "\t" + operation + "\tSELECTOR_MISMATCH\t" + step + "\tLAYOUT_CANDIDATE\n";
     }
 
+    @Test void repairApiFencesConcurrentClaimsAndKeepsCrashReservationsCharged(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        try (var snapshots = repairSnapshots(); var app = repairApp(root, snapshots, 15000)) {
+            UUID job = enqueueRepair(app, snapshots);
+            app.getBean(DiagnosisRunner.class).stop();
+            var repairQueue = app.getBean(RepairQueue.class);
+            assertEquals(List.of(job), repairQueue.candidates());
+            db.sql("""
+                    INSERT INTO diagnosis_job(job_id,incident_id,generation,state,available_at,
+                        anchor_run_id,anchor_observation_no)
+                    SELECT gen_random_uuid(),incident_id,2,'WAITING',clock_timestamp()-interval '20 seconds',
+                        anchor_run_id,anchor_observation_no FROM diagnosis_job WHERE generation=1
+                    """).update();
+            assertTrue(repairQueue.candidates().isEmpty());
+            db.sql("UPDATE diagnosis_job SET available_at=clock_timestamp()+interval '1 hour' WHERE generation=2").update();
+            String base = repairUrl(app);
+            assertEquals(401, repairRequest(base, "claim", null, null, false).statusCode());
+            try (var threads = Executors.newFixedThreadPool(2)) {
+                var one = threads.submit(() -> repairRequest(base, "claim", null, null, true));
+                var two = threads.submit(() -> repairRequest(base, "claim", null, null, true));
+                var responses = List.of(one.get(8, TimeUnit.SECONDS), two.get(8, TimeUnit.SECONDS));
+                assertEquals(List.of(200, 204), responses.stream().map(java.net.http.HttpResponse::statusCode).sorted().toList());
+                var claim = FailureEvent.JSON.readValue(responses.stream().filter(r -> r.statusCode() == 200)
+                        .findFirst().orElseThrow().body(), RepairQueue.Claim.class);
+                assertEquals(job, claim.job());
+                String path = job + "/";
+                snapshots.corruptFailure = true;
+                assertEquals(422, repairRequest(base, path + "evidence", claim.lease(), null, true).statusCode());
+                snapshots.corruptFailure = false;
+                var payload = repairRequest(base, path + "evidence", claim.lease(), null, true);
+                assertEquals(200, payload.statusCode(), payload.body());
+                String view = FailureEvent.JSON.readTree(payload.body()).get("viewDigest").asText();
+                var reservation = new RepairController.Reservation(RepairQueue.Stage.ROOT, view);
+                assertEquals(200, repairRequest(base, path + "reserve", claim.lease(), reservation, true).statusCode());
+                assertEquals(409, repairRequest(base, UUID.randomUUID() + "/evidence", claim.lease(), null, true).statusCode());
+                db.sql("UPDATE repair_job SET lease_until=clock_timestamp()-interval '1 second'").update();
+                assertEquals(409, repairRequest(base, path + "renew", claim.lease(), null, true).statusCode());
+                var recovered = repairRequest(base, "claim", null, null, true);
+                assertEquals(200, recovered.statusCode(), recovered.body());
+                var current = FailureEvent.JSON.readValue(recovered.body(), RepairQueue.Claim.class);
+                assertTrue(current.lease().fence() > claim.lease().fence());
+                assertEquals(409, repairRequest(base, path + "publish", claim.lease(), null, true).statusCode());
+                assertEquals(409, repairRequest(base, path + "reserve", current.lease(), reservation, true).statusCode());
+                assertEquals(200, repairRequest(base, path + "evidence", current.lease(), null, true).statusCode());
+                db.sql("UPDATE repair_send SET created_at=clock_timestamp()-interval '66 seconds'").update();
+                var denied = repairRequest(base, path + "reserve", current.lease(), reservation, true);
+                assertEquals(429, denied.statusCode());
+                assertEquals(1, db.sql("SELECT count(*) FROM repair_send").query(Integer.class).single());
+                assertEquals(13192L, db.sql("SELECT cost_micro FROM repair_send").query(Long.class).single());
+                assertEquals(0, db.sql("SELECT count(*) FROM repair_proposal").query(Integer.class).single());
+                assertEquals(204, repairRequest(base, path + "stop", current.lease(),
+                        new RepairController.Stop("GLOBAL_MODEL_BUDGET"), true).statusCode());
+                assertEquals(1, db.sql("SELECT claims FROM repair_job").query(Integer.class).single());
+                assertEquals("RETRY_WAIT", db.sql("SELECT state FROM repair_job").query(String.class).single());
+            }
+        }
+    }
+
+    @Test @EnabledIfEnvironmentVariable(named = "COMPONENT11_PYTHON", matches = ".+")
+    void pythonGraphPublishesOneReviewedDiffThroughTheFencedApi(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        try (var snapshots = repairSnapshots(); var app = repairApp(root, snapshots, 500000)) {
+            UUID job = enqueueRepair(app, snapshots);
+            var process = new ProcessBuilder(System.getenv("COMPONENT11_PYTHON"), System.getenv("COMPONENT11_WORKFLOW_TEST"));
+            process.environment().put("INCIDENT_REPAIR_URL", repairUrl(app).replace("/internal/v1/repair/", ""));
+            process.environment().put("INCIDENT_REPAIR_TOKEN", EvidenceFixture.TOKEN);
+            process.environment().remove("OPENAI_API_KEY");
+            process.redirectErrorStream(true);
+            process.environment().put("COMPONENT11_TEST_PHASE", "prepare");
+            runOfflineWorkflow(process);
+            var stale = db.sql("SELECT claim_key,fence FROM repair_job").query((row, i) ->
+                    new RepairQueue.Lease(row.getObject(1, UUID.class), row.getLong(2))).single();
+            assertEquals(0, db.sql("SELECT count(*) FROM repair_proposal").query(Integer.class).single());
+            db.sql("UPDATE repair_job SET lease_until=clock_timestamp()-interval '1 second'").update();
+            assertEquals(409, repairRequest(repairUrl(app), job + "/publish", stale, null, true).statusCode());
+            process.environment().put("COMPONENT11_TEST_PHASE", "recover");
+            runOfflineWorkflow(process);
+            assertEquals("PROPOSED", db.sql("SELECT state FROM repair_job WHERE job_id=:job")
+                    .param("job", job).query(String.class).single());
+            String diff = db.sql("SELECT diff FROM repair_proposal").query(String.class).single();
+            assertEquals("""
+                    --- a/src/main/java/Bank.java
+                    +++ b/src/main/java/Bank.java
+                    @@ -2 +2 @@
+                    -    static final String FORM = "#previous-form";
+                    +    static final String FORM = "#replacement-form";
+                    """, diff);
+            assertEquals(2, db.sql("SELECT count(*) FROM repair_send WHERE outcome='SUCCESS'").query(Integer.class).single());
+        }
+    }
+
+    private static void runOfflineWorkflow(ProcessBuilder process) throws Exception {
+        var running = process.start();
+        try {
+            assertTrue(running.waitFor(25, TimeUnit.SECONDS));
+            assertEquals(0, running.exitValue(), new String(running.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+        } finally {
+            if (running.isAlive()) running.destroyForcibly();
+        }
+    }
+
+    private EvidenceFixture repairSnapshots() throws IOException {
+        return new EvidenceFixture(now(), "<body><form id=\"previous-form\"></form></body>",
+                "<body><form id=\"replacement-form\"></form></body>");
+    }
+
+    private ConfigurableApplicationContext repairApp(java.nio.file.Path root, EvidenceFixture snapshots, int budget)
+            throws Exception {
+        var source = "class Bank {\n    static final String FORM = \"#previous-form\";\n}\n"
+                .getBytes(StandardCharsets.UTF_8);
+        var files = java.nio.file.Files.createDirectory(root.resolve("blobs"));
+        String sourceHash = ReleaseEvidence.sha256(source);
+        java.nio.file.Files.write(files.resolve(sourceHash + ".java"), source);
+        String commit = "c".repeat(40);
+        byte[] manifest = ("source-v1\t" + A + "\tbank-source\t" + commit + "\nsrc/main/java/Bank.java\t"
+                + sourceHash + "\t" + source.length + "\n").getBytes(StandardCharsets.US_ASCII);
+        String hash = ReleaseEvidence.sha256(manifest);
+        java.nio.file.Files.write(root.resolve(hash + ".tsv"), manifest);
+        var catalog = java.nio.file.Files.writeString(root.resolve("release.tsv"),
+                "source\t" + A + "\tbank-source\t" + commit + "\t" + hash + "\n" + stepLine("login.form", BankOperation.LOGIN));
+        byte[] policy = ("bank\t" + A + "\t" + hash + "\tLOGIN\tLOGIN_FORM\tlogin.form\tsrc/main/java/Bank.java"
+                + "\t2\tprevious-form\treplacement-form\tform\n").getBytes(StandardCharsets.US_ASCII);
+        var policyFile = java.nio.file.Files.write(root.resolve("policy.tsv"), policy);
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var signature = java.security.Signature.getInstance("Ed25519");
+        signature.initSign(keys.getPrivate());
+        signature.update(policy);
+        var signatureFile = java.nio.file.Files.write(root.resolve("policy.sig"), signature.sign());
+        return new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.SERVLET)
+                .run("--server.port=0", "--incident.activation.fingerprint-policy=3", "--incident.diagnosis.enabled=true",
+                        "--incident.diagnosis.snapshot-url=http://127.0.0.1:" + snapshots.server.getAddress().getPort()
+                                + EvidenceFixture.API, "--incident.diagnosis.read-token=" + EvidenceFixture.TOKEN,
+                        "--incident.repair.enabled=true", "--incident.repair.token=" + EvidenceFixture.TOKEN,
+                        "--incident.repair.policy=" + policyFile, "--incident.repair.signature=" + signatureFile,
+                        "--incident.repair.public-key=" + java.util.Base64.getEncoder().encodeToString(keys.getPublic().getEncoded()),
+                        "--incident.repair.daily-micro=" + budget, "--incident.repair.blobs=" + files,
+                        "--failure.release-catalog=" + catalog, "--failure.source-manifests=" + root);
+    }
+
+    private UUID enqueueRepair(ConfigurableApplicationContext app, EvidenceFixture snapshots) throws Exception {
+        activateWith(app.getBean(ActivationLedger.class));
+        // The fixture capture was created before simulated activation. Move only the test cutoff.
+        db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
+        var stored = new SnapshotKafkaEvents.ClassifiedFailure(3, snapshots.failureEvent(snapshots.failureHtml).value(),
+                new DomNormalization.Result(1, DomNormalization.Status.UNSUPPORTED, null), null,
+                new FailureContext(BankOperation.LOGIN, FailureReason.SELECTOR_MISMATCH, "login.form",
+                        FailureContext.Category.LAYOUT_CANDIDATE));
+        var input = FailureEvent.decode(SnapshotKafkaEvents.FAILURE_STORED_V3, "bank",
+                FailureEvent.JSON.writeValueAsBytes(stored));
+        var service = app.getBean(IncidentIntake.class);
+        assertEquals(IncidentIntake.Result.ACCEPTED, service.accept(input,
+                new IncidentIntake.Source(SnapshotKafkaEvents.FAILURE_STORED_V3, 0, OFFSETS.incrementAndGet())));
+        assertEquals(IncidentIntake.Result.DUPLICATE, service.accept(input,
+                new IncidentIntake.Source(SnapshotKafkaEvents.FAILURE_STORED_V3, 0, OFFSETS.incrementAndGet())));
+        await(() -> db.sql("SELECT count(*) FROM repair_job").query(Integer.class).single() == 1);
+        return db.sql("SELECT job_id FROM repair_job").query(UUID.class).single();
+    }
+
+    private static String repairUrl(ConfigurableApplicationContext app) {
+        var servlet = (org.springframework.boot.web.server.context.WebServerApplicationContext) app;
+        return "http://127.0.0.1:" + servlet.getWebServer().getPort() + "/internal/v1/repair/";
+    }
+
+    private static java.net.http.HttpResponse<String> repairRequest(String base, String path, RepairQueue.Lease lease,
+                                                                    Object payload, boolean authenticated) throws Exception {
+        var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + path)).timeout(Duration.ofSeconds(6));
+        if (authenticated) request.header("Authorization", "Bearer " + EvidenceFixture.TOKEN);
+        if (lease != null) request.header("Repair-Lease", lease.key().toString())
+                .header("Repair-Fence", Long.toString(lease.fence()));
+        if (path.endsWith("/evidence")) request.GET();
+        else request.POST(payload == null ? java.net.http.HttpRequest.BodyPublishers.noBody()
+                : java.net.http.HttpRequest.BodyPublishers.ofString(FailureEvent.JSON.writeValueAsString(payload)));
+        try (var http = java.net.http.HttpClient.newHttpClient()) {
+            return http.send(request.build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+        }
+    }
+
     private static SnapshotKafkaEvents.ClassifiedFailure classified(NormalizedFailure event, String step, String profile) {
         return new SnapshotKafkaEvents.ClassifiedFailure(3, event.stored(), event.normalization(), profile,
                 new FailureContext(event.stored().operation(), FailureReason.SELECTOR_MISMATCH, step,
@@ -797,6 +975,8 @@ class IncidentIT {
         final String group = "incident-evidence-it-" + UUID.randomUUID();
         final EvidenceReference failure;
         final EvidenceReference baseline;
+        final String baselineHtml;
+        final String failureHtml;
         final AtomicInteger lookups = new AtomicInteger();
         final AtomicInteger baselineReads = new AtomicInteger();
         volatile int baselineStatus = 200;
@@ -806,15 +986,21 @@ class IncidentIT {
         volatile boolean corruptFailure;
 
         EvidenceFixture(Instant observed) throws IOException {
-            failure = reference(FAILURE_HTML, observed, Outcome.FAILURE);
-            baseline = reference(BASELINE_HTML, observed.minusNanos(1), Outcome.SUCCESS);
+            this(observed, BASELINE_HTML, FAILURE_HTML);
+        }
+
+        EvidenceFixture(Instant observed, String baselineHtml, String failureHtml) throws IOException {
+            this.baselineHtml = baselineHtml;
+            this.failureHtml = failureHtml;
+            failure = reference(failureHtml, observed, Outcome.FAILURE);
+            baseline = reference(baselineHtml, observed.minusNanos(1), Outcome.SUCCESS);
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext(API, this::respond);
             server.start();
         }
 
         FailureEvent failureEvent(String html) {
-            var ref = html.equals(FAILURE_HTML) ? failure : reference(html, failure.observedAt(), Outcome.FAILURE);
+            var ref = html.equals(failureHtml) ? failure : reference(html, failure.observedAt(), Outcome.FAILURE);
             var event = new Stored(1, "failure-stored/" + ref.run().runId() + "/0", ref.run(), 0,
                     ref.observedAt().toString(), ref.operation(), ref.pageRole(), ref.outcome(),
                     ref.structuralSha256(), ref.contentSha256(), ref.byteLength());
@@ -851,13 +1037,13 @@ class IncidentIT {
                 } else if (path.equals("/" + baseline.run().runId() + "/0")) {
                     reply(exchange, 200, metadata(baseline));
                 } else if (path.equals("/" + failure.run().runId() + "/0/html")) {
-                    String html = corruptFailure ? FAILURE_HTML.replace("form", "main") : FAILURE_HTML;
+                    String html = corruptFailure ? failureHtml.replace("form", "main") : failureHtml;
                     reply(exchange, failureStatus, html.getBytes(StandardCharsets.US_ASCII));
                 } else if (path.equals("/" + baseline.run().runId() + "/0/html")) {
                     baselineReads.incrementAndGet();
                     int status = baselineStatus;
                     byte[] body = status >= 500 && largeErrorBody ? new byte[4096]
-                            : BASELINE_HTML.getBytes(StandardCharsets.US_ASCII);
+                            : baselineHtml.getBytes(StandardCharsets.US_ASCII);
                     reply(exchange, status, body);
                 } else {
                     reply(exchange, 404, new byte[0]);

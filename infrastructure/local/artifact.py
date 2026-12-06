@@ -190,7 +190,7 @@ def publish(bundle, root, catalog, expected=None):
         return revision
 
 
-def provision_release(bundle, destination, declared_digest, steps, source=None, repository=None):
+def provision_release(bundle, destination, declared_digest, steps, source=None, repository=None, retain_source=False):
     """Install release metadata supplied by a trusted builder for the exact verified JAR set."""
     value = verify(bundle)
     if value != declared_digest:
@@ -212,6 +212,7 @@ def provision_release(bundle, destination, declared_digest, steps, source=None, 
         step_rows.append("\t".join(("step", value, operation, reason, name, category)))
     manifest = None
     source_row = None
+    blobs = {}
     if source is not None:
         repo_id, commit = source["repository"], source["commit"]
         if (repository is None or not re.fullmatch(r"[a-z][a-z0-9._-]{0,63}", repo_id)
@@ -246,8 +247,11 @@ def provision_release(bundle, destination, declared_digest, steps, source=None, 
                 raise ValueError("Source path must identify a regular committed file")
             if total > 256*1024 or int(git_read("cat-file", "-s", ref)) != size:
                 raise ValueError("Source inventory exceeds its verified bounds")
-            if hashlib.sha256(git_read("cat-file", "blob", ref)).hexdigest() != sha:
+            blob = git_read("cat-file", "blob", ref)
+            if len(blob) != size or hashlib.sha256(blob).hexdigest() != sha:
                 raise ValueError("Source blob does not match the release attestation")
+            if retain_source:
+                blobs[sha] = blob
             rows.append("\t".join((path, sha, str(size))))
         manifest = ("\n".join(rows) + "\n").encode("ascii")
         if len(manifest) > 8192:
@@ -268,6 +272,19 @@ def provision_release(bundle, destination, declared_digest, steps, source=None, 
         prior = [line for line in existing if line.split("\t")[1:2] == [value]]
         if prior and sorted(prior) != entries:
             raise ValueError("Published release metadata is immutable")
+        if blobs:
+            directory = destination / "blobs"
+            directory.mkdir(mode=0o700, exist_ok=True)
+            if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o022:
+                raise ValueError("Source blob directory must be controlled by the publisher")
+            for sha, blob in blobs.items():
+                path = directory / f"{sha}.java"
+                if path.is_symlink():
+                    raise ValueError("Invalid source blob")
+                if not path.exists():
+                    atomic(path, blob)
+                elif not path.is_file() or path.stat().st_size != len(blob) or path.read_bytes() != blob:
+                    raise ValueError("Published source blob does not match")
         if manifest is not None:
             path = destination / f"{manifest_hash}.tsv"
             if not path.exists():
@@ -289,6 +306,7 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path, nargs="?")
     parser.add_argument("catalog", type=Path, nargs="?")
     parser.add_argument("--repository", type=Path)
+    parser.add_argument("--retain-source-blobs", action="store_true")
     args = parser.parse_args()
     if args.command == "publish":
         if args.root is None or args.catalog is None:
@@ -301,6 +319,6 @@ if __name__ == "__main__":
             parser.error("build metadata exceeds its limit")
         metadata = json.loads(args.catalog.read_text())
         print(provision_release(args.bundle, args.root, metadata["bundleDigest"], metadata["steps"],
-                                metadata["source"], args.repository))
+                                metadata["source"], args.repository, args.retain_source_blobs))
     else:
         print((prepare if args.command == "prepare" else verify)(args.bundle))

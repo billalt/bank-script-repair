@@ -13,7 +13,31 @@
 - **Component 9 · Incident management and diagnosis — Gate 4 readiness verification complete.** The [Incident Manager](architecture.md#gate-4-measured-results) met the local intake target. Production approval depends on topology, diagnosis-capacity, and restore testing.
 - **Component 9.1 · Dynamic DOM normalization.** Reviewed account and transaction cardinality can vary without changing the normalized structure. [Design and rollout](architecture.md#component-91--dynamic-dom-normalization)
 - **Component 10 · Failure classification and AI diagnosis preparation.** Gate 3 readiness verification complete for a controlled rollout. [Component 10 verification](architecture.md#gate-3-readiness-verification)
-- **Later work.** AI diagnosis, repair workflow, and dashboard.
+- **Component 11 · AI Java Repair Agent.** Gate 3 evaluation completed. Production rollout remains gated on quality, provenance and capacity. [Component 11 verification](architecture.md#component-11-gate-3-verification)
+- **Later work.** Repair testing, engineer approval, and dashboard.
+
+## Design checkpoint · Component 11 Gate 1
+
+- Proposed one Python 3.12 LangGraph worker with two bounded roles, an abstention path, and deterministic Java unified diff generation from reviewed locator edits. Incident Manager owns claims, fencing, artifact exclusivity and proposal persistence. Banking execution keeps its existing path.
+- The private job API re-verifies the two pinned snapshots and exact attested Java blobs. Capture aliases stay non-executable. Model inputs and outputs are untrusted, and provider calls have no tools. The future testing and approval pipeline receives a proposal and its audit record.
+- OpenAI is the initial provider behind a provider-independent interface. Model choice is environment-configured, `OPENAI_API_KEY` is injected securely, and automated tests use fake responses. Gate 1 made no model calls. Provider account controls, model quality, throughput and the benefit of two roles remain to be verified.
+- Implementation gates cover replay, fencing, strict validation, egress and spend limits, and a separately authorized synthetic model evaluation. Rollout requires verified provenance and retention controls and independent sizing of the AI worker and Component 10 diagnosis pool, which measured 3.23–3.40 jobs/s with two workers.
+
+## Readiness checkpoint · Component 11 Gate 3
+
+- Fixed candidate starvation, quota deferral and locator evidence bounds. Verified the durable $5 evaluation cap against concurrent reservations and restart using fake responses.
+- Both offline workflows exercised 12 labeled cases each with 3 exact repairs, 8 correct abstentions, one rejected evidence packet and zero incorrect proposals. Exact-limit evidence verified locally at 61.6 ms p95 in 40 samples. These results establish wiring and bounds.
+- The full regression plus targeted reruns covered 685 distinct tests. The affected Redis and Docker tests passed after correcting the test subnet setup. The managed HTTPS smoke and the fake-model recovery and publication tests passed.
+- The controlled GPT-5.4 mini run completed 12 paired cases with 25 requests. Reported token usage priced to $0.020334, with no uncertain sends. Both workflows produced all 3 exact repairs and zero incorrect proposals. Two roles scored 8/11 correct root dispositions and 5/8 correct abstentions, versus 3/11 and 0/8 for one call. Retain two roles. Neither workflow met the readiness thresholds.
+- The two-role quality follow-up passed the unchanged thresholds on the original regression and a separate 12-case holdout. Each scored 11/11 correct root dispositions, 8/8 correct abstentions and 3/3 exact repairs, with zero incorrect proposals. Total evaluation usage cost $0.038493 across both runs. Production rollout still depends on broader validation. [Quality follow-up](architecture.md#component-11-gate-3-quality-follow-up)
+- Finalization set GPT-5.4 mini as the configurable default and passed all 687 tests in a clean regression run, plus the managed HTTPS banking smoke. The prior real-model results were reused. No paid calls were made during final verification.
+
+## Implementation checkpoint · Component 11 Gate 2
+
+- Added the opt-in fenced repair queue and private API, verified evidence and signed locator scope, two-role Python graph, OpenAI adapter, and deterministic proposal publication. Banking execution keeps its existing path.
+- PostgreSQL reserves model capacity and spend before dispatch. Crash recovery retains ambiguous charges, rejects stale owners and resumes from committed stages. Automated tests use deterministic responses or an HTTP mock.
+- Focused verification passed 53 Java unit tests, 24 PostgreSQL/Kafka integration tests, 9 Python tests and 6 release automation tests. The managed Python-to-Java smoke recovered a committed edit without another model call. The activation CLI smoke passed with repair enabled in the environment. No paid APIs were called.
+- Production release provenance, provider contract and privacy configuration, large-evidence capacity, and the controlled model evaluation remain open.
 
 ## Completed checkpoint · Component 10 Gate 3
 
@@ -188,4 +212,4 @@
 
 ## Next step
 
-Component 10 Gate 3 is complete for the documented local workloads. Production rollout remains gated by the deployment and provenance checks. [Component 10 readiness verification](architecture.md#gate-3-readiness-verification)
+Component 11 Gate 3 met the existing thresholds on both synthetic sets after the quality follow-up. Production rollout requires broader quality and capacity testing and verified provenance and provider controls. [Component 11 quality follow-up](architecture.md#component-11-gate-3-quality-follow-up) · [Component 10 readiness verification](architecture.md#gate-3-readiness-verification)
