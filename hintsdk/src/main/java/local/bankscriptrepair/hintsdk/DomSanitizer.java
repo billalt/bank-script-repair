@@ -26,6 +26,8 @@ public final class DomSanitizer {
 
     private DomSanitizer() {}
 
+    static boolean supportsTag(String tag) { return TAGS.contains(tag); }
+
     /** Pass this source only to a single, isolated selector engine and keep it out of logs. */
     public static String selectorSource(Policy policy) {
         try (var source = DomSanitizer.class.getResourceAsStream("dom-selector.js")) {

@@ -12,6 +12,7 @@ public final class SnapshotKafkaEvents {
     public static final String OBSERVED = "ngwi.snapshot.observed.v1";
     public static final String STORED = "ngwi.snapshot.stored.v1";
     public static final String FAILURE_STORED = "ngwi.snapshot.failure-stored.v1";
+    public static final String FAILURE_STORED_V2 = "ngwi.snapshot.failure-stored.v2";
     public static final String DLQ = "ngwi.snapshot.observed.dlq.v1";
     public static final int VERSION = 1;
     public static final int MAX_OBSERVED_BYTES = 512 * 1024;
@@ -41,6 +42,9 @@ public final class SnapshotKafkaEvents {
 
         @Override public String toString() { return "SnapshotStored"; }
     }
+
+    /** V2 nests the immutable V1 metadata, with the same logical observation and event identities. */
+    public record NormalizedFailure(int schemaVersion, Stored stored, DomNormalization.Result normalization) {}
 
     public record Rejected(int schemaVersion, String eventId, String sourceTopic, Integer sourcePartition, Long sourceOffset,
                            String payloadSha256, String reason) {}

@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import uuid
+from xml.etree import ElementTree
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
@@ -70,10 +71,15 @@ SECRETS = ("SNAPSHOT_DB_USER", "SNAPSHOT_DB_PASSWORD", "SNAPSHOT_MINIO_ROOT_USER
            "SNAPSHOT_API_TOKEN", "NGWI_EVIDENCE_ALIAS_KEY", "MOCK_BANK_SESSION_SECRET")
 LABEL = "local.ngwi.owner"
 SELECTORS = "loginForm,sign-in-form,accountsList,transactionsTable"
+NORMALIZATION_SELECTORS = (
+    "totalBalance,amount,transaction-row,transaction-id,transaction-date,transaction-description,"
+    "transaction-amount,transaction-type,transaction-currency,account-item,account-type,number,"
+    "account-number,balance,account-balance,account-currency,transactions-link"
+)
 BUCKET = "ngwi-snapshots"
 KAFKA_TOPICS = ("ngwi.snapshot.observed.v1", "ngwi.snapshot.observed.dlq.v1",
                 "ngwi.snapshot.stored.v1", "ngwi.snapshot.failure-stored.v1",
-                "ngwi.incident.diagnosis-requested.v1", "ngwi.incident.failure.dlq.v1")
+                "ngwi.incident.diagnosis-requested.v1", "ngwi.incident.failure.dlq.v1", "ngwi.snapshot.failure-stored.v2")
 KAFKA_INTERNAL = "127.0.0.1:19092"
 
 
@@ -184,6 +190,8 @@ class Stack:
         self.state = state
         self.project = project
         self.isolated = isolated
+        self.normalized_failures = isolated or os.environ.get("DEV_NORMALIZED_FAILURES") == "true"
+        self.trusted_selectors = f"{SELECTORS},{NORMALIZATION_SELECTORS}" if self.normalized_failures else SELECTORS
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,37}", project):
             raise ValueError("DEV_PROJECT must be a short lowercase Compose project name")
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -486,6 +494,23 @@ class Stack:
         return hmac.new(self.env["SNAPSHOT_API_TOKEN"].encode(),
                         b"ngwi-local-snapshot-evidence-read-v1", "sha256").hexdigest()
 
+    def normalization_environment(self):
+        return {"DOM_NORMALIZATION_POLICY_FILE": str(self.state / "dom-normalization.tsv")} if self.normalized_failures else {}
+
+    def prepare_normalization_policies(self):
+        if not self.normalized_failures:
+            return []
+        path = self.state / "dom-normalization.tsv"
+        scope = ("mock-bank", "v1", self.revision.name)
+        entries = (
+            (*scope, "ACCOUNTS", "ul", "accountsList", "", "li", "account-item", ""),
+            (*scope, "TRANSACTIONS", "table", "transactionsTable", "tbody", "tr", "transaction-row", "td"),
+        )
+        data = "".join("\t".join(entry) + "\n" for entry in entries).encode()
+        if not path.exists() or path.read_bytes() != data:
+            atomic(path, data)
+        return [path]
+
     def incident_environment(self):
         password = hmac.new(self.env["SNAPSHOT_DB_PASSWORD"].encode(), b"ngwi-local-incident-db-v1", "sha256").hexdigest()
         return {
@@ -493,8 +518,11 @@ class Stack:
             "INCIDENT_DB_URL": f'jdbc:postgresql://127.0.0.1:{self.ports["postgres"]}/incidents',
             "INCIDENT_KAFKA_BOOTSTRAP": f'127.0.0.1:{self.ports["kafka"]}', "INCIDENT_KAFKA_ENABLED": "true",
             "INCIDENT_DIAGNOSIS_ENABLED": "true",
+            "INCIDENT_KAFKA_NORMALIZED_FAILURES": str(self.normalized_failures).lower(),
+            "INCIDENT_ACTIVATION_FINGERPRINT_POLICY": "2" if self.normalized_failures else "1",
             "INCIDENT_DIAGNOSIS_SNAPSHOT_URL": self.url("snapshot") + "/internal/v1/snapshots",
             "INCIDENT_DIAGNOSIS_READ_TOKEN": self.evidence_read_token(),
+            **self.normalization_environment(),
         }
 
     def prepare_incident_database(self):
@@ -827,7 +855,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             "ngwi.banks.mock-bank.selector-timeout": "5s",
             "ngwi.runtime.evidence.enabled": "true",
             "ngwi.runtime.evidence.alias-key": "${NGWI_EVIDENCE_ALIAS_KEY}",
-            "ngwi.runtime.evidence.trusted-selectors": SELECTORS,
+            "ngwi.runtime.evidence.trusted-selectors": self.trusted_selectors,
             "ngwi.runtime.evidence.sampler": "redis",
             "ngwi.runtime.evidence.redis.host": "127.0.0.1",
             "ngwi.runtime.evidence.redis.port": self.ports["redis"],
@@ -851,6 +879,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         print("Starting Redis, PostgreSQL, MinIO and Kafka", flush=True)
         self.infrastructure()
         self.build(rebuild)
+        policy_inputs = self.prepare_normalization_policies()
         self.start("bank", [self.venv / "bin/python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
                             "--port", self.ports["bank"], "--ssl-certfile", self.cert / "server.crt",
                             "--ssl-keyfile", self.cert / "server.key", "--no-proxy-headers"],
@@ -860,12 +889,14 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         snapshot_env = {key: value for key, value in self.env.items() if key in (
             "SNAPSHOT_DB_USER", "SNAPSHOT_DB_PASSWORD", "SNAPSHOT_DB_URL", "SNAPSHOT_API_TOKEN",
             "SNAPSHOT_S3_ENDPOINT", "SNAPSHOT_S3_BUCKET", "SNAPSHOT_S3_ACCESS_KEY", "SNAPSHOT_S3_SECRET_KEY")}
-        snapshot_env.update(SNAPSHOT_TRUSTED_SELECTORS=SELECTORS, SNAPSHOT_KAFKA_ENABLED="true",
+        snapshot_env.update(SNAPSHOT_TRUSTED_SELECTORS=self.trusted_selectors, SNAPSHOT_KAFKA_ENABLED="true",
+                            SNAPSHOT_KAFKA_NORMALIZED_FAILURES=str(self.normalized_failures).lower(),
                             SNAPSHOT_EVIDENCE_READ_TOKEN=self.evidence_read_token(),
                             SNAPSHOT_KAFKA_BOOTSTRAP=f'127.0.0.1:{self.ports["kafka"]}')
+        snapshot_env.update(self.normalization_environment())
         self.start("snapshot", ["java", "-jar", self.app_jars["snapshot-service"],
                                 f'--server.port={self.ports["snapshot"]}'],
-                   snapshot_env, [self.app_jars["snapshot-service"]])
+                   snapshot_env, [self.app_jars["snapshot-service"], *policy_inputs])
         config = self.simulator_config()
         self.start("ngwi", ["java", "-jar", self.app_jars["ngwi-simulator"],
                             f"--spring.config.additional-location={config.as_uri()}"],
@@ -875,7 +906,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                    [self.app_jars["ngwi-simulator"], config, WORKER / "seccomp.json"])
         self.start("incident", ["java", "-jar", self.app_jars["incident-manager"],
                                 f'--server.port={self.ports["incident"]}'],
-                   self.incident_environment(), [self.app_jars["incident-manager"]])
+                   self.incident_environment(), [self.app_jars["incident-manager"], *policy_inputs])
 
     def down(self):
         if self.setup():
@@ -935,31 +966,59 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         env = self.incident_environment()
         self.cmd(activation + ["begin", bank, version, "0", change, revision, artifact], env=env, timeout=30)
         self.cmd(activation + ["confirm", bank, version, change, revision, artifact], env=env, timeout=30)
-        run_id = str(uuid.uuid4())
-        html = b"<body><form></form></body>"
-        event = {"schemaVersion": 1, "eventId": f"observed/{run_id}/0", "observation": {
-            "run": {"runId": run_id, "bankId": bank, "scriptVersion": version,
-                    "artifactRevision": revision, "artifactDigest": artifact},
-            "observationNo": 0, "observedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "operation": "LOGIN", "pageRole": "LOGIN_FORM", "outcome": "FAILURE",
-            "projection": "0\tbody\t\t\t\n1\tform\t\t\t",
-            "structuralSha256": hashlib.sha256(b"ngwi-html-structure-v1\n" + html).hexdigest(),
-        }}
-        self.compose("exec", "-T", "kafka", "/opt/kafka/bin/kafka-console-producer.sh",
-                     "--bootstrap-server", KAFKA_INTERNAL, "--topic", KAFKA_TOPICS[0],
-                     "--property", "parse.key=true", "--producer-property", "acks=all",
-                     input=(bank + "\t" + json.dumps(event) + "\n").encode(), timeout=20)
-        endpoint = self.url("snapshot") + f"/internal/v1/snapshots/{run_id}/0/html"
-        wait_for("Kafka snapshot storage",
-                 lambda: http(endpoint, token=self.env["SNAPSHOT_API_TOKEN"]) == html, 30)
+        endpoint = self.url("snapshot") + "/internal/v1/snapshots"
+        token = self.env["SNAPSHOT_API_TOKEN"]
+        if self.normalized_failures:
+            operation, role = "GET_TRANSACTIONS", "TRANSACTIONS"
+            query = urlencode(dict(bankId=bank, scriptVersion=version, artifactDigest=artifact, operation=operation,
+                                   pageRole=role, before=datetime.datetime.now(datetime.timezone.utc).isoformat()))
+            baseline = json.loads(wait_for("stored transaction baseline", lambda: http(endpoint + "/baseline?" + query,
+                                                                                       token=token), 30))
+            source = http(f'{endpoint}/{baseline["run"]["runId"]}/{baseline["observationNo"]}/html', token=token)
+            rows = list(re.finditer(rb'<tr class="transaction-row">.*?</tr>', source))
+            if len(rows) < 3:
+                raise RuntimeError("Expected a stored multi-row transaction baseline")
+            # Transaction evidence contains only canonical attribute tokens and element markup.
+            variants = (source[:rows[0].start()] + source[row.end():] for row in rows[:2])
+            expected_finding, expected_incidents, policy = "DATA_VARIATION_ONLY", 2, 2
+        else:
+            operation, role = "LOGIN", "LOGIN_FORM"
+            variants = (b"<body><form></form></body>",)
+            expected_finding, expected_incidents, policy = "STRUCTURE_CHANGED", 1, 1
+
+        def projection(node, depth=0):
+            current = (depth, node.tag, *(node.get(name, "") for name in ("id", "class", "name")))
+            yield "\t".join(map(str, current))
+            for child in node:
+                yield from projection(child, depth + 1)
+
+        run_ids = []
+        for html in variants:
+            run_id = str(uuid.uuid4())
+            run_ids.append(run_id)
+            event = {"schemaVersion": 1, "eventId": f"observed/{run_id}/0", "observation": {
+                "run": {"runId": run_id, "bankId": bank, "scriptVersion": version,
+                        "artifactRevision": revision, "artifactDigest": artifact},
+                "observationNo": 0, "observedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "operation": operation, "pageRole": role, "outcome": "FAILURE",
+                "projection": "\n".join(projection(ElementTree.fromstring(html))),
+                "structuralSha256": hashlib.sha256(b"ngwi-html-structure-v1\n" + html).hexdigest(),
+            }}
+            self.compose("exec", "-T", "kafka", "/opt/kafka/bin/kafka-console-producer.sh",
+                         "--bootstrap-server", KAFKA_INTERNAL, "--topic", KAFKA_TOPICS[0],
+                         "--property", "parse.key=true", "--producer-property", "acks=all",
+                         input=(bank + "\t" + json.dumps(event) + "\n").encode(), timeout=20)
+            wait_for("Kafka snapshot storage", lambda: http(f"{endpoint}/{run_id}/0/html", token=token) == html, 30)
 
         def incident_published():
+            anchors = ", ".join(f"'{run_id}'" for run_id in run_ids)
             sql = f"""SELECT count(*) FROM incident_outbox o JOIN diagnosis_job j USING (job_id)
-                JOIN incident i USING (incident_id) WHERE i.anchor_run_id='{run_id}' AND o.sent_at IS NOT NULL
+                JOIN incident i USING (incident_id) WHERE i.anchor_run_id IN ({anchors}) AND o.sent_at IS NOT NULL
+                AND i.fingerprint_version={policy} AND i.failure_count=1
                 AND j.notified_at IS NOT NULL AND j.state='COMPLETED'
-                AND j.result->>'finding'='STRUCTURE_CHANGED'"""
+                AND j.result->>'finding'='{expected_finding}' AND j.result->>'ruleVersion'='3'"""
             return self.compose("exec", "-T", "postgres", "psql", "-XAt", "-U", "ngwi_incident", "-d", "incidents",
-                                "-c", sql, capture=True) == "1"
+                                "-c", sql, capture=True) == str(expected_incidents)
 
         wait_for("read-only incident diagnosis", incident_published, 45)
 
@@ -1035,7 +1094,20 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         if run()["status"] != "SUCCESS":
             raise RuntimeError("V1 did not succeed after restoration")
         self.smoke_kafka()
-        print("Smoke passed: HTTPS worker, V1 and V2, Kafka ingestion, PostgreSQL, MinIO, read-only incident diagnosis, V1 restored")
+        bank_data = self.url("bank") + "/admin/data"
+        try:
+            for mode, lengths in (("single", [1]), ("expanded", [6, 5, 0]), ("reordered", [5, 5]), ("empty", [])):
+                http(bank_data, {"mode": mode}, method="PUT", ca=self.ca)
+                result = run()
+                snapshot = result.get("snapshot") or {}
+                accounts = snapshot.get("accounts", [])
+                if result["status"] != "SUCCESS" or [len(account["transactions"]) for account in accounts] != lengths:
+                    raise RuntimeError(f"Unexpected banking result for synthetic {mode} data")
+                if mode == "reordered" and accounts[0]["transactions"][0]["transactionId"] != "TX-005":
+                    raise RuntimeError("Synthetic reversed transactions were not returned in page order")
+        finally:
+            http(bank_data, {"mode": "default"}, method="PUT", ca=self.ca)
+        print("Smoke passed: HTTPS worker, V1 and V2, dynamic data, Kafka, MinIO, read-only incident diagnosis")
 
 
 def main():

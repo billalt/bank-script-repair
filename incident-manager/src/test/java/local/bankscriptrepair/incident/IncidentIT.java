@@ -49,7 +49,10 @@ import com.sun.net.httpserver.HttpServer;
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
+import local.bankscriptrepair.hintsdk.DomNormalization;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot.RunIdentity;
+import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
+import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.NormalizedFailure;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.Stored;
 
 import static local.bankscriptrepair.incident.FailureEventTest.*;
@@ -60,6 +63,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @Timeout(70)
 class IncidentIT {
     private static final String SOURCE = IncidentConsumer.SOURCE;
+    private static final String NORMALIZED = SnapshotKafkaEvents.FAILURE_STORED_V2;
     private static final String DLQ = IncidentPublishing.DLQ;
     private static final String REQUESTS = IncidentPublishing.REQUESTS;
     private static final TopicPartition P0 = new TopicPartition(SOURCE, 0);
@@ -81,7 +85,7 @@ class IncidentIT {
         ledger = database.getBean(ActivationLedger.class);
         intake = database.getBean(IncidentIntake.class);
         admin = Admin.create(Map.of("bootstrap.servers", bootstrap, "request.timeout.ms", 3000, "default.api.timeout.ms", 5000));
-        for (String name : List.of(SOURCE, DLQ, REQUESTS)) createTopic(name, 2);
+        for (String name : List.of(SOURCE, NORMALIZED, DLQ, REQUESTS)) createTopic(name, 2);
         producer = new KafkaProducer<>(Map.of("bootstrap.servers", bootstrap, "acks", "all", "max.block.ms", 4000),
                 new StringSerializer(), new ByteArraySerializer());
     }
@@ -423,6 +427,113 @@ class IncidentIT {
         }
     }
 
+    @Test void normalizedKafkaReplaySeparatesUnclassifiedShapesAndKeepsLegacyEpochsExact() throws Exception {
+        activate("legacy", 0, "r1", A);
+        try (var operator = new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.NONE)
+                .run("--incident.activation.fingerprint-policy=2")) {
+            var control = operator.getBean(ActivationLedger.class);
+            var target = new ActivationLedger.Artifact("r1", A);
+            var change = UUID.randomUUID();
+            control.begin(slot("bank"), 0, change, target);
+            control.confirm(slot("bank"), change, target);
+        }
+        String group = "normalized-it-" + UUID.randomUUID();
+        var partition = new TopicPartition(NORMALIZED, 0);
+        var end = admin.listOffsets(Map.of(partition, OffsetSpec.latest())).all().get(6, TimeUnit.SECONDS);
+        admin.alterConsumerGroupOffsets(group, Map.of(partition, new OffsetAndMetadata(end.get(partition).offset())))
+                .all().get(6, TimeUnit.SECONDS);
+        String row = "<tr class=\"transaction-row\"><td class=\"quantity\"></td></tr>";
+        var first = normalizedEvent("bank", row, now());
+        assertThrows(IncidentIntake.TransitionPending.class, () -> accept(FailureEvent.decode("bank",
+                FailureEvent.JSON.writeValueAsBytes(first.stored()))));
+        assertEquals(0, count("incident_inbox"));
+        var repeated = normalizedEvent("bank", row.repeat(4), now());
+        assertEquals(first.normalization(), repeated.normalization());
+        var sameExactShape = normalizedEvent("bank", row, now());
+        var columnChange = normalizedEvent("bank", row.replace("quantity", "type"), now());
+        var ambiguous = normalizedEvent("bank", row + row.replace("quantity", "other"), now());
+
+        try (var one = normalizedApp(group); var two = normalizedApp(group)) {
+            await(() -> members(group) == 2);
+            long latest = 0;
+            for (var event : List.of(first, repeated, first, sameExactShape, columnChange, ambiguous)) {
+                latest = producer.send(new ProducerRecord<>(NORMALIZED, 0, "bank",
+                        FailureEvent.JSON.writeValueAsBytes(event))).get(6, TimeUnit.SECONDS).offset();
+            }
+            long expected = latest + 1;
+            await(() -> committed(group, partition) == expected);
+            assertEquals(5, count("incident_inbox"));
+            assertEquals(4, count("incident"));
+            assertEquals(4, count("diagnosis_job"));
+            assertEquals(List.of(2L, 1L, 1L, 1L), db.sql("SELECT failure_count FROM incident ORDER BY failure_count DESC")
+                    .query(Long.class).list());
+            assertEquals(3L, db.sql("SELECT count(*) FROM incident WHERE normalized_sha256 IS NOT NULL")
+                    .query(Long.class).single());
+        }
+        try (var restarted = normalizedApp(group)) {
+            long replay = producer.send(new ProducerRecord<>(NORMALIZED, 0, "bank",
+                    FailureEvent.JSON.writeValueAsBytes(first))).get(6, TimeUnit.SECONDS).offset();
+            await(() -> committed(group, partition) == replay + 1);
+        }
+        assertEquals(5, count("incident_inbox"));
+        assertEquals(IncidentIntake.Result.DUPLICATE, accept(FailureEvent.decode("bank",
+                FailureEvent.JSON.writeValueAsBytes(first.stored()))));
+        var conflict = new NormalizedFailure(2, first.stored(), columnChange.normalization());
+        assertEquals(FailureEvent.Rejection.IDENTITY_CONFLICT, assertThrows(FailureEvent.Rejected.class,
+                () -> accept(FailureEvent.decode(NORMALIZED, "bank", FailureEvent.JSON.writeValueAsBytes(conflict)))).reason);
+
+        UUID original = db.sql("SELECT incident_id FROM incident WHERE anchor_run_id=:run")
+                .param("run", first.stored().run().runId()).query(UUID.class).single();
+        // Simulate a historical normalized key from the earlier implementation.
+        db.sql("UPDATE incident SET fingerprint=:prior WHERE incident_id=:id")
+                .param("prior", "f".repeat(64)).param("id", original).update();
+        assertTrue(ledger.resolve(original));
+        var late = normalizedEvent("bank", row, now());
+        assertEquals(IncidentIntake.Result.HISTORICAL, accept(FailureEvent.decode(NORMALIZED, "bank",
+                FailureEvent.JSON.writeValueAsBytes(late))));
+        assertEquals(4, count("incident"));
+        assertEquals(1L, db.sql("SELECT late_count FROM incident WHERE incident_id=:id")
+                .param("id", original).query(Long.class).single());
+
+        activate("bank", 1, "r2", B);
+        var retired = normalizedEvent("bank", row.repeat(3), now());
+        assertEquals(IncidentIntake.Result.HISTORICAL, accept(FailureEvent.decode(NORMALIZED, "bank",
+                FailureEvent.JSON.writeValueAsBytes(retired))));
+        assertEquals(4, count("incident"));
+        assertEquals(4, count("diagnosis_job"));
+
+        var legacy = normalizedEvent("legacy", row, now());
+        assertEquals(IncidentIntake.Result.ACCEPTED, accept(FailureEvent.decode("legacy",
+                FailureEvent.JSON.writeValueAsBytes(legacy.stored()))));
+        assertEquals(IncidentIntake.Result.DUPLICATE, accept(FailureEvent.decode(NORMALIZED, "legacy",
+                FailureEvent.JSON.writeValueAsBytes(legacy))));
+        var legacyConflict = new NormalizedFailure(2, legacy.stored(), columnChange.normalization());
+        assertEquals(FailureEvent.Rejection.IDENTITY_CONFLICT, assertThrows(FailureEvent.Rejected.class,
+                () -> accept(FailureEvent.decode(NORMALIZED, "legacy", FailureEvent.JSON.writeValueAsBytes(legacyConflict)))).reason);
+        var legacyDifferent = normalizedEvent("legacy", row.repeat(2), now());
+        assertEquals(IncidentIntake.Result.ACCEPTED, accept(FailureEvent.decode(NORMALIZED, "legacy",
+                FailureEvent.JSON.writeValueAsBytes(legacyDifferent))));
+        assertEquals(2L, db.sql("SELECT count(*) FROM incident WHERE bank_id='legacy' AND fingerprint_version=1")
+                .query(Long.class).single());
+    }
+
+    private ConfigurableApplicationContext normalizedApp(String group) {
+        return new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.NONE)
+                .run("--incident.kafka.enabled=true", "--incident.kafka.normalized-failures=true",
+                        "--incident.kafka.group=" + group, "--logging.level.org.apache.kafka=WARN");
+    }
+
+    private static NormalizedFailure normalizedEvent(String bank, String rows, Instant time) {
+        var id = UUID.randomUUID();
+        String html = "<body><table id=\"transactionsTable\"><tbody>" + rows + "</tbody></table></body>";
+        var stored = new Stored(1, "failure-stored/" + id + "/0", new RunIdentity(id, bank, "v1", "r1", A), 0,
+                time.toString(), BankOperation.GET_TRANSACTIONS, PageRole.TRANSACTIONS, Outcome.FAILURE,
+                FailureEvent.digest(("ngwi-html-structure-v1\n" + html).getBytes(StandardCharsets.US_ASCII)),
+                FailureEvent.digest(html.getBytes(StandardCharsets.US_ASCII)), html.length());
+        return new NormalizedFailure(2, stored, DomNormalization.normalize(html, PageRole.TRANSACTIONS,
+                new DomNormalization.Policy("table", "transactionsTable", "tbody", "tr", "transaction-row", "td")));
+    }
+
     @Test void duplicateKafkaRequestsAndConcurrentWorkersProduceOneFencedResult() throws Exception {
         try (var snapshots = activatedEvidence()) {
             groupAtEnd(snapshots.group);
@@ -435,6 +546,7 @@ class IncidentIT {
                 }
                 await(() -> "STRUCTURE_CHANGED".equals(finding(job)) && diagnosisValue(job, "notified_at IS NOT NULL").equals("true"));
                 assertEquals("1", diagnosisValue(job, "fence"));
+                assertEquals("3", diagnosisValue(job, "result->>'ruleVersion'"));
                 assertEquals(1, snapshots.lookups.get());
                 assertEquals(1, snapshots.baselineReads.get());
                 assertEquals(1, count("diagnosis_job"));

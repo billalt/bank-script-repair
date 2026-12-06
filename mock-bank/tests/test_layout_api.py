@@ -215,3 +215,37 @@ def test_in_flight_page_keeps_its_layout_during_switch(
     assert previous.status_code == 200
     assert 'id="accountsList"' in previous.text
     assert 'id="account-cards"' not in previous.text
+
+
+@pytest.mark.parametrize(("mode", "account_count", "transactions", "first_transaction"), [
+    ("default", 2, 5, "TX-001"),
+    ("single", 1, 1, "TX-001"),
+    ("expanded", 3, 6, "TX-011"),
+    ("reordered", 2, 5, "TX-005"),
+    ("empty", 0, 0, None),
+])
+def test_select_synthetic_data_without_changing_layout(
+    client: TestClient, mode: str, account_count: int, transactions: int, first_transaction: str | None,
+) -> None:
+    from xml.etree.ElementTree import fromstring
+
+    changed = client.put("/admin/data", json={"mode": mode})
+    assert changed.status_code == 200
+    assert changed.json() == {"mode": mode}
+    assert changed.headers["cache-control"] == "no-store"
+    assert client.get(ADMIN_PATH).json() == {"version": "v1"}
+    assert client.post("/login", data=CREDENTIALS).status_code == 303
+    page = fromstring(client.get("/accounts").text)
+    portfolio = page.find(".//ul[@id='accountsList']")
+    assert portfolio is not None
+    assert len(portfolio.findall("./li[@class='account-item']")) == account_count
+    history = client.get("/accounts/acc-001/transactions")
+    if mode == "empty":
+        assert portfolio.get("data-empty-portfolio") == "true"
+        assert page.findtext(".//strong[@id='totalBalance']") == "0.00 USD"
+        assert history.status_code == 404
+    else:
+        rows = fromstring(history.text).findall(".//tr[@class='transaction-row']")
+        assert len(rows) == transactions
+        assert rows[0].findtext("./td[@class='transaction-id']") == first_transaction
+    assert client.put("/admin/data", json={"mode": "arbitrary"}).status_code == 422

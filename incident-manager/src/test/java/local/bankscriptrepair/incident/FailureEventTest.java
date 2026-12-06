@@ -9,7 +9,9 @@ import org.junit.jupiter.api.Test;
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
+import local.bankscriptrepair.hintsdk.DomNormalization;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot.RunIdentity;
+import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.Stored;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -55,6 +57,21 @@ class FailureEventTest {
         var tooLarge = assertThrows(FailureEvent.Rejected.class,
                 () -> FailureEvent.decode("bank", new byte[FailureEvent.MAX_EVENT_BYTES + 1]));
         assertEquals(FailureEvent.Rejection.EVENT_TOO_LARGE, tooLarge.reason);
+    }
+
+    @Test void v2PreservesTheV1CoreAndRejectsMalformedOrCrossTopicEnrichment() {
+        var legacy = decoded("bank", "r1", A, A, UUID.randomUUID(), Instant.EPOCH);
+        var hint = new DomNormalization.Result(1, DomNormalization.Status.UNSUPPORTED, null);
+        String valid = FailureEvent.JSON.writeValueAsString(new SnapshotKafkaEvents.NormalizedFailure(2, legacy.value(), hint));
+        String topic = SnapshotKafkaEvents.FAILURE_STORED_V2;
+        assertEquals(legacy.coreDigest(), FailureEvent.decode(topic, "bank", valid.getBytes(StandardCharsets.UTF_8)).coreDigest());
+        assertThrows(FailureEvent.Rejected.class, () -> FailureEvent.decode("bank", valid.getBytes(StandardCharsets.UTF_8)));
+        for (String invalid : new String[] {valid.replace("\"version\":1", "\"version\":2"),
+                valid.replace("\"sha256\":null", "\"sha256\":\"" + A + "\""),
+                valid.replace("\"status\":\"UNSUPPORTED\"", "\"status\":\"KNOWN\"").replace("\"sha256\":null", "\"sha256\":\"" + A + "\"")}) {
+            assertThrows(FailureEvent.Rejected.class,
+                    () -> FailureEvent.decode(topic, "bank", invalid.getBytes(StandardCharsets.UTF_8)));
+        }
     }
 
     static FailureEvent decoded(String bank, String revision, String digest, String structural, UUID run, Instant time) {

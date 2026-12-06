@@ -13,6 +13,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
+import local.bankscriptrepair.hintsdk.DomNormalization;
 import local.bankscriptrepair.hintsdk.HtmlSnapshotCollector;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.Stored;
@@ -23,7 +24,7 @@ import tools.jackson.databind.MapperFeature;
 import tools.jackson.databind.cfg.EnumFeature;
 import tools.jackson.databind.json.JsonMapper;
 
-record FailureEvent(Stored value, Instant observed, String coreDigest, String fingerprint) {
+record FailureEvent(Stored value, Instant observed, String coreDigest, String fingerprint, DomNormalization.Result normalization) {
     static final int MAX_EVENT_BYTES = 8192;
     static final Duration REPLAY_WINDOW = Duration.ofDays(30);
     static final Pattern SHA256 = Pattern.compile("[a-f0-9]{64}");
@@ -49,12 +50,26 @@ record FailureEvent(Stored value, Instant observed, String coreDigest, String fi
     }
 
     static FailureEvent decode(String key, byte[] payload) {
-        if (payload == null) throw invalid();
+        return decode(SnapshotKafkaEvents.FAILURE_STORED, key, payload);
+    }
+
+    static FailureEvent decode(String topic, String key, byte[] payload) {
+        if (!supportedTopic(topic) || payload == null) throw invalid();
         if (payload.length > MAX_EVENT_BYTES) throw new Rejected(Rejection.EVENT_TOO_LARGE);
         try {
             var tree = JSON.readTree(utf8(payload));
             if (tree == null || !tree.isObject()) throw invalid();
-            var event = JSON.treeToValue(tree, Stored.class);
+            Stored event;
+            DomNormalization.Result normalization = null;
+            if (topic.equals(SnapshotKafkaEvents.FAILURE_STORED_V2)) {
+                var v2 = JSON.treeToValue(tree, SnapshotKafkaEvents.NormalizedFailure.class);
+                if (v2.schemaVersion() != 2 || v2.normalization() == null) throw invalid();
+                event = v2.stored();
+                normalization = v2.normalization();
+                tree = tree.path("stored");
+            } else {
+                event = JSON.treeToValue(tree, Stored.class);
+            }
             if (event == null || event.schemaVersion() != 1 || event.outcome() != Outcome.FAILURE || event.run() == null
                     || !event.run().bankId().equals(key) || event.observationNo() == null
                     || !event.run().runId().toString().equals(tree.path("run").path("runId").asText())
@@ -64,6 +79,8 @@ record FailureEvent(Stored value, Instant observed, String coreDigest, String fi
                     || event.observedAt() == null || !hash(event.structuralSha256()) || !hash(event.contentSha256())
                     || event.byteLength() == null || event.byteLength() < 1
                     || event.byteLength() > HtmlSnapshotCollector.MAX_STORED_HTML_BYTES) throw invalid();
+            if (normalization != null && normalization.status() == DomNormalization.Status.KNOWN
+                    && event.pageRole().name().equals("LOGIN_FORM")) throw invalid();
             var observed = Instant.parse(event.observedAt());
             if (observed.isBefore(Instant.EPOCH) || observed.isAfter(Instant.parse("9999-12-31T23:59:59.999999999Z"))) {
                 throw invalid();
@@ -74,10 +91,28 @@ record FailureEvent(Stored value, Instant observed, String coreDigest, String fi
             var core = digest("incident-event-core-v1", event.eventId(), run.bankId(), run.scriptVersion(),
                     run.artifactRevision(), run.artifactDigest(), event.operation().name(), event.pageRole().name(),
                     observed.toString(), event.structuralSha256(), event.contentSha256(), event.byteLength().toString());
-            return new FailureEvent(event, observed, core, fingerprint);
+            return new FailureEvent(event, observed, core, fingerprint, normalization);
         } catch (JacksonException | CharacterCodingException | DateTimeParseException error) {
             throw invalid();
         }
+    }
+
+    static boolean supportedTopic(String topic) {
+        return SnapshotKafkaEvents.FAILURE_STORED.equals(topic) || SnapshotKafkaEvents.FAILURE_STORED_V2.equals(topic);
+    }
+
+    String fingerprint(int policy) {
+        if (policy == 1) return fingerprint;
+        // The wire contract has no trusted cause. A structural comparison cannot establish failure identity.
+        var run = value.run();
+        return digest("incident-fingerprint-v2", run.bankId(), run.scriptVersion(), run.artifactDigest(),
+                value.operation().name(), value.pageRole().name(), "exact", value.structuralSha256());
+    }
+
+    String normalizationDigest() {
+        if (normalization == null) return null;
+        return digest(Integer.toString(normalization.version()), normalization.status().name(),
+                normalization.sha256() == null ? "" : normalization.sha256());
     }
 
     private static boolean validRole(Stored event) {

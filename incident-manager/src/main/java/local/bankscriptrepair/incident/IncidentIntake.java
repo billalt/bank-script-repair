@@ -38,20 +38,31 @@ class IncidentIntake {
         event.checkReplayWindow(now.toInstant());
         var observed = OffsetDateTime.ofInstant(event.observed(), now.getOffset());
         var expires = (observed.isAfter(now) ? observed : now).plusDays(31);
+        String normalization = event.normalizationDigest();
         int inserted = jdbc.sql("""
                 INSERT INTO incident_inbox(event_id, run_id, observation_no, core_digest,
-                    source_topic, source_partition, source_offset, expires_at, disposition)
-                VALUES (:event, :run, :no, :core, :topic, :partition, :offset, :expires, 'HISTORICAL')
+                    source_topic, source_partition, source_offset, expires_at, disposition, normalization_digest)
+                VALUES (:event, :run, :no, :core, :topic, :partition, :offset, :expires, 'HISTORICAL', :normalization)
                 ON CONFLICT DO NOTHING
                 """).param("event", event.value().eventId()).param("run", event.runId()).param("no", event.number())
                 .param("core", event.coreDigest()).param("topic", source.topic()).param("partition", source.partition())
-                .param("offset", source.offset()).param("expires", expires).update();
+                .param("offset", source.offset()).param("expires", expires).param("normalization", normalization).update();
         if (inserted == 0) {
+            if (normalization != null) {
+                // A V1-first replay can pin the accepted V2 metadata without reclassifying the observation.
+                jdbc.sql("""
+                        UPDATE incident_inbox SET normalization_digest=:normalization WHERE event_id=:event
+                        AND run_id=:run AND observation_no=:no AND core_digest=:core AND normalization_digest IS NULL
+                        """).param("normalization", normalization).param("event", event.value().eventId())
+                        .param("run", event.runId()).param("no", event.number()).param("core", event.coreDigest()).update();
+            }
             boolean identical = jdbc.sql("""
                     SELECT EXISTS(SELECT 1 FROM incident_inbox WHERE event_id=:event
-                        AND run_id=:run AND observation_no=:no AND core_digest=:core)
+                        AND run_id=:run AND observation_no=:no AND core_digest=:core
+                        AND (normalization_digest IS NULL OR CAST(:normalization AS varchar) IS NULL
+                            OR normalization_digest=:normalization))
                     """).param("event", event.value().eventId()).param("run", event.runId()).param("no", event.number())
-                    .param("core", event.coreDigest()).query(Boolean.class).single();
+                    .param("core", event.coreDigest()).param("normalization", normalization).query(Boolean.class).single();
             if (!identical) throw new Rejected(Rejection.IDENTITY_CONFLICT);
             return Result.DUPLICATE;
         }
@@ -65,12 +76,20 @@ class IncidentIntake {
         if (!artifact.equals(active.artifact())) return historical(slot, artifact);
         if (!active.v1Eligible() || event.observed().isBefore(active.activatedAt().toInstant())) return Result.HISTORICAL;
 
+        int policy = active.fingerprintPolicy();
+        // A policy-2 activation requires the V2 stream, including its explicit unknown results.
+        if (policy == 2 && event.normalization() == null) throw new TransitionPending();
         var key = new HashMap<String, Object>(slot.params());
         key.put("epoch", registration.epoch());
-        key.put("fingerprint", event.fingerprint());
+        key.put("fingerprint", event.fingerprint(policy));
+        key.put("policy", policy);
+        key.put("exact_shape", event.value().structuralSha256());
         var existing = jdbc.sql("""
                 SELECT incident_id, state FROM incident WHERE bank_id=:bank AND script_version=:version
-                    AND epoch=:epoch AND fingerprint_version=1 AND fingerprint=:fingerprint
+                    AND epoch=:epoch AND fingerprint_version=:policy
+                    AND (fingerprint=:fingerprint OR (:policy=2 AND structural_sha256=:exact_shape))
+                ORDER BY (fingerprint=:fingerprint) DESC, incident_id
+                LIMIT 1
                 """).params(key).query((row, n) -> new Incident(row.getObject("incident_id", UUID.class),
                 row.getString("state"))).optional();
         if (existing.isPresent() && !eligible(existing.get().state())) {
@@ -117,11 +136,12 @@ class IncidentIntake {
         jdbc.sql("""
                 INSERT INTO incident(incident_id, bank_id, script_version, epoch, fingerprint_version, fingerprint,
                     operation, page_role, structural_sha256, state, failure_count,
-                    first_second, first_nano, last_second, last_nano, anchor_run_id, anchor_observation_no)
-                VALUES (:id, :bank, :version, :epoch, 1, :fingerprint, :operation, :role, :hash, 'OPEN', 1,
-                    :second, :nano, :second, :nano, :run, :no)
+                    first_second, first_nano, last_second, last_nano, anchor_run_id, anchor_observation_no, normalized_sha256)
+                VALUES (:id, :bank, :version, :epoch, :policy, :fingerprint, :operation, :role, :hash, 'OPEN', 1,
+                    :second, :nano, :second, :nano, :run, :no, :normalized)
                 """).params(key).param("id", id).param("operation", event.value().operation().name())
                 .param("role", event.value().pageRole().name()).param("hash", event.value().structuralSha256())
+                .param("normalized", event.normalization() == null ? null : event.normalization().sha256())
                 .param("second", event.observed().getEpochSecond()).param("nano", event.observed().getNano())
                 .param("run", event.runId()).param("no", event.number()).update();
     }

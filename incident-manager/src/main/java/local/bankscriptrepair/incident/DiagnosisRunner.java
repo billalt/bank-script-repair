@@ -79,7 +79,13 @@ final class DiagnosisRunner implements SmartLifecycle {
             return;
         }
         try {
-            evidence.verify(context.failure());
+            var failureShape = evidence.verify(context.failure());
+            if (context.normalizedFailureSha256() != null
+                    && failureShape.sha256() != null
+                    && !context.normalizedFailureSha256().equals(failureShape.sha256())) {
+                ownership.finishReadOnly(owner, DiagnosisFinding.NORMALIZATION_UNKNOWN, false);
+                return;
+            }
             if (context.baselineAbsent()) {
                 ownership.finishReadOnly(owner, DiagnosisFinding.NO_BASELINE, false);
                 return;
@@ -102,9 +108,8 @@ final class DiagnosisRunner implements SmartLifecycle {
                 ownership.finishReadOnly(owner, DiagnosisFinding.EVIDENCE_CORRUPT, false);
                 return;
             }
-            evidence.verify(baseline);
-            var finding = baseline.structuralSha256().equals(context.failure().structuralSha256())
-                    ? DiagnosisFinding.STRUCTURE_UNCHANGED : DiagnosisFinding.STRUCTURE_CHANGED;
+            var baselineShape = evidence.verify(baseline);
+            var finding = DiagnosisFinding.compare(context.failure(), failureShape, baseline, baselineShape);
             ownership.finishReadOnly(owner, finding, false);
         } catch (EvidenceFailure error) {
             var finding = switch (error.fault) {

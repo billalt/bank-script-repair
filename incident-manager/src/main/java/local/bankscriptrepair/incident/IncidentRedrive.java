@@ -88,19 +88,19 @@ final class IncidentRedrive {
             throws Exception {
         var dlq = readExact(reader, new TopicPartition(IncidentPublishing.DLQ, partition), offset);
         var reference = reference(dlq);
-        var source = readExact(reader, new TopicPartition(IncidentConsumer.SOURCE, reference.sourcePartition()),
+        var source = readExact(reader, new TopicPartition(reference.sourceTopic(), reference.sourcePartition()),
                 reference.sourceOffset());
         if (source.value() == null || !reference.payloadSha256().equals(FailureEvent.digest(source.value()))) {
             throw new InvalidReference();
         }
         FailureEvent event;
         try {
-            event = FailureEvent.decode(source.key(), source.value());
+            event = FailureEvent.decode(source.topic(), source.key(), source.value());
             event.checkReplayWindow(Instant.now());
         } catch (FailureEvent.Rejected error) {
             throw new InvalidReference();
         }
-        writer.send(new ProducerRecord<>(IncidentConsumer.SOURCE, source.key(), source.value())).get(11, TimeUnit.SECONDS);
+        writer.send(new ProducerRecord<>(source.topic(), source.key(), source.value())).get(11, TimeUnit.SECONDS);
         return event.value().eventId();
     }
 
@@ -108,7 +108,7 @@ final class IncidentRedrive {
         if (dlq.value() == null || dlq.value().length > FailureEvent.MAX_EVENT_BYTES) throw new InvalidReference();
         try {
             var value = FailureEvent.JSON.readValue(FailureEvent.utf8(dlq.value()), IncidentConsumer.RejectionRecord.class);
-            if (value == null || value.schemaVersion() != 1 || !IncidentConsumer.SOURCE.equals(value.sourceTopic())
+            if (value == null || value.schemaVersion() != 1 || !FailureEvent.supportedTopic(value.sourceTopic())
                     || value.sourcePartition() == null || value.sourcePartition() < 0
                     || value.sourceOffset() == null || value.sourceOffset() < 0
                     || !FailureEvent.hash(value.payloadSha256()) || value.reason() == null

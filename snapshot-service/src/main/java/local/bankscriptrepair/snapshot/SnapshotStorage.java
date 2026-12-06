@@ -4,8 +4,11 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
+import local.bankscriptrepair.hintsdk.DomNormalizationPolicies;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 
@@ -14,11 +17,17 @@ final class SnapshotStorage {
     private final SnapshotRepository repository;
     private final SnapshotObjects objects;
     private final SnapshotSettings settings;
+    private final boolean publishNormalizedFailures;
+    private final DomNormalizationPolicies normalizationPolicies;
 
-    SnapshotStorage(SnapshotRepository repository, SnapshotObjects objects, SnapshotSettings settings) {
+    SnapshotStorage(SnapshotRepository repository, SnapshotObjects objects, SnapshotSettings settings,
+                    @Value("${snapshot.kafka.normalized-failures:false}") boolean publishNormalizedFailures,
+                    @Value("${dom.normalization.policy-file:}") String policyFile) {
         this.repository = repository;
         this.objects = objects;
         this.settings = settings;
+        this.publishNormalizedFailures = publishNormalizedFailures;
+        this.normalizationPolicies = DomNormalizationPolicies.load(policyFile);
     }
 
     SnapshotObservation ingest(HtmlSnapshot snapshot, int observationNo, boolean enqueueEvents) {
@@ -30,7 +39,9 @@ final class SnapshotStorage {
             throw SnapshotFailure.conflict();
         }
         objects.putVerified(row, html);
-        repository.insert(row, enqueueEvents);
+        var normalization = enqueueEvents && publishNormalizedFailures && snapshot.outcome() == Outcome.FAILURE
+                ? normalizationPolicies.normalize(snapshot.sanitizedHtml(), snapshot.run(), snapshot.pageRole()) : null;
+        repository.insert(row, enqueueEvents, normalization);
         return row;
     }
 

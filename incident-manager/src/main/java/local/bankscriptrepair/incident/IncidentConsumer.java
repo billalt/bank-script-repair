@@ -44,17 +44,20 @@ final class IncidentConsumer implements SmartLifecycle, HealthIndicator {
     private final IncidentIntake intake;
     private final IncidentPublishing publishing;
     private final String group;
+    private final String source;
     private volatile Consumer<String, byte[]> consumer;
     private volatile boolean running;
     private volatile boolean joined;
     private Thread worker;
 
     IncidentConsumer(ConsumerFactory<String, byte[]> factory, IncidentIntake intake, IncidentPublishing publishing,
-                     @Value("${incident.kafka.group:ngwi-incident-manager-v1}") String group) {
+                     @Value("${incident.kafka.group:ngwi-incident-manager-v1}") String group,
+                     @Value("${incident.kafka.normalized-failures:false}") boolean normalized) {
         this.factory = factory;
         this.intake = intake;
         this.publishing = publishing;
         this.group = group;
+        this.source = normalized ? SnapshotKafkaEvents.FAILURE_STORED_V2 : SOURCE;
     }
 
     @Override public synchronized void start() {
@@ -129,7 +132,7 @@ final class IncidentConsumer implements SmartLifecycle, HealthIndicator {
 
     private void consume(Consumer<String, byte[]> client) throws InterruptedException {
         var retries = new HashMap<TopicPartition, Long>();
-        client.subscribe(List.of(SOURCE), new ConsumerRebalanceListener() {
+        client.subscribe(List.of(source), new ConsumerRebalanceListener() {
             @Override public void onPartitionsAssigned(Collection<TopicPartition> assigned) {
                 if (!assigned.isEmpty()) {
                     var committed = client.committed(new HashSet<>(assigned), OFFSET_TIMEOUT);
@@ -174,7 +177,7 @@ final class IncidentConsumer implements SmartLifecycle, HealthIndicator {
     private boolean handled(ConsumerRecord<String, byte[]> record) throws InterruptedException {
         try {
             try {
-                var event = FailureEvent.decode(record.key(), record.value());
+                var event = FailureEvent.decode(record.topic(), record.key(), record.value());
                 intake.accept(event, new IncidentIntake.Source(record.topic(), record.partition(), record.offset()));
             } catch (Rejected rejected) {
                 var rejection = RejectionRecord.from(record, rejected.reason);

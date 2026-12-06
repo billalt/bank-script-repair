@@ -6,6 +6,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
@@ -14,7 +15,11 @@ import org.springframework.transaction.annotation.Transactional;
 class ActivationLedger {
     private final JdbcClient jdbc;
 
-    ActivationLedger(JdbcClient jdbc) {
+    private final int fingerprintPolicy;
+
+    ActivationLedger(JdbcClient jdbc, @Value("${incident.activation.fingerprint-policy:1}") int fingerprintPolicy) {
+        if (fingerprintPolicy != 1 && fingerprintPolicy != 2) throw new IllegalArgumentException("Invalid fingerprint policy");
+        this.fingerprintPolicy = fingerprintPolicy;
         this.jdbc = jdbc;
     }
 
@@ -43,7 +48,7 @@ class ActivationLedger {
     }
 
     record Registration(long epoch, String state, UUID pending) {}
-    record Activation(Artifact artifact, OffsetDateTime activatedAt, boolean v1Eligible) {}
+    record Activation(Artifact artifact, OffsetDateTime activatedAt, boolean v1Eligible, int fingerprintPolicy) {}
     private record Change(Slot slot, long epoch, Artifact target, boolean confirmed, boolean cancelled) {}
     private record IncidentLocation(Slot slot, long epoch) {}
 
@@ -57,11 +62,11 @@ class ActivationLedger {
 
     Optional<Activation> activation(Slot slot, long epoch) {
         return jdbc.sql("""
-                SELECT artifact_revision, artifact_digest, activated_at, v1_eligible
+                SELECT artifact_revision, artifact_digest, activated_at, v1_eligible, fingerprint_version
                 FROM script_activation WHERE bank_id=:bank AND script_version=:version AND epoch=:epoch
                 """).params(slot.params()).param("epoch", epoch).query((row, n) -> new Activation(
                 new Artifact(row.getString("artifact_revision"), row.getString("artifact_digest")),
-                row.getObject("activated_at", OffsetDateTime.class), row.getBoolean("v1_eligible"))).optional();
+                row.getObject("activated_at", OffsetDateTime.class), row.getBoolean("v1_eligible"), row.getInt("fingerprint_version"))).optional();
     }
 
     boolean known(Slot slot, Artifact artifact) {
@@ -121,10 +126,10 @@ class ActivationLedger {
                     """).params(slot.params()).param("digest", effective.digest()).query(Boolean.class).single();
             jdbc.sql("""
                     INSERT INTO script_activation(bank_id, script_version, epoch, artifact_digest,
-                        artifact_revision, activated_at, v1_eligible)
-                    VALUES (:bank, :version, :epoch, :digest, :revision, :now, :eligible)
+                        artifact_revision, activated_at, v1_eligible, fingerprint_version)
+                    VALUES (:bank, :version, :epoch, :digest, :revision, :now, :eligible, :policy)
                     """).params(slot.params()).param("epoch", epoch).param("digest", effective.digest())
-                    .param("revision", effective.revision()).param("now", now).param("eligible", !reused).update();
+                    .param("revision", effective.revision()).param("now", now).param("eligible", !reused).param("policy", fingerprintPolicy).update();
         }
         finish(slot, epoch, effective.retiring() ? "RETIRED" : "ACTIVE");
         jdbc.sql("""

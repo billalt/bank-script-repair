@@ -84,7 +84,9 @@ final class MockBankV1AccountsExtractor {
                 list -> list.locator(V1Selectors.ACCOUNT_LIST_ROW).all());
         int rowCount = reader.read(accountList, V1Selectors.ACCOUNTS_LIST,
                 list -> list.locator(V1Selectors.ACCOUNTS_LIST_CHILD).count());
-        if (rows.isEmpty() || rows.size() != rowCount) {
+        if (rows.size() != rowCount || (rows.isEmpty() && !reader.read(accountList, V1Selectors.ACCOUNTS_LIST,
+                list -> "true".equals(list.getAttribute("data-empty-portfolio",
+                        new Locator.GetAttributeOptions().setTimeout(reader.selectorTimeout())))))) {
             throw reader.failure(FailureReason.SELECTOR_MISMATCH, V1Selectors.ACCOUNT_ITEM);
         }
         List<Account> accounts = new ArrayList<>(rows.size());

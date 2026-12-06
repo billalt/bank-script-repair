@@ -28,6 +28,8 @@ import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot;
+import local.bankscriptrepair.hintsdk.DomNormalization;
+import local.bankscriptrepair.hintsdk.DomNormalizationPolicies;
 import tools.jackson.core.JacksonException;
 
 @Component
@@ -39,9 +41,11 @@ final class SnapshotEvidenceClient implements AutoCloseable {
     private final URI base;
     private final String token;
     private final HttpClient http;
+    private final DomNormalizationPolicies normalizationPolicies;
 
     SnapshotEvidenceClient(@Value("${incident.diagnosis.snapshot-url}") URI base,
-                           @Value("${incident.diagnosis.read-token}") String token) {
+                           @Value("${incident.diagnosis.read-token}") String token,
+                           @Value("${dom.normalization.policy-file:}") String policyFile) {
         if (!"127.0.0.1".equals(base.getHost()) || !("http".equals(base.getScheme()) || "https".equals(base.getScheme()))
                 || base.getPort() < 1 || base.getPort() > 65535 || base.getRawUserInfo() != null
                 || base.getRawQuery() != null || base.getRawFragment() != null
@@ -51,6 +55,7 @@ final class SnapshotEvidenceClient implements AutoCloseable {
         }
         this.base = base;
         this.token = token;
+        this.normalizationPolicies = DomNormalizationPolicies.load(policyFile);
         http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1))
                 .proxy(ProxySelector.of(null)).followRedirects(HttpClient.Redirect.NEVER).build();
     }
@@ -67,7 +72,7 @@ final class SnapshotEvidenceClient implements AutoCloseable {
         return Optional.of(selected);
     }
 
-    void verify(EvidenceReference pinned) throws InterruptedException {
+    DomNormalization.Result verify(EvidenceReference pinned) throws InterruptedException {
         String path = "/" + pinned.run().runId() + "/" + pinned.observationNo();
         var actual = metadata(request(path, MAX_METADATA).orElseThrow(() -> new EvidenceFailure(Fault.MISSING)));
         if (!actual.equals(pinned)) throw new EvidenceFailure(Fault.CORRUPT);
@@ -82,6 +87,7 @@ final class SnapshotEvidenceClient implements AutoCloseable {
             domain[STRUCTURAL_DOMAIN.length + i] = html[i];
         }
         if (!FailureEvent.digest(domain).equals(pinned.structuralSha256())) throw new EvidenceFailure(Fault.CORRUPT);
+        return normalizationPolicies.normalize(new String(html, StandardCharsets.US_ASCII), pinned.run(), pinned.pageRole());
     }
 
     private Optional<byte[]> request(String path, int limit) throws InterruptedException {

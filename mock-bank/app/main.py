@@ -1,6 +1,7 @@
 import os
 import re
 from collections.abc import Callable, Coroutine
+from decimal import Decimal
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated, Any
@@ -14,9 +15,9 @@ from fastapi.templating import Jinja2Templates
 from itsdangerous import BadData, URLSafeTimedSerializer
 from pydantic import BaseModel, ConfigDict
 
-from app.account_data import ACCOUNTS, CURRENCY, TOTAL_BALANCE
+from app.account_data import CURRENCY
+from app.data_variations import FixtureMode, accounts_for, transactions_for
 from app.layout_manager import LayoutManager, LayoutVersion
-from app.transaction_data import transactions_for_account
 
 DEMO_USERNAME = "demo_user"
 DEMO_PASSWORD = "demo_password"
@@ -82,6 +83,18 @@ async def get_layout(request: Request) -> dict[str, LayoutVersion]:
 @admin.put("/layout")
 async def set_layout(request: Request, layout: LayoutRequest) -> dict[str, LayoutVersion]:
     return {"version": request.app.state.layout_manager.set_version(layout.version)}
+
+
+class FixtureRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: FixtureMode
+
+
+@admin.put("/data")
+async def set_fixture_data(request: Request, settings: FixtureRequest) -> dict[str, FixtureMode]:
+    request.app.state.fixture_mode = settings.mode
+    return {"mode": settings.mode}
 
 
 def render_page(
@@ -170,11 +183,9 @@ async def accounts(request: Request) -> Response:
     if not has_valid_session(request):
         return RedirectResponse("/login", status_code=303)
 
-    return render_page(
-        request,
-        "accounts",
-        {"accounts": ACCOUNTS, "total_balance": TOTAL_BALANCE, "currency": CURRENCY},
-    )
+    active_accounts = accounts_for(request.app.state.fixture_mode)
+    total = sum((account.balance for account in active_accounts), Decimal("0.00"))
+    return render_page(request, "accounts", {"accounts": active_accounts, "total_balance": total, "currency": CURRENCY})
 
 
 @pages.get("/accounts/{account_id}/transactions", response_class=HTMLResponse)
@@ -182,20 +193,22 @@ async def transactions(request: Request, account_id: str) -> Response:
     if not has_valid_session(request):
         return RedirectResponse("/login", status_code=303)
 
-    account = next((account for account in ACCOUNTS if account.account_id == account_id), None)
+    mode = request.app.state.fixture_mode
+    account = next((account for account in accounts_for(mode) if account.account_id == account_id), None)
     if account is None:
         raise HTTPException(status_code=404, detail="Account not found")
 
     return render_page(
         request,
         "transactions",
-        {"account": account, "transactions": transactions_for_account(account_id)},
+        {"account": account, "transactions": transactions_for(mode, account_id)},
     )
 
 
 def create_app() -> FastAPI:
     application = FastAPI(openapi_url=None)
     application.state.layout_manager = LayoutManager()
+    application.state.fixture_mode = "default"
     application.include_router(pages)
     application.include_router(admin)
     return application

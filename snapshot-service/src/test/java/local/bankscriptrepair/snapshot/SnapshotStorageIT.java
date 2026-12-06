@@ -154,7 +154,7 @@ class SnapshotStorageIT {
     private void enqueueFailure(RunIdentity run) {
         var snapshot = new SnapshotObservation(run, 0, TIME, BankOperation.LOGIN, PageRole.LOGIN_FORM,
                 Outcome.FAILURE, "a".repeat(64), "b".repeat(64), 20);
-        app.getBean(SnapshotRepository.class).insert(snapshot, true);
+        app.getBean(SnapshotRepository.class).insert(snapshot, true, null);
     }
 
     @Test void concurrentRetriesAndDistinctObservationsDeduplicateHtml() throws Exception {

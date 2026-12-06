@@ -1,6 +1,7 @@
 package local.bankscriptrepair.snapshot;
 
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
+import local.bankscriptrepair.hintsdk.DomNormalization;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -50,7 +51,7 @@ class SnapshotRepository {
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public void insert(SnapshotObservation observation, boolean enqueueEvents) {
+    public void insert(SnapshotObservation observation, boolean enqueueEvents, DomNormalization.Result normalization) {
         jdbc.sql("SET LOCAL synchronous_commit = on").update();
         var run = observation.run();
         int inserted = jdbc.sql("""
@@ -78,14 +79,22 @@ class SnapshotRepository {
                     observation.observationNo(), observation.observedAt().toString(), observation.operation(),
                     observation.pageRole(), observation.outcome(), observation.structuralSha256(),
                     observation.contentSha256(), observation.byteLength());
-            jdbc.sql("""
+            enqueue(event.eventId(), event.topic(), run, observation.observationNo(), event);
+            if (normalization != null) {
+                enqueue(event.eventId() + "/v2", SnapshotKafkaEvents.FAILURE_STORED_V2, run, observation.observationNo(),
+                        new SnapshotKafkaEvents.NormalizedFailure(2, event, normalization));
+            }
+        }
+    }
+
+    private void enqueue(String outboxId, String topic, RunIdentity run, int number, Object payload) {
+        jdbc.sql("""
                 INSERT INTO snapshot_outbox (event_id, topic, bank_id, run_id, observation_no, payload)
                 VALUES (:id, :topic, :bank, :run, :no, CAST(:payload AS jsonb))
                 ON CONFLICT (event_id) DO NOTHING
-                """).param("id", event.eventId()).param("topic", event.topic()).param("bank", run.bankId())
-                    .param("run", run.runId()).param("no", observation.observationNo())
-                    .param("payload", SnapshotIngestion.JSON.writeValueAsString(event)).update();
-        }
+                """).param("id", outboxId).param("topic", topic).param("bank", run.bankId())
+                .param("run", run.runId()).param("no", number)
+                .param("payload", SnapshotIngestion.JSON.writeValueAsString(payload)).update();
     }
 
     Set<String> referenced(Collection<String> digests) {

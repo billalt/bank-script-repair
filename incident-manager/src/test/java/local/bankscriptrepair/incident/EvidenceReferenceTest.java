@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
+import local.bankscriptrepair.hintsdk.DomNormalization;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot.RunIdentity;
 
 import static local.bankscriptrepair.incident.FailureEventTest.A;
@@ -44,6 +45,21 @@ class EvidenceReferenceTest {
             assertEquals(SnapshotEvidenceClient.Fault.CORRUPT, assertThrows(SnapshotEvidenceClient.EvidenceFailure.class,
                     () -> SnapshotEvidenceClient.metadata(invalid.getBytes(StandardCharsets.UTF_8))).fault);
         }
+    }
+
+    @Test void diagnosisDistinguishesCardinalityChangesFromStructuralChangesAndUnknowns() {
+        var failure = ref("bank", "v1", A, BankOperation.GET_ACCOUNTS, PageRole.ACCOUNTS, Outcome.FAILURE, observed);
+        var baseline = new EvidenceReference(failure.run(), 0, failure.observedSecond() - 1, 0, failure.operation(),
+                failure.pageRole(), Outcome.SUCCESS, B, A, 64);
+        var shape = new DomNormalization.Result(1, DomNormalization.Status.KNOWN, A);
+        var distinct = new DomNormalization.Result(1, DomNormalization.Status.KNOWN, B);
+        var ambiguous = new DomNormalization.Result(1, DomNormalization.Status.AMBIGUOUS, null);
+        var renamed = new DomNormalization.Result(1, DomNormalization.Status.ANCHOR_MISSING, null);
+        assertEquals(DiagnosisFinding.DATA_VARIATION_ONLY, DiagnosisFinding.compare(failure, shape, baseline, shape));
+        assertEquals(DiagnosisFinding.STRUCTURE_CHANGED, DiagnosisFinding.compare(failure, shape, baseline, distinct));
+        assertEquals(DiagnosisFinding.STRUCTURE_CHANGED, DiagnosisFinding.compare(failure, renamed, baseline, shape));
+        assertEquals(DiagnosisFinding.NORMALIZATION_UNKNOWN, DiagnosisFinding.compare(failure, ambiguous, baseline, shape));
+        assertEquals(DiagnosisFinding.STRUCTURE_UNCHANGED, DiagnosisFinding.compare(failure, ambiguous, failure, ambiguous));
     }
 
     private static EvidenceReference ref(String bank, String version, String digest, BankOperation operation,

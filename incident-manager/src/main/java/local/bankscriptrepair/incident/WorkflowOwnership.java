@@ -126,7 +126,7 @@ class WorkflowOwnership {
                     """).param("job", job).param("attempts", finding == null ? attempts : attempts + 1)
                     .param("delay", delay).update();
         } else {
-            String result = FailureEvent.JSON.writeValueAsString(new DiagnosisFinding.Result(1, 1, finding));
+            String result = FailureEvent.JSON.writeValueAsString(new DiagnosisFinding.Result(1, 3, finding));
             jdbc.sql("""
                     UPDATE diagnosis_job SET state='COMPLETED', lease_until=NULL, retry_count=:attempts,
                         completed_at=clock_timestamp(), result=CAST(:result AS jsonb) WHERE job_id=:job

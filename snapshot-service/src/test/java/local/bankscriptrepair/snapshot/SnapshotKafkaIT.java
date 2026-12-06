@@ -1,5 +1,6 @@
 package local.bankscriptrepair.snapshot;
 
+import local.bankscriptrepair.hintsdk.DomNormalization;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
 
 import java.net.URI;
@@ -77,6 +78,7 @@ class SnapshotKafkaIT {
                 new NewTopic(dlqTopic, 3, (short) 1))).all().get(8, TimeUnit.SECONDS);
         ensureTopic(SnapshotKafkaEvents.STORED);
         ensureTopic(SnapshotKafkaEvents.FAILURE_STORED);
+        ensureTopic(SnapshotKafkaEvents.FAILURE_STORED_V2);
         producer = new KafkaProducer<>(Map.of("bootstrap.servers", bootstrap, "acks", "all"),
                 new StringSerializer(), new ByteArraySerializer());
         startConsumer();
@@ -104,11 +106,15 @@ class SnapshotKafkaIT {
     }
 
     private void startConsumer(String storageBucket, String trustedSelector) {
+        startConsumer(storageBucket, trustedSelector, false);
+    }
+
+    private void startConsumer(String storageBucket, String trustedSelector, boolean normalized) {
         app = new SpringApplicationBuilder(SnapshotServiceApplication.class).run("--server.port=0",
                 "--snapshot.s3.bucket=" + storageBucket, "--snapshot.kafka.enabled=true", "--snapshot.kafka.group-id=" + group,
                 "--spring.kafka.bootstrap-servers=" + bootstrap,
                 "--snapshot.kafka.observed-topic=" + observedTopic, "--snapshot.kafka.dlq-topic=" + dlqTopic,
-                "--snapshot.trusted-selectors=" + trustedSelector);
+                "--snapshot.trusted-selectors=" + trustedSelector, "--snapshot.kafka.normalized-failures=" + normalized);
         db = app.getBean(JdbcClient.class);
     }
 
@@ -306,6 +312,35 @@ class SnapshotKafkaIT {
             }
         }
         throw new AssertionError("Missing failure outbox event");
+    }
+
+    @Test void optionallyPublishesBothImmutableFailureProjectionsWithoutChangingV1() throws Exception {
+        app.close();
+        try {
+            startConsumer(bucket, "", true);
+            UUID run = run();
+            byte[] observed = event(run, Instant.now(), Outcome.FAILURE);
+            long offset = send(BANK, observed);
+            await(() -> committed() > offset && db.sql("""
+                    SELECT count(*)=2 FROM snapshot_outbox WHERE run_id=:run AND sent_at IS NOT NULL
+                    """).param("run", run).query(Boolean.class).single());
+            var legacy = publishedFailure(run);
+            String body = db.sql("SELECT payload::text FROM snapshot_outbox WHERE run_id=:run AND topic=:topic")
+                    .param("run", run).param("topic", SnapshotKafkaEvents.FAILURE_STORED_V2).query(String.class).single();
+            var normalized = SnapshotIngestion.decode(body.getBytes(StandardCharsets.UTF_8),
+                    SnapshotKafkaEvents.NormalizedFailure.class);
+            assertEquals(2, normalized.schemaVersion());
+            assertEquals(legacy, normalized.stored());
+            assertEquals(DomNormalization.Status.UNSUPPORTED, normalized.normalization().status());
+            assertNull(normalized.normalization().sha256());
+            assertEquals(1, count("snapshot_observation", run));
+            long replay = send(BANK, observed);
+            await(() -> committed() > replay);
+            assertEquals(2, count("snapshot_outbox", run));
+        } finally {
+            app.close();
+            startConsumer();
+        }
     }
 
     @Test void malformedInputIsCommittedOnlyAfterDlqAcknowledgment() throws Exception {

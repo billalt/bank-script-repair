@@ -11,7 +11,17 @@
 - **Component 7 · Snapshot storage — complete.** The snapshot service, asynchronous delivery, and local development automation are complete through Step 7.5.
 - **Component 8 · Kafka delivery — complete through Gate 4.** The [approved direction](architecture.md#component-8--kafka-delivery-plan) targets 15,000 banks and covers durable offset handling, Redis cooldowns, and reliable post-storage failure events.
 - **Component 9 · Incident management and diagnosis — Gate 4 readiness verification complete.** The [Incident Manager](architecture.md#gate-4-measured-results) met the local intake target. Production approval depends on topology, diagnosis-capacity, and restore testing.
+- **Component 9.1 · Dynamic DOM normalization.** Reviewed account and transaction cardinality can vary without changing the normalized structure. [Design and rollout](architecture.md#component-91--dynamic-dom-normalization)
 - **Later work.** The LangGraph repair workflow and the dashboard.
+
+## Completed checkpoint · Component 9.1
+
+- Versioned normalization preserves exact evidence and treats ambiguous repeated content as unknown. Diagnosis records data variation separately from verified layout changes.
+- Snapshot Service can publish an optional v2 projection. Existing v1 events, snapshots, fingerprints, and active epochs keep their original semantics. Policy 2 requires v2 delivery on explicitly enrolled activations.
+- The synthetic Mock Bank data modes exercise additions, removals, reordering, and valid empty lists.
+- The readiness review extracted artifact-scoped policies into a validated deployment file. Empty structures now remain inconclusive, and normalization informs diagnosis while unclassified failures keep exact incident grouping. Earlier keys, event identities, and activation ownership remain durable.
+- Readiness verification passed **659 tests** with no failures or skips, including 430 Java unit tests, 133 Java integration tests, 76 Mock Bank Python tests, and 20 local automation tests. The policy test loaded 30,000 entries across 15,000 synthetic banks. Kafka acceptance kept equal normalized shapes with different exact hashes in separate incidents and preserved replay, retirement, and resolved-incident handling. The managed smoke passed with rule version 3, including banking data variations and separate exact incidents that both reported `DATA_VARIATION_ONLY`.
+- The original implementation checkpoint passed **657 tests** with no failures or skips, including **428 Java unit tests**, **133 Java integration tests**, **76 Mock Bank Python tests**, and **20 local automation tests**. Kafka and PostgreSQL verification covered concurrent consumers, restart replay, v1 and v2 deduplication, enrichment conflicts, and isolated legacy fingerprints.
 
 ## Completed checkpoint · Component 9 Gate 4
 
@@ -157,4 +167,4 @@
 
 ## Next step
 
-Component 9 engineering gates are complete. The remaining [production checks](architecture.md#gate-4-measured-results) depend on the intended deployment topology.
+Component 9 and Component 9.1 engineering work is complete. Component 10 requires trusted failure classification before normalized evidence can group incidents across different exact hashes. The remaining production checks depend on the intended deployment topology. [Component 10 requirement](architecture.md#future-repair-workflow) · [Production checks](architecture.md#gate-4-measured-results)

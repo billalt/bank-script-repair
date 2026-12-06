@@ -82,7 +82,7 @@
       <p class="total">Total balance
         <strong id="totalBalance">{{ '{:,.2f}'.format(total_balance) }} {{ currency }}</strong>
       </p>
-      <ul id="accountsList">
+      <ul id="accountsList"{% if not accounts %} data-empty-portfolio="true"{% endif %}>
         {% for account in accounts %}
         <li class="account-item">
           <h2 class="account-type">{{ account.account_type }}</h2>

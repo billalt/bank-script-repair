@@ -39,7 +39,7 @@ class DiagnosisQueue {
 
     Context context(WorkflowOwnership.Ownership owner) {
         return jdbc.sql("""
-                SELECT failure_ref::text, baseline_ref::text, baseline_state,
+                SELECT failure_ref::text, baseline_ref::text, baseline_state, i.normalized_sha256,
                     j.created_at+interval '10 minutes'<=clock_timestamp() AS baseline_due
                 FROM diagnosis_job j JOIN incident i USING (incident_id)
                 JOIN script_registration r USING (bank_id, script_version, epoch)
@@ -49,7 +49,8 @@ class DiagnosisQueue {
                     AND j.lease_until>clock_timestamp()
                 """).param("job", owner.job()).param("fence", owner.fence()).query((row, n) -> new Context(
                 decode(row.getString("failure_ref")), decode(row.getString("baseline_ref")),
-                row.getString("baseline_state").equals("ABSENT"), row.getBoolean("baseline_due"))).optional().orElse(null);
+                row.getString("baseline_state").equals("ABSENT"), row.getBoolean("baseline_due"),
+                row.getString("normalized_sha256"))).optional().orElse(null);
     }
 
     private static EvidenceReference decode(String value) {
@@ -76,6 +77,7 @@ class DiagnosisQueue {
                 .param("incident", event.incidentId()).param("epoch", event.activationEpoch()).update();
     }
 
-    record Context(EvidenceReference failure, EvidenceReference baseline, boolean baselineAbsent, boolean baselineDue) {}
+    record Context(EvidenceReference failure, EvidenceReference baseline, boolean baselineAbsent, boolean baselineDue,
+                   String normalizedFailureSha256) {}
     record Request(int schemaVersion, String eventId, UUID incidentId, UUID jobId, long activationEpoch, String artifactDigest) {}
 }
