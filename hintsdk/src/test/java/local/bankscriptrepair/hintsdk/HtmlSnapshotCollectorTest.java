@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Test;
 
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.EvidenceKind;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.FrameRole;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Policy;
@@ -23,6 +25,49 @@ class HtmlSnapshotCollectorTest {
     private static final String BODY = "0\tbody\t\t\t";
     private static final String FORM = BODY + "\n1\tform\tnew-form\t\t";
     private static final long PLENTY = Duration.ofSeconds(5).toNanos();
+
+    @Test void keepsNavigationAndCaptureOrderAfterLocatorDetailIsTruncated() {
+        var collector = new HtmlSnapshotCollector(RUN, DEFAULT, () -> PLENTY, () -> 0);
+        collector.enableTimeline();
+        collector.telemetry(BankOperation.LOGIN, PageRole.LOGIN_FORM, FrameRole.MAIN, 0,
+                EvidenceKind.NAVIGATION_STARTED, null);
+        for (int i = 0; i < 1000; i++) {
+            collector.telemetry(BankOperation.LOGIN, PageRole.LOGIN_FORM, FrameRole.MAIN, 1,
+                    EvidenceKind.MATCH_COUNT, 1);
+        }
+        var login = collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM, Outcome.SUCCESS, 1,
+                budget -> Optional.of(FORM));
+        collector.telemetry(BankOperation.LOGIN, PageRole.ACCOUNTS, FrameRole.MAIN, 2,
+                EvidenceKind.DOCUMENT_CHANGED, null);
+        login.complete(Outcome.SUCCESS);
+        collector.capture(BankOperation.GET_TRANSACTIONS, PageRole.TRANSACTIONS, Outcome.FAILURE, 3,
+                budget -> { throw new IllegalArgumentException("synthetic-private-evidence"); });
+        var trace = collector.trace(RunEvidence.FailureKind.BANK_SCRIPT, java.util.List.of());
+        assertTrue(trace.truncated());
+        assertEquals(12, trace.events().size());
+        assertEquals(EvidenceKind.CAPTURED, trace.events().get(9).kind());
+        assertEquals(collector.snapshots().getFirst().observedAt(), trace.events().get(9).at());
+        assertEquals(2, trace.events().get(10).document());
+        assertEquals(EvidenceKind.CAPTURE_UNAVAILABLE, trace.events().get(11).kind());
+        assertFalse(trace.toString().contains("synthetic-private-evidence"));
+    }
+
+    @Test void capsTotalEventsAndRejectsUnsafeValues() {
+        var collector = new HtmlSnapshotCollector(RUN, DEFAULT, () -> PLENTY);
+        collector.enableTimeline();
+        for (int i = 0; i < RunEvidence.MAX_EVENTS + 1; i++) {
+            collector.telemetry(BankOperation.LOGIN, PageRole.LOGIN_FORM, FrameRole.CHILD, i,
+                    EvidenceKind.DOCUMENT_CHANGED, null);
+        }
+        var trace = collector.trace(null, java.util.List.of());
+        assertTrue(trace.truncated());
+        assertEquals(RunEvidence.MAX_EVENTS, trace.events().size());
+        var time = trace.events().getFirst().at();
+        assertThrows(IllegalArgumentException.class, () -> new RunEvidence.Event(0, time, BankOperation.LOGIN,
+                PageRole.LOGIN_FORM, FrameRole.MAIN, 1, EvidenceKind.MATCH_COUNT, 10001));
+        assertThrows(IllegalArgumentException.class, () -> new RunEvidence.Trace(
+                java.util.List.of(trace.events().getLast(), trace.events().getFirst()), false, false, null, java.util.List.of()));
+    }
 
     @Test void hashesCanonicalStructureAndAttachesAnOutcomeOnce() {
         var collector = new HtmlSnapshotCollector(RUN, DEFAULT, () -> PLENTY);
@@ -61,12 +106,14 @@ class HtmlSnapshotCollectorTest {
     @Test void skipsWithoutHeadroomAndRejectsLateOrFailedCapture() {
         var remaining = new AtomicLong(Duration.ofMillis(125).toNanos());
         var now = new AtomicLong();
+        var observedBudget = new java.util.concurrent.atomic.AtomicReference<Duration>();
+        var unexpectedReads = new AtomicLong();
         var collector = new HtmlSnapshotCollector(RUN, DEFAULT, remaining::get, now::get);
-        collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM, budget -> fail("capture started without headroom"))
+        collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM, budget -> { unexpectedReads.incrementAndGet(); return Optional.empty(); })
                 .complete(Outcome.FAILURE);
         remaining.set(PLENTY);
         collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM, budget -> {
-            assertEquals(Duration.ofMillis(100), budget);
+            observedBudget.set(budget);
             now.addAndGet(budget.toNanos());
             return Optional.of(FORM);
         }).complete(Outcome.SUCCESS);
@@ -76,10 +123,12 @@ class HtmlSnapshotCollectorTest {
         collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM, budget -> {
             throw new NoClassDefFoundError("optional capture source");
         }).complete(Outcome.FAILURE);
-        collector.capture(BankOperation.LOGIN, PageRole.ACCOUNTS, budget -> fail("capture used the wrong page role"))
+        collector.capture(BankOperation.LOGIN, PageRole.ACCOUNTS, budget -> { unexpectedReads.incrementAndGet(); return Optional.empty(); })
                 .complete(Outcome.FAILURE);
         assertTrue(collector.snapshots().isEmpty());
         assertTrue(BankOperationObserver.DISABLED.policy().isEmpty());
+        assertEquals(Duration.ofMillis(100), observedBudget.get());
+        assertEquals(0, unexpectedReads.get());
     }
 
     @Test void storageVerificationUsesTheSameCanonicalProjectionWithoutAnAliasKey() {
@@ -118,18 +167,72 @@ class HtmlSnapshotCollectorTest {
     @Test void skipsUnselectedAndDuplicateSuccessBeforeReadingAndEvictsSuccessForFailure() {
         var policy = new Policy(Duration.ofMillis(100), Duration.ZERO, 8, 4, 48, 48,
                 DEFAULT.trustedSelectors(), DEFAULT.aliasKey());
+        var unexpectedReads = new AtomicLong();
         var collector = new HtmlSnapshotCollector(RUN, policy, () -> PLENTY, Set.of(BankOperation.LOGIN));
         collector.capture(BankOperation.GET_ACCOUNTS, PageRole.ACCOUNTS, Outcome.SUCCESS,
-                budget -> fail("unsampled source was read")).complete(Outcome.SUCCESS);
+                budget -> { unexpectedReads.incrementAndGet(); return Optional.empty(); }).complete(Outcome.SUCCESS);
         collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM, Outcome.SUCCESS,
                 budget -> Optional.of(FORM)).complete(Outcome.SUCCESS);
         collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM, Outcome.SUCCESS,
-                budget -> fail("duplicate source was read")).complete(Outcome.SUCCESS);
+                budget -> { unexpectedReads.incrementAndGet(); return Optional.empty(); }).complete(Outcome.SUCCESS);
         collector.capture(BankOperation.GET_ACCOUNTS, PageRole.ACCOUNTS, Outcome.FAILURE,
                 budget -> Optional.of(BODY + "\n1\tmain\tknown\t\t")).complete(Outcome.FAILURE);
         assertEquals(1, collector.snapshots().size());
         assertEquals(Outcome.FAILURE, collector.snapshots().getFirst().outcome());
         assertEquals(PageRole.ACCOUNTS, collector.snapshots().getFirst().pageRole());
+        assertEquals(0, unexpectedReads.get());
+    }
+
+    @Test void reportsAbsentReservationAndPerRunLimitWhileFailureStillCaptures() {
+        var unexpectedReads = new AtomicLong();
+        var collector = new HtmlSnapshotCollector(RUN, DEFAULT, () -> PLENTY, Set.of(BankOperation.LOGIN));
+        collector.enableTimeline();
+        collector.capture(BankOperation.GET_TRANSACTIONS, PageRole.TRANSACTIONS, Outcome.SUCCESS, 1,
+                budget -> { unexpectedReads.incrementAndGet(); return Optional.empty(); });
+        collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM, Outcome.SUCCESS, 2,
+                budget -> Optional.of(FORM)).complete(Outcome.SUCCESS);
+        collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM, Outcome.SUCCESS, 3,
+                budget -> { unexpectedReads.incrementAndGet(); return Optional.empty(); });
+        collector.capture(BankOperation.GET_TRANSACTIONS, PageRole.TRANSACTIONS, Outcome.FAILURE, 4,
+                budget -> Optional.of(BODY)).complete(Outcome.FAILURE);
+
+        var trace = collector.trace(null, java.util.List.of());
+        assertEquals(java.util.List.of(EvidenceKind.CAPTURE_NOT_RESERVED, EvidenceKind.CAPTURED,
+                EvidenceKind.CAPTURE_ALREADY_RETAINED, EvidenceKind.CAPTURED),
+                trace.events().stream().map(RunEvidence.Event::kind).toList());
+        assertEquals(Outcome.FAILURE, collector.snapshots().getLast().outcome());
+        assertEquals(0, unexpectedReads.get());
+    }
+
+    @Test void rejectsForgedCaptureMarkersAndOffThreadCallbacks() throws Exception {
+        var collector = new HtmlSnapshotCollector(RUN, DEFAULT, () -> PLENTY);
+        collector.enableTimeline();
+        collector.telemetry(BankOperation.LOGIN, PageRole.LOGIN_FORM, FrameRole.MAIN, 1,
+                EvidenceKind.CAPTURED, null);
+        var pending = collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM, Outcome.SUCCESS, 2,
+                budget -> Optional.of(FORM));
+        var thread = Thread.ofPlatform().start(() -> {
+            collector.telemetry(BankOperation.LOGIN, PageRole.LOGIN_FORM, FrameRole.MAIN, 2,
+                    EvidenceKind.NAVIGATION_STARTED, null);
+            pending.complete(Outcome.FAILURE);
+        });
+        thread.join();
+        assertTrue(collector.snapshots().isEmpty());
+        assertEquals(1, collector.trace(null, java.util.List.of()).events().size());
+        assertEquals(EvidenceKind.CAPTURE_PENDING, collector.trace(null, java.util.List.of()).events().getFirst().kind());
+        pending.complete(Outcome.SUCCESS);
+        assertEquals(Outcome.SUCCESS, collector.snapshots().getFirst().outcome());
+    }
+
+    @Test void recordsAssertionFromOptionalCaptureWithoutPropagatingIt() {
+        var collector = new HtmlSnapshotCollector(RUN, DEFAULT, () -> PLENTY);
+        collector.enableTimeline();
+        var evidence = collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM,
+                budget -> { throw new AssertionError("synthetic-private-evidence"); });
+        assertSame(BankOperationObserver.Pending.NONE, evidence);
+        var trace = collector.trace(null, java.util.List.of());
+        assertEquals(EvidenceKind.CAPTURE_UNAVAILABLE, trace.events().getFirst().kind());
+        assertFalse(trace.toString().contains("synthetic-private-evidence"));
     }
 
     private static void observe(HtmlSnapshotCollector collector, String projection) {

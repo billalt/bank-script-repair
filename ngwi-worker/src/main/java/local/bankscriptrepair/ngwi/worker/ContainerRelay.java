@@ -62,7 +62,8 @@ public final class ContainerRelay {
             if (!worker.waitFor(4, TimeUnit.SECONDS) || worker.exitValue() != 0) {
                 throw new IOException("Worker exit failed");
             }
-            if (result.evidence() != null && SnapshotEvidence.decode(request, result).isEmpty()) {
+            if (result.evidence() != null && SnapshotEvidence.decodeCaptures(request, result).isEmpty()
+                    && SnapshotEvidence.decodeTrace(request, result) == null) {
                 result = result.withEvidence(null);
             }
             codec.writeResult(System.out, result);

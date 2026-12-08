@@ -15,6 +15,8 @@ import local.bankscriptrepair.bankscript.api.BankOperationObserver;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Pending;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.EvidenceKind;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.FrameRole;
 import local.bankscriptrepair.hintsdk.DomSanitizer;
 
 /** Owns the passive navigation counters and reads the detached projection on the Playwright thread. */
@@ -26,6 +28,7 @@ final class PlaywrightSnapshotCapture {
     private final Map<Page, Document> documents = new IdentityHashMap<>();
     private boolean registered;
     private long attempt;
+    private int documentSequence;
 
     PlaywrightSnapshotCapture(BankOperationObserver observer) {
         this.observer = observer;
@@ -51,7 +54,12 @@ final class PlaywrightSnapshotCapture {
         try {
             var document = new Document();
             page.onFrameNavigated(frame -> {
-                if (frame == page.mainFrame()) document.generation++;
+                boolean main = frame == page.mainFrame();
+                if (main) {
+                    document.generation++;
+                    if (documentSequence < 65535) document.sequence = ++documentSequence;
+                }
+                emit(document, main ? FrameRole.MAIN : FrameRole.CHILD, EvidenceKind.DOCUMENT_CHANGED, null);
             });
             documents.put(page, document);
         } catch (RuntimeException ignored) {
@@ -68,6 +76,24 @@ final class PlaywrightSnapshotCapture {
         return document == null ? 0 : document.generation;
     }
 
+    void signal(Page page, BankOperation operation, PageRole role, EvidenceKind kind, Integer count) {
+        if (!registered) return;
+        var document = documents.get(page);
+        if (document == null) return;
+        document.operation = operation;
+        document.role = role;
+        emit(document, FrameRole.MAIN, kind, count);
+    }
+
+    private void emit(Document document, FrameRole frame, EvidenceKind kind, Integer count) {
+        if (document.operation == null) return;
+        try {
+            observer.telemetry(document.operation, document.role, frame, document.sequence, kind, count);
+        } catch (RuntimeException | LinkageError ignored) {
+            // Optional hooks must not interfere with Playwright.
+        }
+    }
+
     Pending stage(Page page, long previousGeneration, URI expected, BankOperation operation, PageRole role) {
         return stage(page, previousGeneration, expected, operation, role, Outcome.SUCCESS);
     }
@@ -79,10 +105,11 @@ final class PlaywrightSnapshotCapture {
             var document = documents.get(page);
             if (document == null || document.generation <= previousGeneration || page.isClosed()
                     || !BankUrls.matchesUrl(page.url(), expected)) {
+                signal(page, operation, role, EvidenceKind.CAPTURE_UNAVAILABLE, null);
                 return Pending.NONE;
             }
             long generation = document.generation;
-            return observer.capture(operation, role, intended,
+            return observer.capture(operation, role, intended, document.sequence,
                     budget -> read(page, expected, document, generation, budget));
         } catch (RuntimeException | LinkageError ignored) {
             return Pending.NONE;
@@ -115,5 +142,8 @@ final class PlaywrightSnapshotCapture {
 
     private static final class Document {
         long generation;
+        int sequence;
+        BankOperation operation;
+        PageRole role;
     }
 }

@@ -190,6 +190,7 @@ class Stack:
         self.state = state
         self.project = project
         self.isolated = isolated
+        self.run_evidence_smoke = isolated and os.environ.get("DEV_RUN_EVIDENCE_SMOKE") == "true"
         self.classified_smoke = isolated and os.environ.get("DEV_CLASSIFIED_SMOKE") == "true"
         self.normalized_failures = isolated or os.environ.get("DEV_NORMALIZED_FAILURES") == "true"
         self.trusted_selectors = f"{SELECTORS},{NORMALIZATION_SELECTORS}" if self.normalized_failures else SELECTORS
@@ -487,6 +488,8 @@ class Stack:
         topics = KAFKA_TOPICS
         if self.classified_smoke:
             topics += ("ngwi.snapshot.observed.v2", "ngwi.snapshot.failure-stored.v3")
+        if self.run_evidence_smoke:
+            topics += ("ngwi.run-evidence.observed.v1", "ngwi.run-evidence.stored.v1")
         for topic in topics:
             self.compose("exec", "-T", "kafka", "/opt/kafka/bin/kafka-topics.sh",
                          "--bootstrap-server", KAFKA_INTERNAL, "--create", "--if-not-exists",
@@ -925,7 +928,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                             SNAPSHOT_KAFKA_NORMALIZED_FAILURES=str(self.normalized_failures).lower(),
                             SNAPSHOT_EVIDENCE_READ_TOKEN=self.evidence_read_token(),
                             SNAPSHOT_KAFKA_BOOTSTRAP=f'127.0.0.1:{self.ports["kafka"]}')
-        snapshot_env.update(SNAPSHOT_KAFKA_CLASSIFIED_FAILURES=str(self.classified_smoke).lower(),
+        snapshot_env.update(SNAPSHOT_KAFKA_RUN_EVIDENCE=str(self.run_evidence_smoke).lower(),
+                            SNAPSHOT_KAFKA_CLASSIFIED_FAILURES=str(self.classified_smoke).lower(),
                             **self.normalization_environment(), **self.classification_environment())
         self.start("snapshot", ["java", "-jar", self.app_jars["snapshot-service"],
                                 f'--server.port={self.ports["snapshot"]}'],
@@ -935,7 +939,9 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                             f"--spring.config.additional-location={config.as_uri()}"],
                    {"NGWI_BANK_USERNAME": "demo_user", "NGWI_BANK_PASSWORD": "demo_password",
                     "NGWI_EVIDENCE_ALIAS_KEY": self.env["NGWI_EVIDENCE_ALIAS_KEY"],
-                    "SNAPSHOT_API_TOKEN": self.env["SNAPSHOT_API_TOKEN"], **self.classification_environment()},
+                    "SNAPSHOT_API_TOKEN": self.env["SNAPSHOT_API_TOKEN"],
+                    "NGWI_EVIDENCE_RUN_TIMELINE": str(self.run_evidence_smoke).lower(),
+                    **self.classification_environment()},
                    [self.app_jars["ngwi-simulator"], config, WORKER / "seccomp.json", *release_inputs])
         self.start("incident", ["java", "-jar", self.app_jars["incident-manager"],
                                 f'--server.port={self.ports["incident"]}'],
@@ -1089,6 +1095,92 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         wait_for("classified worker grouping and unrelated failure isolation", delivered, 50)
         print("Classified smoke passed: different transaction counts coalesced, unrelated failure remained separate")
 
+    def verify_run_evidence(self, run_id, terminal, expect_html):
+        endpoint = self.url("snapshot") + f"/internal/v1/snapshots/runs/{uuid.UUID(run_id)}/evidence"
+        token = self.evidence_read_token()
+
+        def persisted():
+            payload = http(endpoint, token=token)
+            view = json.loads(payload)
+            return (payload, view) if (not expect_html or any(
+                ref["availability"] == "METADATA_MATCHED" for ref in view["references"])) else None
+
+        payload, view = wait_for("ordered run evidence", persisted, 40)
+        manifest = view["manifest"]
+        events = [entry["event"] for entry in view["timeline"]]
+        kinds = [event["kind"] for event in events]
+        if (view["coverage"] != "BEST_EFFORT" or manifest["terminal"] != terminal
+                or manifest["run"]["runId"] != run_id
+                or [event["sequence"] for event in events] != list(range(len(events)))
+                or "NAVIGATION_STARTED" not in kinds or "DOCUMENT_CHANGED" not in kinds
+                or kinds.index("NAVIGATION_STARTED") >= kinds.index("DOCUMENT_CHANGED")
+                or any(marker in payload for marker in
+                       (b"demo_user", b"demo_password", b"synthetic-private-evidence", b"host.docker.internal"))):
+            raise RuntimeError("Run evidence did not preserve order, identity or privacy")
+        try:
+            http(endpoint)
+        except HTTPError as error:
+            if error.code != 401:
+                raise
+        else:
+            raise RuntimeError("Run evidence read unexpectedly allowed without authentication")
+        print(f"Run evidence smoke: {terminal}, {len(events)} events, {len(view['references'])} references, "
+              f"{len(payload)} response bytes, truncated={manifest['trace']['truncated']}", flush=True)
+        return view
+
+    def evidence_success_cooldown(self, operation):
+        digest = hashlib.sha256()
+        for part in (self.project, "mock-bank", "v1", self.revision.name, operation):
+            encoded = part.encode()
+            digest.update(len(encoded).to_bytes(4, "big"))
+            digest.update(encoded)
+        key = "ngwi:snapshot-sampling:v2:{" + digest.hexdigest() + "}:reservation"
+        return self.compose("exec", "-T", "redis", "redis-cli", "GET", key, capture=True) == "delivered"
+
+    def smoke_evidence_variations(self, run, bank_data, endpoint, token):
+        for operation in ("LOGIN", "GET_ACCOUNTS", "GET_TRANSACTIONS"):
+            wait_for(f"Redis success cooldown for {operation}", lambda: self.evidence_success_cooldown(operation), 30)
+        try:
+            for mode, lengths in (("evidence-intermediate", None), ("evidence-paginated", [2, 2]),
+                                  ("evidence-hierarchy", [5, 5])):
+                http(bank_data, {"mode": mode}, method="PUT", ca=self.ca)
+                started = time.monotonic()
+                result = run()
+                elapsed = time.monotonic() - started
+                if lengths is None:
+                    failure = result.get("scriptFailure") or {}
+                    if (result["status"] != "SCRIPT_FAILURE" or failure.get("operation") != "GET_TRANSACTIONS"
+                            or failure.get("failureReason") != "SELECTOR_MISMATCH"):
+                        raise RuntimeError("Intermediate document did not preserve the original script failure")
+                else:
+                    accounts = (result.get("snapshot") or {}).get("accounts", [])
+                    if result["status"] != "SUCCESS" or [len(a["transactions"]) for a in accounts] != lengths:
+                        raise RuntimeError(f"Unexpected banking result for synthetic {mode} evidence")
+                view = self.verify_run_evidence(result["runId"], result["status"], lengths is None)
+                no_reservation = {step["event"]["operation"] for step in view["timeline"]
+                                  if step["event"]["kind"] == "CAPTURE_NOT_RESERVED"}
+                if lengths is not None and (view["references"] or no_reservation !=
+                                            {"LOGIN", "GET_ACCOUNTS", "GET_TRANSACTIONS"}):
+                    raise RuntimeError("Expected explicit success capture omissions during the Redis cooldown")
+                changes = {step["event"]["document"] for step in view["timeline"]
+                           if step["event"]["kind"] == "DOCUMENT_CHANGED" and step["event"]["frameRole"] == "MAIN"}
+                if len(changes) < (3 if lengths is None else 4):
+                    raise RuntimeError(f"Missing document transitions for synthetic {mode} evidence")
+                if lengths is None:
+                    ref = next(ref["observation"] for ref in view["references"]
+                               if ref["availability"] == "METADATA_MATCHED" and ref["observation"]["outcome"] == "FAILURE")
+                    html = http(f"{endpoint}/{result['runId']}/{ref['observationNo']}/html", token=token)
+                    if not any(step["link"] == "LINKED" and step["observationNo"] == ref["observationNo"]
+                               for step in view["timeline"]):
+                        raise RuntimeError("Failure snapshot was not linked to its timeline capture")
+                    if b"<nav>" not in html or b"<table" in html:
+                        raise RuntimeError("Sanitized failure did not retain the intermediate-page structure")
+                    if b"synthetic-private-evidence" in html or b"?part=" in html or b"data-session=" in html:
+                        raise RuntimeError("Synthetic private evidence escaped HTML sanitization")
+                print(f"Run evidence banking wall time ({mode}): {elapsed:.3f}s", flush=True)
+        finally:
+            http(bank_data, {"mode": "default"}, method="PUT", ca=self.ca)
+
     def smoke(self):
         bank_admin = self.url("bank") + "/admin/layout"
         endpoint = self.url("snapshot") + "/internal/v1/snapshots"
@@ -1149,6 +1241,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                         and metadata["structuralSha256"] and metadata["contentSha256"])
 
             wait_for("persisted success metadata", matches_baseline, 40)
+            if self.run_evidence_smoke:
+                self.verify_run_evidence(accepted, "SUCCESS", True)
             layout("v2")
             result = run()
             failure = result.get("scriptFailure") or {}
@@ -1156,6 +1250,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                     or failure.get("failureReason") != "SELECTOR_MISMATCH"):
                 raise RuntimeError("V2 did not return LOGIN / SELECTOR_MISMATCH")
             wait_for("persisted failure HTML", lambda: evidence(result["runId"], b"sign-in-form"), 40)
+            if self.run_evidence_smoke:
+                self.verify_run_evidence(result["runId"], "SCRIPT_FAILURE", True)
         finally:
             layout("v1")
         if run()["status"] != "SUCCESS":
@@ -1174,6 +1270,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                     raise RuntimeError("Synthetic reversed transactions were not returned in page order")
         finally:
             http(bank_data, {"mode": "default"}, method="PUT", ca=self.ca)
+        if self.run_evidence_smoke:
+            self.smoke_evidence_variations(run, bank_data, endpoint, token)
         print("Smoke passed: HTTPS worker, V1 and V2, dynamic data, Kafka, MinIO, read-only incident diagnosis")
 
 

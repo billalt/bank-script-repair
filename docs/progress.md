@@ -14,7 +14,17 @@
 - **Component 9.1 · Dynamic DOM normalization.** Reviewed account and transaction cardinality can vary without changing the normalized structure. [Design and rollout](architecture.md#component-91--dynamic-dom-normalization)
 - **Component 10 · Failure classification and AI diagnosis preparation.** Gate 3 readiness verification complete for a controlled rollout. [Component 10 verification](architecture.md#gate-3-readiness-verification)
 - **Component 11 · AI Java Repair Agent.** Gate 3 evaluation completed. Production rollout remains gated on quality, provenance and capacity. [Component 11 verification](architecture.md#component-11-gate-3-verification)
+- **Component 11.1 · Generalized evidence collection.** Bounded run timelines and authenticated evidence retrieval. [Architecture](architecture.md#component-111--generalized-evidence-collection)
 - **Later work.** Repair testing, engineer approval, and dashboard.
+
+## Component 11.1 · Generalized evidence collection
+
+- Added opt-in worker protocol v3 and a v1 run manifest alongside existing snapshot events. Added independent relay validation, bounded typed telemetry, a Kafka manifest lane, immutable PostgreSQL storage with an outbox receipt, and authenticated ordered retrieval.
+- Added synthetic intermediate, paginated and changed-hierarchy pages. The existing V1 bank script still applies its original navigation and extraction rules. Existing snapshot sanitization, integrity, baseline selection, incident fingerprints and C11 locator repair remain on their existing contracts.
+- The quality gate confirmed Redis success cooldown explains absent HTML for pagination and hierarchy. Failure HTML still persists during the same cooldown. Added explicit capture decisions, one-to-one reference linking, strict manifest decoding and collector thread confinement.
+- The pagination fixture exposed five transactions per account, while the unchanged script returned two and reported success. Evidence can support triage, and business completeness requires independent behavioral validation. No bank-specific detection rules were added.
+- Passed 698 regression tests and the final managed HTTPS smoke. All 24 Incident Manager integration tests passed separately after a concurrent build interrupted their first run. The diff audit found only Component 11.1 changes and synthetic fixtures, and the local credential handoff remains Git-ignored.
+- The final local collector benchmark measured 3.46 µs p95, 5.50 µs p99 and 6,200 bytes of mean allocation for 64 typed events, excluding browser and storage.
 
 ## Design checkpoint · Component 11 Gate 1
 

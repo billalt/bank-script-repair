@@ -31,10 +31,17 @@ import local.bankscriptrepair.hintsdk.SnapshotSubmission;
 final class SnapshotController {
     private final SnapshotStorage storage;
     private final SnapshotIngestion ingestion;
+    private final RunEvidenceStore runEvidence;
 
-    SnapshotController(SnapshotStorage storage, SnapshotIngestion ingestion) {
+    SnapshotController(SnapshotStorage storage, SnapshotIngestion ingestion, RunEvidenceStore runEvidence) {
         this.storage = storage;
         this.ingestion = ingestion;
+        this.runEvidence = runEvidence;
+    }
+
+    @GetMapping("/runs/{runId}/evidence")
+    RunEvidenceStore.View runEvidence(@PathVariable("runId") UUID runId) {
+        return runEvidence.read(runId);
     }
 
     @GetMapping("/{runId}/{observationNo}")

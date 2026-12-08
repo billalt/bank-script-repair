@@ -93,6 +93,28 @@ class WorkerExecutionTest {
     }
 
     @Test
+    void doesNotInvokeScriptControlledStackTraceMethods() {
+        RuntimeException failure = new RuntimeException("synthetic-private-evidence") {
+            @Override public StackTraceElement[] getStackTrace() {
+                throw new AssertionError("Telemetry called an untrusted override");
+            }
+        };
+        assertTrue(WorkerExecution.ownedFrames(failure, "test.Script").isEmpty());
+
+        var known = new BankScriptException("mock-bank", "v1", BankOperation.LOGIN, null,
+                FailureReason.SELECTOR_MISMATCH, null);
+        known.setStackTrace(new StackTraceElement[]{
+                new StackTraceElement("test.Script", "sensitiveMethod", "private.java", 37),
+                new StackTraceElement("test.Unreviewed", "other", "private.java", 44)
+        });
+        var frames = WorkerExecution.ownedFrames(known, "test.Script");
+        assertEquals(1, frames.size());
+        assertEquals(37, frames.getFirst().line());
+        assertFalse(frames.getFirst().toString().contains("private"));
+        assertFalse(frames.getFirst().toString().contains("sensitiveMethod"));
+    }
+
+    @Test
     void fatalJvmErrorEscapesExecutionAfterCleanup() throws Exception {
         var request = packagedRequest(FatalErrorScript.class);
         ClassLoader caller = Thread.currentThread().getContextClassLoader();

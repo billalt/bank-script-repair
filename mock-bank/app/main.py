@@ -189,7 +189,7 @@ async def accounts(request: Request) -> Response:
 
 
 @pages.get("/accounts/{account_id}/transactions", response_class=HTMLResponse)
-async def transactions(request: Request, account_id: str) -> Response:
+async def transactions(request: Request, account_id: str, part: str | None = None) -> Response:
     if not has_valid_session(request):
         return RedirectResponse("/login", status_code=303)
 
@@ -198,12 +198,21 @@ async def transactions(request: Request, account_id: str) -> Response:
     if account is None:
         raise HTTPException(status_code=404, detail="Account not found")
 
+    rows = transactions_for(mode, account_id)
+    paginated = mode == "evidence-paginated"
+    second = part == "2"
+    if paginated:
+        rows = rows[2:] if second else rows[:2]
     return render_page(
         request,
         "transactions",
-        {"account": account, "transactions": transactions_for(mode, account_id),
+        {"account": account, "transactions": rows,
          "marked_footer": mode.startswith("marked-footer"),
-         "fixture_account_number": "00000000" if mode == "marked-footer-unrelated" else account.account_number},
+         "fixture_account_number": "00000000" if mode == "marked-footer-unrelated" else account.account_number,
+         "evidence_intermediate": mode == "evidence-intermediate" and not second,
+         "evidence_sensitive": mode == "evidence-intermediate",
+         "evidence_has_next": (paginated and not second) or (mode == "evidence-intermediate" and not second),
+         "evidence_hierarchy": mode == "evidence-hierarchy"},
     )
 
 

@@ -2,12 +2,14 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from secrets import token_urlsafe
 from threading import Barrier, Event
+from xml.etree import ElementTree
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.layout_manager import LayoutManager, LayoutVersion
 from app.main import create_app, templates
+from app.transaction_data import transactions_for_account
 
 ADMIN_PATH = "/admin/layout"
 CREDENTIALS = {"username": "demo_user", "password": "demo_password"}
@@ -249,3 +251,21 @@ def test_select_synthetic_data_without_changing_layout(
         assert len(rows) == transactions
         assert rows[0].findtext("./td[@class='transaction-id']") == first_transaction
     assert client.put("/admin/data", json={"mode": "arbitrary"}).status_code == 422
+
+
+def test_evidence_fixtures_expose_intermediate_and_paginated_documents(client: TestClient) -> None:
+    path = "/accounts/acc-001/transactions"
+    assert client.post("/login", data=CREDENTIALS).status_code == 303
+    assert client.put("/admin/data", json={"mode": "evidence-intermediate"}).status_code == 200
+    intermediate = ElementTree.fromstring(client.get(path).text)
+    assert intermediate.find(".//table") is None
+    assert intermediate.find(".//input").get("value") == "synthetic-private-evidence"
+    continuation = intermediate.find(".//nav/a").get("href")
+    assert ElementTree.fromstring(client.get(path + continuation).text).find(".//table") is not None
+
+    assert client.put("/admin/data", json={"mode": "evidence-paginated"}).status_code == 200
+    first = ElementTree.fromstring(client.get(path).text)
+    second = ElementTree.fromstring(client.get(path + first.find(".//nav/a").get("href")).text)
+    ids = [node.text for page in (first, second) for node in page.findall(".//td[@class='transaction-id']")]
+    assert ids == [record.transaction_id for record in transactions_for_account("acc-001")]
+    assert second.find(".//nav/a") is None

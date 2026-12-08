@@ -2,6 +2,9 @@ package local.bankscriptrepair.snapshot;
 
 import local.bankscriptrepair.hintsdk.DomNormalization;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
+import local.bankscriptrepair.hintsdk.RunEvidence;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.EvidenceKind;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.FrameRole;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -76,6 +79,8 @@ class SnapshotKafkaIT {
         admin = Admin.create(Map.of("bootstrap.servers", bootstrap, "default.api.timeout.ms", "3000", "request.timeout.ms", "2000"));
         admin.createTopics(List.of(new NewTopic(observedTopic, 3, (short) 1),
                 new NewTopic(dlqTopic, 3, (short) 1))).all().get(8, TimeUnit.SECONDS);
+        ensureTopic(RunEvidence.OBSERVED);
+        ensureTopic(RunEvidence.STORED);
         ensureTopic(SnapshotKafkaEvents.STORED);
         ensureTopic(SnapshotKafkaEvents.FAILURE_STORED);
         ensureTopic(SnapshotKafkaEvents.FAILURE_STORED_V2);
@@ -116,7 +121,7 @@ class SnapshotKafkaIT {
                 "--snapshot.s3.bucket=" + storageBucket, "--snapshot.kafka.enabled=true", "--snapshot.kafka.group-id=" + group,
                 "--spring.kafka.bootstrap-servers=" + bootstrap,
                 "--snapshot.kafka.observed-topic=" + observedTopic, "--snapshot.kafka.dlq-topic=" + dlqTopic,
-                "--snapshot.trusted-selectors=" + trustedSelector, "--snapshot.kafka.normalized-failures=" + normalized);
+                "--snapshot.kafka.run-evidence=true", "--snapshot.trusted-selectors=" + trustedSelector, "--snapshot.kafka.normalized-failures=" + normalized);
         db = app.getBean(JdbcClient.class);
     }
 
@@ -124,6 +129,7 @@ class SnapshotKafkaIT {
         try {
             if (db != null && !runs.isEmpty()) {
                 db.sql("DELETE FROM snapshot_outbox WHERE run_id IN (:runs)").param("runs", runs).update();
+                db.sql("DELETE FROM snapshot_run_evidence WHERE run_id IN (:runs)").param("runs", runs).update();
                 db.sql("DELETE FROM snapshot_observation WHERE run_id IN (:runs)").param("runs", runs).update();
             }
         } finally {
@@ -147,6 +153,74 @@ class SnapshotKafkaIT {
                 }
             }
         }
+    }
+
+    @Test void keepsOrderedManifestOnKafkaReplayAndRejectsConflictingContent() throws Exception {
+        UUID run = run();
+        var when = Instant.now();
+        var identity = new RunIdentity(run, BANK, "v1", "r1", "a".repeat(64));
+        var events = List.of(
+                new RunEvidence.Event(0, when, BankOperation.LOGIN, PageRole.LOGIN_FORM, FrameRole.MAIN,
+                        0, EvidenceKind.NAVIGATION_STARTED, null),
+                new RunEvidence.Event(1, when.plusNanos(1), BankOperation.LOGIN, PageRole.LOGIN_FORM, FrameRole.MAIN,
+                        1, EvidenceKind.DOCUMENT_CHANGED, null));
+        var reference = new RunEvidence.Observation(0, when, BankOperation.LOGIN, PageRole.LOGIN_FORM,
+                Outcome.SUCCESS, "b".repeat(64));
+        var manifest = new RunEvidence(1, 1, identity, RunEvidence.Terminal.SUCCESS,
+                new RunEvidence.Trace(events, false, false, null, List.of()), List.of(reference));
+        var conflict = new RunEvidence(1, 1, identity, RunEvidence.Terminal.SUCCESS,
+                new RunEvidence.Trace(events, true, false, null, List.of()), List.of());
+        var source = new TopicPartition(RunEvidence.OBSERVED, 0);
+        sendManifest(source, manifest);
+        sendManifest(source, manifest);
+        long offset = sendManifest(source, conflict);
+        assertEquals("OBSERVATION_ID_CONFLICT", decodeRejection(rejectedRecord(source, offset)).reason());
+        await(() -> outboxSent(run));
+        assertEquals(1, count("snapshot_run_evidence", run));
+        assertEquals(1, count("snapshot_outbox", run));
+        assertEquals(0, count("snapshot_observation", run));
+        assertEquals(RunEvidence.STORED, outboxTopic(run));
+        var view = app.getBean(RunEvidenceStore.class).read(run);
+        assertEquals(manifest, view.manifest());
+        assertEquals(events, view.timeline().stream().map(RunEvidenceStore.Step::event).toList());
+        assertEquals(RunEvidenceStore.Availability.UNAVAILABLE, view.references().getFirst().availability());
+    }
+
+    @Test void reportsAmbiguousMarkersAndRechecksLateSnapshotMetadata() throws Exception {
+        UUID run = run();
+        var when = Instant.now();
+        var identity = new RunIdentity(run, BANK, "v1", "r1", "a".repeat(64));
+        var payload = event(run, when, Outcome.SUCCESS);
+        var ref = new RunEvidence.Observation(0, when, BankOperation.LOGIN, PageRole.LOGIN_FORM, Outcome.SUCCESS,
+                SnapshotIngestion.decode(payload, SnapshotKafkaEvents.Observed.class).observation().structuralSha256());
+        var capture = new RunEvidence.Event(0, when, BankOperation.LOGIN, PageRole.LOGIN_FORM, FrameRole.MAIN,
+                1, EvidenceKind.CAPTURED, null);
+        var duplicate = new RunEvidence.Event(1, when, BankOperation.LOGIN, PageRole.LOGIN_FORM, FrameRole.MAIN,
+                2, EvidenceKind.CAPTURED, null);
+        var trace = new RunEvidence.Trace(List.of(capture, duplicate), false, false, null, List.of());
+        assertTrue(trace.hasUnlinkedCaptures(List.of(ref, new RunEvidence.Observation(1, when.plusNanos(1),
+                ref.operation(), ref.pageRole(), ref.outcome(), ref.structuralSha256()))));
+        sendManifest(new TopicPartition(RunEvidence.OBSERVED, 0), new RunEvidence(1, 1, identity,
+                RunEvidence.Terminal.SUCCESS, trace.withoutSnapshots(), List.of(ref)));
+        await(() -> outboxSent(run));
+        var store = app.getBean(RunEvidenceStore.class);
+        var before = store.read(run);
+        assertTrue(before.timeline().stream().allMatch(step -> step.link() == RunEvidenceStore.Link.UNLINKED
+                && step.observationNo() == null));
+        assertEquals(RunEvidenceStore.Availability.UNAVAILABLE, before.references().getFirst().availability());
+
+        long offset = send(BANK, payload);
+        await(() -> committed() > offset);
+        var after = store.read(run);
+        assertEquals(before.timeline(), after.timeline());
+        assertEquals(RunEvidenceStore.Availability.METADATA_MATCHED, after.references().getFirst().availability());
+        assertEquals(SnapshotObjects.sha256(html(run).getBytes(StandardCharsets.UTF_8)),
+                after.references().getFirst().contentSha256());
+    }
+
+    private long sendManifest(TopicPartition source, RunEvidence manifest) throws Exception {
+        return producer.send(new ProducerRecord<>(source.topic(), source.partition(), manifest.run().bankId(),
+                SnapshotIngestion.JSON.writeValueAsBytes(manifest))).get(8, TimeUnit.SECONDS).offset();
     }
 
     @Test void duplicateAndConflictingRecordsProduceOneObservationAndOutboxEvent() throws Exception {
@@ -557,6 +631,10 @@ class SnapshotKafkaIT {
     }
 
     private ConsumerRecord<String, byte[]> rejectedRecord(long offset) {
+        return rejectedRecord(input, offset);
+    }
+
+    private ConsumerRecord<String, byte[]> rejectedRecord(TopicPartition source, long offset) {
         try (var consumer = new KafkaConsumer<>(Map.of("bootstrap.servers", bootstrap, "enable.auto.commit", false),
                 new StringDeserializer(), new ByteArrayDeserializer())) {
             var partitions = consumer.partitionsFor(dlqTopic).stream()
@@ -567,7 +645,8 @@ class SnapshotKafkaIT {
             while (Instant.now().isBefore(end)) {
                 for (var record : consumer.poll(Duration.ofMillis(250))) {
                     var event = decodeRejection(record);
-                    if (event.sourceOffset() == offset && event.sourcePartition() == input.partition()) {
+                    if (event.sourceOffset() == offset && event.sourcePartition() == source.partition()
+                            && event.sourceTopic().equals(source.topic())) {
                         assertEquals(event.eventId(), record.key());
                         assertEquals(0, record.headers().toArray().length);
                         return record;

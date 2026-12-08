@@ -41,6 +41,8 @@ import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
 import local.bankscriptrepair.hintsdk.SnapshotSubmission;
 import local.bankscriptrepair.hintsdk.FailureContext;
 import local.bankscriptrepair.hintsdk.ReleaseEvidence;
+import local.bankscriptrepair.hintsdk.RunEvidence;
+import local.bankscriptrepair.hintsdk.HtmlSnapshot;
 import local.bankscriptrepair.ngwi.worker.protocol.WorkerRequest;
 import local.bankscriptrepair.ngwi.worker.protocol.WorkerResult;
 
@@ -98,7 +100,10 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
         }
     }
 
-    private record Task(Capture capture, int number, SnapshotSampler.Reservation reservation, FailureContext failureContext) {}
+    private sealed interface Delivery permits Task, Timeline {}
+    private record Task(Capture capture, int number, SnapshotSampler.Reservation reservation,
+                        FailureContext failureContext) implements Delivery {}
+    private record Timeline(RunEvidence evidence) implements Delivery {}
 
     private final Settings settings;
     private final Supplier<Producer<String, byte[]>> openProducer;
@@ -108,10 +113,13 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
     private final Object intake = new Object();
     private final ArrayDeque<Task> successes = new ArrayDeque<>();
     private final ArrayDeque<Task> failures = new ArrayDeque<>();
+    private final ArrayDeque<Timeline> timelines = new ArrayDeque<>();
+    private final LongAdder droppedTimelines = new LongAdder();
     private final LongAdder dropped = new LongAdder();
     private final LongAdder unconfirmed = new LongAdder();
     private final SnapshotKafkaSpool spool;
     private final ReleaseEvidence releases;
+    private final boolean timelineEnabled;
     private volatile boolean running = true;
     private volatile KafkaConsumer<String, byte[]> receipts;
 
@@ -125,8 +133,13 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
 
     public SnapshotKafkaDelivery(Settings settings, RedisSnapshotSampler sampler, Set<String> trustedSelectors,
                                  ReleaseEvidence releases) {
+        this(settings, sampler, trustedSelectors, releases, false);
+    }
+
+    public SnapshotKafkaDelivery(Settings settings, RedisSnapshotSampler sampler, Set<String> trustedSelectors,
+                                 ReleaseEvidence releases, boolean timelineEnabled) {
         this(settings, () -> new KafkaProducer<>(producerConfig(settings), new StringSerializer(), new ByteArraySerializer()),
-                sampler, trustedSelectors, releases);
+                sampler, trustedSelectors, releases, timelineEnabled);
     }
 
     SnapshotKafkaDelivery(Settings settings, Supplier<Producer<String, byte[]>> openProducer, RedisSnapshotSampler sampler) {
@@ -135,13 +148,15 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
 
     SnapshotKafkaDelivery(Settings settings, Supplier<Producer<String, byte[]>> openProducer, RedisSnapshotSampler sampler,
                           Set<String> trustedSelectors) {
-        this(settings, openProducer, sampler, trustedSelectors, null);
+        this(settings, openProducer, sampler, trustedSelectors, null, false);
     }
 
     private SnapshotKafkaDelivery(Settings settings, Supplier<Producer<String, byte[]>> openProducer,
-                                  RedisSnapshotSampler sampler, Set<String> trustedSelectors, ReleaseEvidence releases) {
+                                  RedisSnapshotSampler sampler, Set<String> trustedSelectors, ReleaseEvidence releases,
+                                  boolean timelineEnabled) {
         this.settings = settings;
         this.releases = releases;
+        this.timelineEnabled = timelineEnabled;
         this.openProducer = openProducer;
         spool = settings.spool() == null ? null : new SnapshotKafkaSpool(settings.spool(), trustedSelectors, dropped::add);
         for (int i = 0; i < settings.senders(); i++) {
@@ -167,6 +182,7 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
     }
 
     @Override public int protocolVersion() {
+        if (timelineEnabled) return WorkerRequest.TIMELINE_PROTOCOL_VERSION;
         return releases == null ? WorkerRequest.PROTOCOL_VERSION : WorkerRequest.CLASSIFIED_PROTOCOL_VERSION;
     }
 
@@ -178,7 +194,14 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
     @Override public Set<BankOperation> dispatch(List<Capture> captures,
                                                   Map<BankOperation, SnapshotSampler.Reservation> reservations,
                                                   WorkerResult result) {
+        return dispatch(captures, reservations, result, null);
+    }
+
+    @Override public Set<BankOperation> dispatch(List<Capture> captures,
+                                                Map<BankOperation, SnapshotSampler.Reservation> reservations,
+                                                WorkerResult result, RunEvidence.Trace trace) {
         FailureContext context = classify(captures, result, releases);
+        var timeline = timeline(captures, result, trace);
         var transferred = EnumSet.noneOf(BankOperation.class);
         synchronized (intake) {
             for (int i = 0; i < captures.size(); i++) {
@@ -205,13 +228,36 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
                     if (reservation != null) transferred.add(snapshot.operation());
                 }
             }
+            if (timeline != null) {
+                if (!running || timelines.size() >= Math.max(1, settings.queueCapacity() / 4)) droppedTimelines.increment();
+                else timelines.addLast(timeline);
+            }
             intake.notifyAll();
         }
         return transferred;
     }
 
+    private Timeline timeline(List<Capture> captures, WorkerResult result, RunEvidence.Trace trace) {
+        if (!timelineEnabled || result == null || trace == null) return null;
+        try {
+            var script = result.script();
+            var run = new HtmlSnapshot.RunIdentity(result.runId(), script.bankId(), script.scriptVersion(),
+                    script.artifactRevision(), script.artifactDigest());
+            var observations = new ArrayList<RunEvidence.Observation>();
+            for (int i = 0; i < captures.size(); i++)
+                observations.add(RunEvidence.Observation.from(i, captures.get(i).snapshot()));
+            if (trace.hasUnlinkedCaptures(observations))
+                trace = trace.withoutSnapshots();
+            return new Timeline(new RunEvidence(1, 1, run, RunEvidence.Terminal.valueOf(result.status().name()),
+                    trace, observations));
+        } catch (RuntimeException ignored) {
+            droppedTimelines.increment();
+            return null;
+        }
+    }
+
     static FailureContext classify(List<Capture> captures, WorkerResult result, ReleaseEvidence releases) {
-        if (result == null || releases == null || result.protocolVersion() != WorkerRequest.CLASSIFIED_PROTOCOL_VERSION
+        if (result == null || releases == null || result.protocolVersion() < WorkerRequest.CLASSIFIED_PROTOCOL_VERSION
                 || result.scriptFailure() == null || !result.scriptFailure().cleanupFailures().isEmpty()) return null;
         var failure = result.scriptFailure();
         var matching = captures.stream().map(Capture::snapshot)
@@ -232,10 +278,11 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
         return successes.size() + failures.size();
     }
 
-    private Task take() throws InterruptedException {
+    private Delivery take() throws InterruptedException {
         synchronized (intake) {
-            while (running && queued() == 0 && spool == null) intake.wait();
-            if (!running || queued() == 0) return null;
+            while (running && queued() == 0 && timelines.isEmpty() && spool == null) intake.wait();
+            if (!running) return null;
+            if (queued() == 0) return timelines.pollFirst();
             return failures.isEmpty() ? successes.removeFirst() : failures.removeFirst();
         }
     }
@@ -243,8 +290,9 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
     private void publish() {
         try {
             while (running) {
-                Task task = take();
-                if (task != null) send(task);
+                Delivery task = take();
+                if (task instanceof Task snapshot) send(snapshot);
+                if (task instanceof Timeline manifest) send(manifest);
                 if (running && spool != null && !replay() && task == null) {
                     synchronized (intake) {
                         if (running && queued() == 0) intake.wait(250);
@@ -253,6 +301,17 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
             }
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    private void send(Timeline manifest) throws InterruptedException {
+        try {
+            var evidence = manifest.evidence();
+            byte[] payload = SnapshotReceipts.JSON.writeValueAsBytes(evidence);
+            if (payload.length > RunEvidence.MAX_BYTES
+                    || !send(producer(), RunEvidence.OBSERVED, evidence.run().bankId(), payload)) droppedTimelines.increment();
+        } catch (RuntimeException ignored) {
+            droppedTimelines.increment();
         }
     }
 
@@ -434,6 +493,7 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
         }
     }
 
+    public long droppedRunEvidence() { return droppedTimelines.sum(); }
     public long droppedSnapshots() { return dropped.sum(); }
     public long unconfirmedSnapshots() { return unconfirmed.sum(); }
 
@@ -444,6 +504,8 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
             dropped.add(queued());
             successes.clear();
             failures.clear();
+            droppedTimelines.add(timelines.size());
+            timelines.clear();
             intake.notifyAll();
         }
         var consumer = receipts;

@@ -20,6 +20,7 @@ import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.options.ServiceWorkerPolicy;
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.EvidenceKind;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Pending;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
@@ -117,7 +118,7 @@ final class MockBankV1Login {
         Pending evidence = null;
         try {
             var guard = new V1NavigationGuard(page, config.navigationTimeout().toMillis(), cleanup);
-            var reader = new V1PageReader(BankOperation.LOGIN, LOGIN_PATH, config);
+            var reader = new V1PageReader(BankOperation.LOGIN, LOGIN_PATH, config, capture, page, PageRole.LOGIN_FORM);
             reader.navigate(page, loginUrl, guard);
 
             Locator form = reader.read(page.locator(V1Selectors.LOGIN_FORM), V1Selectors.LOGIN_FORM, Function.identity());
@@ -130,7 +131,7 @@ final class MockBankV1Login {
             reader.fill(form.locator(V1Selectors.USERNAME), V1Selectors.USERNAME, config.username());
             reader.fill(form.locator(V1Selectors.PASSWORD), V1Selectors.PASSWORD, config.password());
 
-            Response loginResponse = submit(page, submit, loginUrl, accountsUrl, config, guard);
+            Response loginResponse = submit(page, submit, loginUrl, accountsUrl, config, guard, reader);
             if (loginResponse.status() == 401) {
                 throw new BankScriptException("mock-bank", "v1", BankOperation.LOGIN, V1Selectors.LOGIN_BUTTON,
                         FailureReason.AUTHENTICATION_FAILED, LOGIN_PATH, "login.check-authentication");
@@ -140,7 +141,7 @@ final class MockBankV1Login {
             }
 
             evidence = capture.stage(page, previousGeneration, loginUrl, BankOperation.LOGIN, PageRole.LOGIN_FORM);
-            new V1PageReader(BankOperation.LOGIN, ACCOUNTS_PATH, config).navigate(page, accountsUrl, guard);
+            new V1PageReader(BankOperation.LOGIN, ACCOUNTS_PATH, config, capture, page, PageRole.ACCOUNTS).navigate(page, accountsUrl, guard);
             PlaywrightSnapshotCapture.complete(evidence, Outcome.SUCCESS);
             return guard;
         } catch (TimeoutError error) {
@@ -163,18 +164,23 @@ final class MockBankV1Login {
     }
 
     private static Response submit(Page page, Locator button, URI loginUrl, URI accountsUrl, BankScriptConfig config,
-                                   V1NavigationGuard guard) throws BankScriptException {
+                                   V1NavigationGuard guard, V1PageReader reader) throws BankScriptException {
         long timeout = config.navigationTimeout().toMillis();
         try {
             guard.expectPost(loginUrl, route -> handleLoginPost(route, loginUrl, accountsUrl, guard));
-            return page.waitForResponse(
+            reader.observe(EvidenceKind.WAIT_STARTED);
+            Response response = page.waitForResponse(
                     candidate -> "POST".equals(candidate.request().method()) && matchesUrl(candidate.url(), loginUrl),
                     new Page.WaitForResponseOptions().setTimeout(timeout),
                     button::click);
+            reader.observe(EvidenceKind.WAIT_OK);
+            return response;
         } catch (TimeoutError error) {
+            reader.observe(EvidenceKind.WAIT_TIMEOUT);
             throw failure(guard.blocked() ? FailureReason.NAVIGATION_FAILED : FailureReason.TIMEOUT,
                     V1Selectors.LOGIN_BUTTON, LOGIN_PATH);
         } catch (PlaywrightException error) {
+            reader.observe(EvidenceKind.WAIT_FAILED);
             throw failure(FailureReason.NAVIGATION_FAILED, V1Selectors.LOGIN_BUTTON, LOGIN_PATH);
         }
     }

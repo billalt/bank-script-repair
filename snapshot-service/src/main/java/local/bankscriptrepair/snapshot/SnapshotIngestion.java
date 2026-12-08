@@ -1,5 +1,6 @@
 package local.bankscriptrepair.snapshot;
 
+import local.bankscriptrepair.hintsdk.RunEvidence;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
 import local.bankscriptrepair.hintsdk.FailureContext;
 
@@ -15,6 +16,7 @@ import org.springframework.stereotype.Service;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.MapperFeature;
+import tools.jackson.databind.ObjectReader;
 import tools.jackson.databind.cfg.EnumFeature;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -33,6 +35,10 @@ final class SnapshotIngestion {
             .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
             .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
             .build();
+
+    private static final ObjectReader RUN_EVIDENCE = JSON.readerFor(RunEvidence.class)
+            .with(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
+                    DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES);
 
     private final SnapshotStorage storage;
     private final SnapshotSettings settings;
@@ -73,15 +79,26 @@ final class SnapshotIngestion {
                 .orElseThrow(SnapshotFailure::invalid);
     }
 
-    static <T> T decode(byte[] payload, Class<T> type) {
-        if (payload == null) throw SnapshotFailure.invalid();
-        if (payload.length > MAX_REQUEST_BYTES) throw tooLarge();
+    static RunEvidence decodeRunEvidence(byte[] payload) {
         try {
-            String json = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(payload)).toString();
-            return JSON.readValue(json, type);
+            return RUN_EVIDENCE.readValue(utf8(payload, RunEvidence.MAX_BYTES));
         } catch (IOException | tools.jackson.core.JacksonException error) {
             throw SnapshotFailure.invalid();
         }
+    }
+
+    static <T> T decode(byte[] payload, Class<T> type) {
+        try {
+            return JSON.readValue(utf8(payload, MAX_REQUEST_BYTES), type);
+        } catch (IOException | tools.jackson.core.JacksonException error) {
+            throw SnapshotFailure.invalid();
+        }
+    }
+
+    private static String utf8(byte[] payload, int maxBytes) throws IOException {
+        if (payload == null) throw SnapshotFailure.invalid();
+        if (payload.length > maxBytes) throw tooLarge();
+        return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(payload)).toString();
     }
 
     static SnapshotFailure tooLarge() {

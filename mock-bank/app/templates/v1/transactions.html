@@ -58,6 +58,13 @@
       <p class="current-balance">Current balance
         <strong id="currentBalance">{{ '{:,.2f}'.format(account.balance) }} {{ account.currency }}</strong>
       </p>
+      {% if evidence_intermediate %}
+      <section class="confirmation-panel" data-session="synthetic-private-evidence">
+        <p>synthetic-private-evidence</p>
+        <input name="account-confirmation" value="synthetic-private-evidence" />
+      </section>
+      {% else %}
+      {% if evidence_hierarchy %}<section class="transaction-history">{% endif %}
       <div class="table-scroll" tabindex="0" role="region" aria-label="Transaction history">
         <table id="transactionsTable">
           <caption>Synthetic transaction history</caption>
@@ -88,6 +95,11 @@
           {% endif %}
         </table>
       </div>
+      {% if evidence_hierarchy %}</section>{% endif %}
+      {% endif %}
+      {% if evidence_has_next %}
+      <nav><a class="history-next" href="?part=2{% if evidence_sensitive %}&amp;fixture=synthetic-private-evidence{% endif %}">Continue</a></nav>
+      {% endif %}
     </div>
   </main>
 </body>

@@ -58,7 +58,7 @@ public record WorkerResult(
                 || (scriptFailure != null) != (status == Status.SCRIPT_FAILURE)
                 || (workerFailureCode != null) != (status == Status.WORKER_FAILURE)
                 || (scriptFailure != null && scriptFailure.stepId() != null
-                    && protocolVersion != WorkerRequest.CLASSIFIED_PROTOCOL_VERSION)) {
+                    && protocolVersion < WorkerRequest.CLASSIFIED_PROTOCOL_VERSION)) {
             throw new IllegalArgumentException("Invalid worker result payload");
         }
     }
@@ -76,7 +76,7 @@ public record WorkerResult(
         String selector = failure.selector();
         var diagnostic = new ScriptFailure(failure.operation(), ScriptFailure.isValidSelector(selector) ? selector : null,
                 failure.failureReason(), failure.safePagePath(), failure.cleanupFailures(),
-                request.protocolVersion() == WorkerRequest.CLASSIFIED_PROTOCOL_VERSION ? failure.stepId() : null);
+                request.protocolVersion() >= WorkerRequest.CLASSIFIED_PROTOCOL_VERSION ? failure.stepId() : null);
         return new WorkerResult(request.protocolVersion(), request.runId(), request.script(),
                 Status.SCRIPT_FAILURE, null, diagnostic, null);
     }

@@ -40,8 +40,9 @@ final class MockBankV1TransactionsExtractor {
     List<Transaction> extract(AuthenticatedSession session, BankScriptConfig config, Account account)
             throws BankScriptException {
         URI destination = validateDestination(account, config.baseUri());
-        var reader = new V1PageReader(BankOperation.GET_TRANSACTIONS, destination.getRawPath(), config);
-        Page page = openPage(session, reader);
+        Page page = openPage(session, destination);
+        var reader = new V1PageReader(BankOperation.GET_TRANSACTIONS, destination.getRawPath(), config,
+                capture, page, PageRole.TRANSACTIONS);
         capture.track(page);
         var cleanup = new BrowserCleanup();
         Throwable primary = null;
@@ -66,13 +67,15 @@ final class MockBankV1TransactionsExtractor {
                 PageRole.TRANSACTIONS, outcome), outcome);
     }
 
-    private static Page openPage(AuthenticatedSession session, V1PageReader reader) throws BankScriptException {
+    private static Page openPage(AuthenticatedSession session, URI destination) throws BankScriptException {
         try {
             return session.context().newPage();
         } catch (TimeoutError error) {
-            throw reader.failure(FailureReason.TIMEOUT, null);
+            throw new BankScriptException("mock-bank", "v1", BankOperation.GET_TRANSACTIONS, null,
+                    FailureReason.TIMEOUT, destination.getRawPath());
         } catch (PlaywrightException error) {
-            throw reader.failure(FailureReason.NAVIGATION_FAILED, null);
+            throw new BankScriptException("mock-bank", "v1", BankOperation.GET_TRANSACTIONS, null,
+                    FailureReason.NAVIGATION_FAILED, destination.getRawPath());
         }
     }
 

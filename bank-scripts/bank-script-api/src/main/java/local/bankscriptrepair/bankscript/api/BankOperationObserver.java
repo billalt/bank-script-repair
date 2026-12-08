@@ -23,8 +23,24 @@ public interface BankOperationObserver {
         return capture(operation, pageRole, source);
     }
 
+    default Pending capture(BankOperation operation, PageRole role, Outcome intended, int document, Source source) {
+        return capture(operation, role, intended, source);
+    }
+
+    default boolean telemetryEnabled() { return false; }
+
+    default void telemetry(BankOperation operation, PageRole role, FrameRole frame, int document,
+                           EvidenceKind kind, Integer count) {}
+
     enum PageRole { LOGIN_FORM, ACCOUNTS, TRANSACTIONS }
     enum Outcome { SUCCESS, FAILURE }
+    enum FrameRole { MAIN, CHILD, UNKNOWN }
+    enum EvidenceKind {
+        NAVIGATION_STARTED, NAVIGATION_OK, NAVIGATION_FAILED, NAVIGATION_TIMEOUT, DOCUMENT_CHANGED,
+        LOCATOR_READ, MATCH_COUNT, FILL, WAIT_STARTED, WAIT_OK, WAIT_TIMEOUT, WAIT_FAILED,
+        CAPTURE_PENDING, CAPTURED, CAPTURE_SKIPPED, CAPTURE_UNAVAILABLE, CAPTURE_BUDGET,
+        CAPTURE_NOT_RESERVED, CAPTURE_ALREADY_RETAINED
+    }
 
     @FunctionalInterface
     interface Source {

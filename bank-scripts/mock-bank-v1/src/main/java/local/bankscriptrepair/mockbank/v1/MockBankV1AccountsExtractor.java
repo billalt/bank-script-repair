@@ -53,7 +53,7 @@ final class MockBankV1AccountsExtractor {
     AccountsPage extract(AuthenticatedSession session, BankScriptConfig config) throws BankScriptException {
         URI accountsUrl = config.baseUri().resolve(ACCOUNTS_PATH);
         Page page = session.page();
-        var reader = new V1PageReader(BankOperation.GET_ACCOUNTS, ACCOUNTS_PATH, config);
+        var reader = new V1PageReader(BankOperation.GET_ACCOUNTS, ACCOUNTS_PATH, config, capture, page, PageRole.ACCOUNTS);
         var guard = session.navigationGuard();
         long previousGeneration = capture.generation(page);
         try {

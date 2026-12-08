@@ -1,6 +1,7 @@
 package local.bankscriptrepair.snapshot;
 
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
+import local.bankscriptrepair.hintsdk.RunEvidence;
 
 import java.time.Duration;
 import java.util.concurrent.ExecutionException;
@@ -26,8 +27,9 @@ final class SnapshotKafkaConsumer {
     private final SnapshotIngestion ingestion;
     private final KafkaTemplate<String, byte[]> kafka;
     private final String dlqTopic;
+    private final RunEvidenceStore runEvidence;
 
-    SnapshotKafkaConsumer(SnapshotIngestion ingestion, KafkaTemplate<String, byte[]> kafka,
+    SnapshotKafkaConsumer(SnapshotIngestion ingestion, KafkaTemplate<String, byte[]> kafka, RunEvidenceStore runEvidence,
                           @Value("${snapshot.kafka.observed-topic:" + SnapshotKafkaEvents.OBSERVED + "}") String inputTopic,
                           @Value("${snapshot.kafka.dlq-topic:" + SnapshotKafkaEvents.DLQ + "}") String dlqTopic) {
         if (!SnapshotKafkaConfiguration.validIngressTopics(inputTopic, dlqTopic)) {
@@ -43,14 +45,21 @@ final class SnapshotKafkaConsumer {
         this.ingestion = ingestion;
         this.kafka = kafka;
         this.dlqTopic = dlqTopic;
+        this.runEvidence = runEvidence;
     }
 
     void consume(ConsumerRecord<String, byte[]> record, Acknowledgment acknowledgment) {
         try {
             try {
-                var event = SnapshotIngestion.decodeObservation(record.topic(), record.value());
-                if (event == null || !event.matchesIdentity(record.key())) throw SnapshotFailure.invalid();
-                ingestion.store(event.observation(), true, event.failureContext());
+                if (RunEvidence.OBSERVED.equals(record.topic())) {
+                    var manifest = SnapshotIngestion.decodeRunEvidence(record.value());
+                    if (manifest == null || !manifest.run().bankId().equals(record.key())) throw SnapshotFailure.invalid();
+                    runEvidence.store(manifest);
+                } else {
+                    var event = SnapshotIngestion.decodeObservation(record.topic(), record.value());
+                    if (event == null || !event.matchesIdentity(record.key())) throw SnapshotFailure.invalid();
+                    ingestion.store(event.observation(), true, event.failureContext());
+                }
             } catch (SnapshotFailure failure) {
                 if (!failure.status.is4xxClientError()) throw failure;
                 reject(record, failure.code);

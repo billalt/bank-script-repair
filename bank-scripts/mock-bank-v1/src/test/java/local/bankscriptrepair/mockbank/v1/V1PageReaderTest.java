@@ -72,7 +72,7 @@ class V1PageReaderTest {
         Duration timeout = Duration.ofSeconds(1);
         var config = new BankScriptConfig(URI.create("http://127.0.0.1:8081"), "synthetic-fixture-user",
                 "synthetic-fixture-password", timeout, timeout, timeout);
-        return new V1PageReader(BankOperation.LOGIN, "/login", config);
+        return new V1PageReader(BankOperation.LOGIN, "/login", config, PlaywrightSnapshotCapture.DISABLED, null, null);
     }
 
     private static void assertFailure(BankScriptException failure, FailureReason reason) {

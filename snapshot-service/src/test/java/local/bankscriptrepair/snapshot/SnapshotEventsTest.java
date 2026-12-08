@@ -1,9 +1,11 @@
 package local.bankscriptrepair.snapshot;
 
+import local.bankscriptrepair.hintsdk.RunEvidence;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -25,17 +27,17 @@ class SnapshotEventsTest {
         for (String acks : new String[]{"0", "1"}) {
             var factory = new DefaultKafkaProducerFactory<String, byte[]>(Map.of("acks", acks, "enable.idempotence", true));
             assertThrows(IllegalArgumentException.class,
-                    () -> new SnapshotKafkaConsumer(null, new KafkaTemplate<>(factory), "observed", "dlq"));
+                    () -> new SnapshotKafkaConsumer(null, new KafkaTemplate<>(factory), null, "observed", "dlq"));
         }
         var factory = new DefaultKafkaProducerFactory<String, byte[]>(Map.of("acks", "all", "enable.idempotence", true));
-        assertDoesNotThrow(() -> new SnapshotKafkaConsumer(null, new KafkaTemplate<>(factory), "observed", "dlq"));
+        assertDoesNotThrow(() -> new SnapshotKafkaConsumer(null, new KafkaTemplate<>(factory), null, "observed", "dlq"));
         var nonIdempotent = new DefaultKafkaProducerFactory<String, byte[]>(
                 Map.of("acks", "all", "enable.idempotence", false));
         assertThrows(IllegalArgumentException.class,
-                () -> new SnapshotKafkaConsumer(null, new KafkaTemplate<>(nonIdempotent), "observed", "dlq"));
+                () -> new SnapshotKafkaConsumer(null, new KafkaTemplate<>(nonIdempotent), null, "observed", "dlq"));
         factory.setTransactionIdPrefix("test-");
         assertThrows(IllegalArgumentException.class,
-                () -> new SnapshotKafkaConsumer(null, new KafkaTemplate<>(factory), "observed", "dlq"));
+                () -> new SnapshotKafkaConsumer(null, new KafkaTemplate<>(factory), null, "observed", "dlq"));
     }
 
     @Test void keepsInputAndDeadLetterTopicsSeparateFromOutboxDestinations() {
@@ -57,6 +59,19 @@ class SnapshotEventsTest {
         assertFalse(event.matchesIdentity("another"));
         assertFalse(new SnapshotKafkaEvents.Observed(2, id, input).matchesIdentity("bank"));
         assertFalse(new SnapshotKafkaEvents.Observed(1, id + "3", input).matchesIdentity("bank"));
+    }
+
+    @Test void manifestDecoderRequiresExplicitCompletenessFlagsAndEnforcesItsOwnByteLimit() {
+        var manifest = new RunEvidence(1, 1, new RunIdentity(UUID.randomUUID(), "bank", "v1", "r1", "a".repeat(64)),
+                RunEvidence.Terminal.SUCCESS, new RunEvidence.Trace(List.of(), false, false, null, List.of()), List.of());
+        String json = SnapshotIngestion.JSON.writeValueAsString(manifest);
+        assertEquals(manifest, SnapshotIngestion.decodeRunEvidence(json.getBytes(StandardCharsets.UTF_8)));
+        assertThrows(SnapshotFailure.class, () -> SnapshotIngestion.decodeRunEvidence(
+                json.replace("\"truncated\":false,", "").getBytes(StandardCharsets.UTF_8)));
+        assertThrows(SnapshotFailure.class, () -> SnapshotIngestion.decodeRunEvidence(
+                json.replace("\"snapshotsOmitted\":false", "\"snapshotsOmitted\":null").getBytes(StandardCharsets.UTF_8)));
+        assertThrows(SnapshotFailure.class, () -> SnapshotIngestion.decodeRunEvidence(
+                (json + " ".repeat(RunEvidence.MAX_BYTES)).getBytes(StandardCharsets.UTF_8)));
     }
 
     @Test void rejectsOversizeAmbiguousAndNonUtf8Envelopes() {

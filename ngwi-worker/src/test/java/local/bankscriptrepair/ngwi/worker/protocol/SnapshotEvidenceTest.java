@@ -23,6 +23,9 @@ import local.bankscriptrepair.bankscript.api.BankOperationObserver.Policy;
 import local.bankscriptrepair.bankscript.api.BankScriptConfig;
 import local.bankscriptrepair.bankscript.api.BankSnapshot;
 import local.bankscriptrepair.hintsdk.HtmlSnapshotCollector;
+import local.bankscriptrepair.hintsdk.RunEvidence;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.EvidenceKind;
+import local.bankscriptrepair.bankscript.api.BankOperationObserver.FrameRole;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -30,6 +33,31 @@ class SnapshotEvidenceTest {
     private static final Duration WINDOW = Duration.ofSeconds(10);
     private static final Policy POLICY = Policy.defaults(Set.of("loginForm"), new byte[32]);
     private static final String PROJECTION = "0\tbody\t\t\t\n1\tform\tloginForm\t\t";
+
+    @Test void acceptsTimelineWithoutSnapshotsAndDoesNotDropSnapshotsForAnInvalidTimeline() {
+        var legacy = request(Set.of(BankOperation.LOGIN));
+        var request = new WorkerRequest(WorkerRequest.TIMELINE_PROTOCOL_VERSION, legacy.runId(), legacy.script(),
+                legacy.implementationClass(), legacy.bundleLocation(), legacy.config(), legacy.evidence());
+        var timeline = new RunEvidence.Trace(List.of(new RunEvidence.Event(0, request.evidence().issuedAt(),
+                BankOperation.LOGIN, PageRole.LOGIN_FORM, FrameRole.MAIN, 0, EvidenceKind.NAVIGATION_STARTED, null)),
+                false, false, null, List.of());
+        var result = result(request, Outcome.SUCCESS);
+        var onlyTimeline = result.withEvidence(SnapshotEvidence.encode(request, List.of(), timeline));
+        assertEquals(timeline, SnapshotEvidence.decodeTrace(request, onlyTimeline));
+        assertTrue(SnapshotEvidence.decodeCaptures(request, onlyTimeline).isEmpty());
+        assertNull(SnapshotEvidence.decodeTrace(legacy, result(legacy, Outcome.SUCCESS)));
+
+        var collector = new HtmlSnapshotCollector(SnapshotEvidence.identity(request), POLICY, () -> WINDOW.toNanos());
+        collector.capture(BankOperation.LOGIN, PageRole.LOGIN_FORM, budget -> Optional.of(PROJECTION))
+                .complete(Outcome.SUCCESS);
+        var encoded = SnapshotEvidence.encode(request, collector.captures(), timeline);
+        var corrupt = result.withEvidence(encoded.replace("NAVIGATION_STARTED", "synthetic-private-evidence"));
+        assertNull(SnapshotEvidence.decodeTrace(request, corrupt));
+        var missingSequence = result.withEvidence(encoded.replace("\\\"sequence\\\":0,", ""));
+        assertNull(SnapshotEvidence.decodeTrace(request, missingSequence));
+        assertEquals(1, SnapshotEvidence.decodeCaptures(request, missingSequence).size());
+        assertEquals(1, SnapshotEvidence.decodeCaptures(request, corrupt).size());
+    }
 
     @Test void roundTripsThePlanAndOptionalEvidenceWithoutChangingTheBankResult() throws Exception {
         var codec = new WorkerProtocol();

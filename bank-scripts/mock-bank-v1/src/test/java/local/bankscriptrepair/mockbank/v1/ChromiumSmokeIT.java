@@ -42,7 +42,7 @@ class ChromiumSmokeIT {
         Duration timeout = Duration.ofSeconds(1);
         var config = new BankScriptConfig(URI.create("http://127.0.0.1:8081"), "synthetic-fixture-user",
                 "synthetic-fixture-password", timeout, timeout, timeout);
-        var reader = new V1PageReader(BankOperation.GET_ACCOUNTS, "/accounts", config);
+        var reader = new V1PageReader(BankOperation.GET_ACCOUNTS, "/accounts", config, PlaywrightSnapshotCapture.DISABLED, null, null);
 
         try (Playwright playwright = Playwright.create(); Browser browser = playwright.chromium().launch(
                 new BrowserType.LaunchOptions().setHeadless(true).setTimeout(30_000))) {

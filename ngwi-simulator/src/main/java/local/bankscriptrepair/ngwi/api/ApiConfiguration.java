@@ -105,13 +105,14 @@ class ApiConfiguration {
         @ConditionalOnProperty(prefix = "ngwi.runtime.evidence", name = "delivery", havingValue = "kafka")
         SnapshotKafkaDelivery snapshotKafkaDelivery(Settings settings, ObjectProvider<RedisSnapshotSampler> redis,
                 @Value("${failure.release-catalog:}") String releases,
-                @Value("${ngwi.runtime.evidence.failure-classification:false}") boolean enabled) {
+                @Value("${ngwi.runtime.evidence.failure-classification:false}") boolean enabled,
+                @Value("${ngwi.runtime.evidence.run-timeline:false}") boolean timeline) {
             var evidence = settings.runtime().evidence();
             if (evidence.kafka() == null || evidence.sampler() != Sampler.REDIS) {
                 throw new IllegalArgumentException("Kafka snapshot delivery requires Kafka settings and Redis sampling");
             }
             return new SnapshotKafkaDelivery(evidence.kafka(), redis.getObject(), evidence.policy().trustedSelectors(),
-                    enabled ? ReleaseEvidence.load(releases) : null);
+                    enabled ? ReleaseEvidence.load(releases) : null, timeline);
         }
 
         @Bean
@@ -122,6 +123,8 @@ class ApiConfiguration {
                         .description("Snapshots waiting in the Kafka delivery queue").register(registry);
                 FunctionCounter.builder("ngwi.snapshot.kafka.dropped", delivery, SnapshotKafkaDelivery::droppedSnapshots)
                         .description("Snapshots dropped by Kafka intake or disk fallback").register(registry);
+                FunctionCounter.builder("ngwi.run.evidence.kafka.dropped", delivery, SnapshotKafkaDelivery::droppedRunEvidence)
+                        .description("Run evidence manifests discarded before confirmed delivery").register(registry);
                 FunctionCounter.builder("ngwi.snapshot.kafka.unconfirmed", delivery,
                                 SnapshotKafkaDelivery::unconfirmedSnapshots)
                         .description("Kafka send attempts without a confirmed acknowledgment").register(registry);

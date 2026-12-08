@@ -1,6 +1,7 @@
 package local.bankscriptrepair.snapshot;
 
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
+import local.bankscriptrepair.hintsdk.RunEvidence;
 
 import java.time.Duration;
 import java.util.Collection;
@@ -34,13 +35,15 @@ import org.springframework.util.backoff.FixedBackOff;
 class SnapshotKafkaConfiguration {
     static boolean validIngressTopics(String observed, String dlq) {
         return validIngressTopic(observed) && validIngressTopic(dlq) && !observed.equals(dlq)
-                && !SnapshotKafkaEvents.OBSERVED_V2.equals(dlq);
+                && !SnapshotKafkaEvents.OBSERVED_V2.equals(dlq) && !RunEvidence.OBSERVED.equals(observed)
+                && !RunEvidence.OBSERVED.equals(dlq);
     }
 
     private static boolean validIngressTopic(String topic) {
         return topic.matches("[A-Za-z0-9._-]{1,249}") && !topic.equals(".") && !topic.equals("..")
                 && !topic.equals(SnapshotKafkaEvents.STORED) && !topic.equals(SnapshotKafkaEvents.FAILURE_STORED)
-                && !topic.equals(SnapshotKafkaEvents.FAILURE_STORED_V2) && !topic.equals(SnapshotKafkaEvents.FAILURE_STORED_V3);
+                && !topic.equals(SnapshotKafkaEvents.FAILURE_STORED_V2) && !topic.equals(SnapshotKafkaEvents.FAILURE_STORED_V3)
+                && !topic.equals(RunEvidence.STORED);
     }
 
     @Bean
@@ -49,9 +52,13 @@ class SnapshotKafkaConfiguration {
             DefaultErrorHandler snapshotKafkaErrorHandler,
             @Value("${snapshot.kafka.observed-topic:" + SnapshotKafkaEvents.OBSERVED + "}") String topic,
             @Value("${snapshot.kafka.group-id:ngwi-snapshot-storage-v1}") String group,
-            @Value("${snapshot.kafka.classified-failures:false}") boolean classified) {
-        var properties = classified && !SnapshotKafkaEvents.OBSERVED_V2.equals(topic)
-                ? new ContainerProperties(topic, SnapshotKafkaEvents.OBSERVED_V2) : new ContainerProperties(topic);
+            @Value("${snapshot.kafka.classified-failures:false}") boolean classified,
+            @Value("${snapshot.kafka.run-evidence:false}") boolean timeline) {
+        var topics = new java.util.LinkedHashSet<String>();
+        topics.add(topic);
+        if (classified) topics.add(SnapshotKafkaEvents.OBSERVED_V2);
+        if (timeline) topics.add(RunEvidence.OBSERVED);
+        var properties = new ContainerProperties(topics.toArray(String[]::new));
         properties.setGroupId(group);
         properties.setPollTimeout(1000);
         properties.setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);

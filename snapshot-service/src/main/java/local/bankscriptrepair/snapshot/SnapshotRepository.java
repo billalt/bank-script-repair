@@ -9,6 +9,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -49,6 +50,11 @@ class SnapshotRepository {
                 .param("digest", query.artifactDigest()).param("operation", query.operation().name())
                 .param("role", query.pageRole().name()).param("second", query.before().getEpochSecond())
                 .param("nano", query.before().getNano()).query(SnapshotRepository::map).optional();
+    }
+
+    List<SnapshotObservation> forRun(UUID runId) {
+        return jdbc.sql("SELECT * FROM snapshot_observation WHERE run_id=:run ORDER BY observation_no LIMIT 16")
+                .param("run", runId).query(SnapshotRepository::map).list();
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)

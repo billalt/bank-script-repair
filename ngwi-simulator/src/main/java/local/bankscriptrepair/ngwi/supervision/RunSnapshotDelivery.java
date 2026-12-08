@@ -11,6 +11,7 @@ import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Policy;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot;
+import local.bankscriptrepair.hintsdk.RunEvidence;
 import local.bankscriptrepair.ngwi.worker.protocol.SnapshotEvidence;
 import local.bankscriptrepair.ngwi.worker.protocol.WorkerRequest;
 import local.bankscriptrepair.ngwi.worker.protocol.WorkerResult;
@@ -70,7 +71,12 @@ final class RunSnapshotDelivery implements AutoCloseable {
         try {
             if (dispatch != null) {
                 var captures = SnapshotEvidence.decodeCaptures(request, result);
-                if (captures.isEmpty() || deadline.expired()) return;
+                RunEvidence.Trace trace = null;
+                if (request.protocolVersion() == WorkerRequest.TIMELINE_PROTOCOL_VERSION) {
+                    trace = SnapshotEvidence.decodeTrace(request, result);
+                    if (trace == null) trace = new RunEvidence.Trace(List.of(), true, true, null, List.of());
+                }
+                if ((captures.isEmpty() && trace == null) || deadline.expired()) return;
                 var transferred = new EnumMap<BankOperation, SnapshotSampler.Reservation>(BankOperation.class);
                 for (var capture : captures) {
                     var snapshot = capture.snapshot();
@@ -79,7 +85,7 @@ final class RunSnapshotDelivery implements AutoCloseable {
                         transferred.put(snapshot.operation(), reservation);
                     }
                 }
-                reservations.keySet().removeAll(dispatch.dispatch(captures, transferred, result));
+                reservations.keySet().removeAll(dispatch.dispatch(captures, transferred, result, trace));
                 return;
             }
             var snapshots = SnapshotEvidence.decode(request, result);

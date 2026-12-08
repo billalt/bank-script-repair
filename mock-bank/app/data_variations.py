@@ -6,7 +6,8 @@ from app.account_data import ACCOUNTS, CURRENCY, Account
 from app.transaction_data import Transaction, transactions_for_account
 
 
-FixtureMode = Literal["default", "single", "expanded", "reordered", "empty", "marked-footer", "marked-footer-expanded", "marked-footer-unrelated"]
+FixtureMode = Literal["default", "single", "expanded", "reordered", "empty", "marked-footer", "marked-footer-expanded", "marked-footer-unrelated",
+                      "evidence-intermediate", "evidence-paginated", "evidence-hierarchy"]
 EXTRA_ACCOUNT = Account("acc-003", "10000003", "Reserve", Decimal("9.50"), CURRENCY)
 EXTRA_TRANSACTION = Transaction("TX-011", "acc-001", date(2026, 12, 1), "Synthetic deposit",
                                 Decimal("1.00"), CURRENCY, "CREDIT")

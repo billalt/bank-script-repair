@@ -249,7 +249,7 @@ class WorkerProtocolTest {
         assertThrows(IllegalArgumentException.class,
                 () -> new ScriptIdentity("mock-bank", "v1", "r1", "A".repeat(64)));
         assertThrows(IllegalArgumentException.class,
-                () -> new WorkerRequest(WorkerRequest.CLASSIFIED_PROTOCOL_VERSION + 1, RUN_ID, IDENTITY, CLASS_NAME, BUNDLE, request().config()));
+                () -> new WorkerRequest(WorkerRequest.TIMELINE_PROTOCOL_VERSION + 1, RUN_ID, IDENTITY, CLASS_NAME, BUNDLE, request().config()));
         assertThrows(IllegalArgumentException.class,
                 () -> new WorkerRequest(VERSION, RUN_ID, IDENTITY, "example.bank.Bad\u200c",
                         BUNDLE, request().config()));
@@ -303,7 +303,7 @@ class WorkerProtocolTest {
     private static Stream<String> invalidRequests() {
         return Stream.of("null", "[]", "{", REQUEST_JSON + "{}", REQUEST_JSON + "null",
                 REQUEST_JSON.replace("\"protocolVersion\":1,", ""),
-                REQUEST_JSON.replace("\"protocolVersion\":1", "\"protocolVersion\":3"),
+                REQUEST_JSON.replace("\"protocolVersion\":1", "\"protocolVersion\":4"),
                 REQUEST_JSON.replace("\"protocolVersion\":1", "\"protocolVersion\":null"),
                 REQUEST_JSON.replace("\"protocolVersion\":1", "\"protocolVersion\":1.0"),
                 REQUEST_JSON.replace("\"protocolVersion\":1", "\"protocolVersion\":\"1\""),
