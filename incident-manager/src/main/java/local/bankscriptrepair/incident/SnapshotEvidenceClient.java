@@ -30,6 +30,7 @@ import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot;
+import local.bankscriptrepair.hintsdk.DomSanitizer;
 import local.bankscriptrepair.hintsdk.RunEvidence;
 import local.bankscriptrepair.hintsdk.DomNormalization;
 import local.bankscriptrepair.hintsdk.DomNormalizationPolicies;
@@ -81,10 +82,18 @@ final class SnapshotEvidenceClient implements AutoCloseable {
     }
 
     byte[] verifiedHtml(EvidenceReference pinned) throws InterruptedException {
+        return verifiedSnapshot(pinned).html();
+    }
+
+    record VerifiedSnapshot(byte[] html, boolean verifiedSelectorPolicy) {}
+
+    VerifiedSnapshot verifiedSnapshot(EvidenceReference pinned) throws InterruptedException {
         String path = "/" + pinned.run().runId() + "/" + pinned.observationNo();
         var actual = metadata(request(path, MAX_METADATA).orElseThrow(() -> new EvidenceFailure(Fault.MISSING)));
         if (!actual.equals(pinned)) throw new EvidenceFailure(Fault.CORRUPT);
-        byte[] html = request(path + "/html", pinned.byteLength()).orElseThrow(() -> new EvidenceFailure(Fault.MISSING));
+        var response = requestResponse(path + "/html", pinned.byteLength())
+                .orElseThrow(() -> new EvidenceFailure(Fault.MISSING));
+        byte[] html = response.body();
         if (html.length != pinned.byteLength() || !FailureEvent.digest(html).equals(pinned.contentSha256())) {
             throw new EvidenceFailure(Fault.CORRUPT);
         }
@@ -95,7 +104,9 @@ final class SnapshotEvidenceClient implements AutoCloseable {
             domain[STRUCTURAL_DOMAIN.length + i] = html[i];
         }
         if (!FailureEvent.digest(domain).equals(pinned.structuralSha256())) throw new EvidenceFailure(Fault.CORRUPT);
-        return html;
+        boolean verifiedPolicy = response.headers().allValues(DomSanitizer.SELECTOR_POLICY_HEADER)
+                .equals(List.of(DomSanitizer.SELECTOR_POLICY_V1));
+        return new VerifiedSnapshot(html, verifiedPolicy);
     }
 
     record ManifestView(RunEvidence manifest, Map<Integer, String> availability) {}
@@ -137,6 +148,10 @@ final class SnapshotEvidenceClient implements AutoCloseable {
     }
 
     private Optional<byte[]> request(String path, int limit) throws InterruptedException {
+        return requestResponse(path, limit).map(HttpResponse::body);
+    }
+
+    private Optional<HttpResponse<byte[]>> requestResponse(String path, int limit) throws InterruptedException {
         var request = HttpRequest.newBuilder(URI.create(base.toASCIIString() + path)).timeout(REQUEST_TIMEOUT)
                 .header("Authorization", "Bearer " + token).GET().build();
         var pending = http.sendAsync(request, info -> info.statusCode() == 200 ? new LimitedBody(limit)
@@ -144,7 +159,7 @@ final class SnapshotEvidenceClient implements AutoCloseable {
         try {
             var response = pending.get(REQUEST_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             return switch (response.statusCode()) {
-                case 200 -> Optional.of(response.body());
+                case 200 -> Optional.of(response);
                 case 404 -> Optional.empty();
                 case 422 -> throw new EvidenceFailure(Fault.CORRUPT);
                 case 401, 403 -> throw new EvidenceFailure(Fault.ACCESS_DENIED);

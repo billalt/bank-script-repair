@@ -31,7 +31,7 @@ final class InvestigationContract {
 
     enum Tool {
         INCIDENT, RUN_EVIDENCE, OBSERVATIONS, SNAPSHOT, COMPARE, SEARCH_SOURCE, READ_SOURCE, READ_SDK,
-        REQUEST_EVIDENCE, SUBMIT_FINDINGS
+        REQUEST_EVIDENCE, SUBMIT_FINDINGS, EDIT_SOURCE, SUBMIT_PATCH
     }
     enum RequestKind { RUN_OBSERVATIONS, BASELINE, SOURCE, BEHAVIORAL_ORACLE }
     enum Disposition { FINDINGS, ABSTAIN }
@@ -44,12 +44,14 @@ final class InvestigationContract {
         OUTPUT_JSON_INVALID, OUTPUT_SCHEMA_INVALID, TOOL_DECISION_INVALID, FINDINGS_INVALID,
         FINDINGS_DISPOSITION_INVALID, FINDINGS_REFERENCE_INVALID, FINDINGS_RUNTIME_REQUIRED,
         FINDINGS_TEXT_INVALID, FINDINGS_TEXT_UNSAFE, DECISION_REJECTED,
-        INVESTIGATION_RUNTIME_PENDING, INVESTIGATION_CAPTURE_PENDING, INVESTIGATION_SOURCE_PENDING;
+        INVESTIGATION_RUNTIME_PENDING, INVESTIGATION_CAPTURE_PENDING, INVESTIGATION_SOURCE_PENDING,
+        REPAIR_EDIT_INVALID, REPAIR_SUBMISSION_INVALID;
 
         boolean correctable() {
             return switch (this) {
                 case OUTPUT_JSON_INVALID, OUTPUT_SCHEMA_INVALID, OUTPUT_SIZE_LIMIT,
                         OUTPUT_NO_FINAL, OUTPUT_AMBIGUOUS_FINAL, OUTPUT_TOKEN_LIMIT,
+                        REPAIR_EDIT_INVALID, REPAIR_SUBMISSION_INVALID,
                         FINDINGS_INVALID, FINDINGS_DISPOSITION_INVALID, FINDINGS_REFERENCE_INVALID,
                         FINDINGS_RUNTIME_REQUIRED, FINDINGS_TEXT_INVALID, INVESTIGATION_RUNTIME_PENDING,
                         INVESTIGATION_CAPTURE_PENDING, INVESTIGATION_SOURCE_PENDING -> true;
@@ -70,6 +72,8 @@ final class InvestigationContract {
     record Lease(UUID key, long fence) {}
     record Claim(int version, UUID job, Lease lease, String model, int lastStep, List<Turn> turns,
                  Correction correction) {}
+    record RepairClaim(Claim claim, RepairContext repair) {}
+    record RepairContext(UUID investigation, Findings findings, List<Turn> evidence) {}
     record Correction(Diagnostic diagnostic, int remainingAttempts) {}
     record Rejection(Diagnostic diagnostic, Correction correction) {}
     record Ticket(UUID ticket, int step, int inputCap, int outputCap) {}
@@ -119,6 +123,7 @@ final class InvestigationContract {
                     text(a.question(), 320);
                 }
                 case SUBMIT_FINDINGS -> validateFindings(args(Findings.class), null);
+                case EDIT_SOURCE, SUBMIT_PATCH -> { /* Validated against the candidate workspace by the repair job. */ }
             }
         }
 

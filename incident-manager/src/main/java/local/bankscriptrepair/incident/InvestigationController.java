@@ -58,11 +58,36 @@ class InvestigationController {
     @PostMapping("/claim")
     ResponseEntity<Claim> claim(HttpServletRequest request) {
         authorize(request, worker);
-        for (var id : queue.candidates()) {
+        var claimed = nextClaim(false);
+        return claimed == null ? ResponseEntity.noContent().build() : noStore(claimed.claim());
+    }
+
+    @PostMapping("/java-repair/admit/{investigation}")
+    ResponseEntity<InvestigationQueue.Admission> admitRepair(@PathVariable("investigation") UUID investigation,
+                                                            HttpServletRequest request) {
+        authorize(request, operator);
+        return noStore(queue.admitRepair(investigation));
+    }
+
+    @GetMapping("/java-repair/{id}/candidate")
+    ResponseEntity<JavaRepairWorkspace.Candidate> candidate(@PathVariable("id") UUID id, HttpServletRequest request) {
+        authorize(request, operator);
+        return noStore(queue.candidate(id));
+    }
+
+    @PostMapping("/java-repair/claim")
+    ResponseEntity<RepairClaim> claimRepair(HttpServletRequest request) {
+        authorize(request, worker);
+        var claimed = nextClaim(true);
+        return claimed == null ? ResponseEntity.noContent().build() : noStore(claimed);
+    }
+
+    private RepairClaim nextClaim(boolean repair) {
+        for (var id : queue.candidates(repair)) {
             var claim = queue.claim(id);
-            if (claim != null) return noStore(claim);
+            if (claim != null) return claim;
         }
-        return ResponseEntity.noContent().build();
+        return null;
     }
 
     @PostMapping("/{id}/reserve")
@@ -86,7 +111,9 @@ class InvestigationController {
         try {
             var work = queue.work(id, lease, input.ticket());
             if (work.turn().receipt() != null) return noStore(work.turn().receipt());
-            var receipt = evidence.execute(work);
+            var action = work.turn().action();
+            var receipt = action.tool() == Tool.EDIT_SOURCE || action.tool() == Tool.SUBMIT_PATCH
+                    ? JavaRepairWorkspace.receipt("e" + work.turn().step(), action) : evidence.execute(work);
             return noStore(queue.complete(id, lease, work.turn().ticket(), receipt));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();

@@ -26,6 +26,25 @@ class HtmlSnapshotCollectorTest {
     private static final String FORM = BODY + "\n1\tform\tnew-form\t\t";
     private static final long PLENTY = Duration.ofSeconds(5).toNanos();
 
+    @Test void distinguishesApprovedLiteralsFromAliasesOnlyUnderVerifiedSelectorPolicy() {
+        String alias = "ngwi-alias-" + "a".repeat(32);
+        String html = DomSanitizer.render(BODY + "\n1\tinput\tnew-form\tknown " + alias + "\t", DEFAULT);
+        assertNotNull(html);
+        assertTrue(DomSanitizer.verifiesSelectorPolicy(html, DEFAULT.trustedSelectors()));
+        assertFalse(DomSanitizer.verifiesSelectorPolicy(html, Set.of("known")));
+        assertFalse(DomSanitizer.verifiesSelectorPolicy("<body><input id=\"not/an/id\"></body>", DEFAULT.trustedSelectors()));
+        assertEquals(java.util.List.of(
+                new DomSanitizer.SelectorToken("input", "id", "new-form", DomSanitizer.SelectorKind.TRUSTED_LITERAL),
+                new DomSanitizer.SelectorToken("input", "class", "known", DomSanitizer.SelectorKind.TRUSTED_LITERAL),
+                new DomSanitizer.SelectorToken("input", "class", alias, DomSanitizer.SelectorKind.SANITIZED_ALIAS)),
+                DomSanitizer.selectorTokens(html, true));
+        var unknown = DomSanitizer.selectorTokens(html, false);
+        assertEquals(3, unknown.size());
+        assertTrue(unknown.stream().allMatch(token -> token.provenance() == DomSanitizer.SelectorKind.UNKNOWN));
+        assertTrue(DomSanitizer.selectorTokens(html.substring(0, html.indexOf(alias)), true).isEmpty(),
+                "An incomplete, paginated tag must not reveal any selector tokens");
+    }
+
     @Test void keepsNavigationAndCaptureOrderAfterLocatorDetailIsTruncated() {
         var collector = new HtmlSnapshotCollector(RUN, DEFAULT, () -> PLENTY, () -> 0);
         collector.enableTimeline();

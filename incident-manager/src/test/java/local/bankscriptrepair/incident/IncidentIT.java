@@ -50,6 +50,7 @@ import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.hintsdk.DomNormalization;
+import local.bankscriptrepair.hintsdk.DomSanitizer;
 import local.bankscriptrepair.hintsdk.DomNormalizationPolicies;
 import local.bankscriptrepair.hintsdk.FailureContext;
 import local.bankscriptrepair.hintsdk.ReleaseEvidence;
@@ -959,6 +960,220 @@ class IncidentIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"selector", "multi", "behavior", "abstain", "sdk", "foreign", "forged"})
+    @EnabledIfEnvironmentVariable(named = "COMPONENT11_PYTHON", matches = ".+")
+    void javaRepairProducesOnlyFencedAndApplicableCandidates(String scenario,
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        String bank = "src/main/java/Bank.java";
+        var sources = new java.util.LinkedHashMap<String, String>();
+        sources.put("bank-script-api/src/main/java/BankScript.java", "interface BankScript { int[] nextPage(); }\n");
+        String html = "<body><form id=\"replacement-form\"></form></body>";
+        String oracle = "if (!Bank.form().equals(\"#replacement-form\")) throw new AssertionError();";
+        sources.put(bank, "class Bank {\n    static String form() { return \"#previous-form\"; }\n}");
+        switch (scenario) {
+            case "multi" -> {
+                sources.put(bank, "class Bank {\n    static String input() { return \"#account-old\"; }\n}\n");
+                sources.put("src/main/java/Names.java",
+                        "class Names {\n    static String confirm() { return \"#confirm-old\"; }\n}\n");
+                sources.put("src/test/java/BankCheck.java",
+                        "class BankCheck {\n    static String expected() { return \"#confirm-old\"; }\n}\n");
+                html = "<body><input id=\"account-current\"><button id=\"confirm-current\">OK</button></body>";
+                oracle = """
+                        if (!Bank.input().equals("#account-current") || !Names.confirm().equals("#confirm-current")
+                                || !BankCheck.expected().equals(Names.confirm())) throw new AssertionError();
+                        """;
+            }
+            case "behavior" -> {
+                sources.put(bank, """
+                        class Bank {
+                            static int total(BankScript pages) {
+                                int[] page = pages.nextPage();
+                                return page == null ? 0 : page[0];
+                            }
+                        }
+                        """);
+                html = "<body><table><tr><td>1</td></tr></table><button id=\"next-page\">Next</button></body>";
+                oracle = """
+                        var pages = java.util.Arrays.asList(new int[] {2, 5}, new int[] {8}, new int[0], new int[] {1, 3}).iterator();
+                        if (Bank.total(() -> pages.hasNext() ? pages.next() : null) != 19
+                                || Bank.total(() -> null) != 0) throw new AssertionError();
+                        """;
+            }
+            case "abstain" -> html = "<body><div></div></body>";
+            case "foreign" -> sources.put("incident-manager/src/main/java/Foreign.java", "class Foreign {}\n");
+        }
+        if (scenario.equals("selector")) html = html.replace("</form>",
+                "<input name=\"ngwi-alias-" + "a".repeat(32) + "\"></form>");
+        boolean pagination = scenario.equals("behavior");
+        try (var snapshot = new EvidenceFixture(now(), "<body><div></div></body>", html,
+                     pagination ? BankOperation.GET_TRANSACTIONS : BankOperation.LOGIN,
+                     pagination ? PageRole.TRANSACTIONS : PageRole.LOGIN_FORM);
+             var app = investigationApp(root, snapshot, 900000, sources, true)) {
+            var trustedSelectors = java.util.Set.of("replacement-form", "account-current", "confirm-current");
+            if (List.of("selector", "multi").contains(scenario)) {
+                assertTrue(DomSanitizer.verifiesSelectorPolicy(snapshot.failureHtml, trustedSelectors));
+                snapshot.selectorPolicy = DomSanitizer.SELECTOR_POLICY_V1;
+            }
+            activate("bank", 0, "r1", A);
+            db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
+            assertEquals(IncidentIntake.Result.ACCEPTED, accept(snapshot.failureEvent(snapshot.failureHtml)));
+            UUID diagnosis = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
+            await(() -> "COMPLETED".equals(diagnosisValue(diagnosis, "state")));
+            String base = repairUrl(app).replace("/repair/", "/investigation/");
+            var admitted = investigationRequest(base, "admit/" + diagnosis, INVESTIGATION_OPERATOR, null, null);
+            UUID parent = FailureEvent.JSON.readValue(admitted.body(), InvestigationQueue.Admission.class).job();
+            var claim = claimInvestigation(base);
+            assertEquals(409, investigationRequest(base, "java-repair/admit/" + parent,
+                    INVESTIGATION_OPERATOR, null, null).statusCode());
+            var context = investigationAction(base, claim, "INCIDENT", "{}");
+            String script = "";
+            for (var file : context.path("data").path("sourceFiles")) {
+                if (file.path("path").asText().equals(bank)) script = file.path("id").asText();
+            }
+            var runtime = investigationAction(base, claim, "RUN_EVIDENCE", "{\"offset\":0}");
+            assertEquals("OK", runtime.path("status").asText());
+            investigationAction(base, claim, "READ_SOURCE", "{\"file\":\"" + script + "\",\"first\":2,\"last\":2}");
+            String ref = "{\"file\":\"" + script + "\",\"first\":2,\"last\":2,\"evidence\":\"e3\"}";
+            investigationAction(base, claim, "SUBMIT_FINDINGS", """
+                    {"disposition":"FINDINGS","facts":[{"statement":"The recorded operation failed.","evidence":["e2"]}],
+                    "hypotheses":[{"cause":"The prior Java behavior does not match the failing operation.",
+                    "impact":"The operation stops or returns incomplete results.","evidence":["e2"],"counterEvidence":[],
+                    "source":[%s]}],"unresolved":["The implementation needs the current capture."],
+                    "plan":[{"change":"Inspect current operation evidence and adjust the affected Java.",
+                    "test":"Verify the operation against an independent synthetic fixture.","source":[%s]}]}
+                    """.formatted(ref, ref));
+
+            String admitRepair = "java-repair/admit/" + parent;
+            assertEquals(401, investigationRequest(base, admitRepair, INVESTIGATOR, null, null).statusCode());
+            var repair = investigationRequest(base, admitRepair, INVESTIGATION_OPERATOR, null, null);
+            assertEquals(200, repair.statusCode(), repair.body());
+            UUID job = FailureEvent.JSON.readValue(repair.body(), InvestigationQueue.Admission.class).job();
+            assertEquals(repair.body(), investigationRequest(base, admitRepair, INVESTIGATION_OPERATOR, null, null).body());
+            assertEquals(204, investigationRequest(base, "claim", INVESTIGATOR, null, null).statusCode());
+
+            var python = java.nio.file.Path.of(System.getenv("COMPONENT11_WORKFLOW_TEST"))
+                    .resolveSibling("java_repair_managed_fake.py");
+            var process = new ProcessBuilder(System.getenv("COMPONENT11_PYTHON"), python.toString()).redirectErrorStream(true);
+            process.environment().put("INCIDENT_INVESTIGATION_URL", base.replace("/internal/v1/investigation/", ""));
+            process.environment().put("INCIDENT_INVESTIGATION_WORKER_TOKEN", INVESTIGATOR);
+            process.environment().put("C113_TEST_CASE", scenario);
+            process.environment().remove("OPENAI_API_KEY");
+            if (scenario.equals("selector")) {
+                process.environment().put("C113_TEST_PHASE", "interrupt");
+                runOfflineWorkflow(process);
+                var lease = db.sql("SELECT claim_key,fence FROM investigation_job WHERE job_id=:id").param("id", job)
+                        .query((r, n) -> new InvestigationContract.Lease(r.getObject(1, UUID.class), r.getLong(2))).single();
+                var ticket = db.sql("SELECT ticket FROM investigation_turn WHERE job_id=:id AND receipt IS NULL")
+                        .param("id", job).query(UUID.class).single();
+                db.sql("UPDATE investigation_job SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=:id")
+                        .param("id", job).update();
+                assertEquals(409, investigationRequest(base, job + "/advance", INVESTIGATOR, lease,
+                        new InvestigationContract.Advance(ticket)).statusCode());
+                process.environment().put("C113_TEST_PHASE", "recover");
+            }
+            runOfflineWorkflow(process);
+            var status = FailureEvent.JSON.readTree(investigationRequest(base, job + "/status",
+                    INVESTIGATION_OPERATOR, null, null).body());
+            String candidatePath = "java-repair/" + job + "/candidate";
+            assertEquals(401, investigationRequest(base, candidatePath, INVESTIGATOR, null, null).statusCode());
+            var reply = investigationRequest(base, candidatePath, INVESTIGATION_OPERATOR, null, null);
+            if (List.of("abstain", "sdk", "foreign", "forged").contains(scenario)) {
+                boolean unauthorized = List.of("sdk", "foreign").contains(scenario);
+                assertEquals(unauthorized ? "BLOCKED" : "ABSTAINED", status.path("state").asText());
+                if (unauthorized) assertEquals("TOOL_DECISION_INVALID", status.path("diagnostic").asText());
+                if (scenario.equals("forged")) assertEquals(1, db.sql(
+                        "SELECT count(*) FROM investigation_turn WHERE diagnostic='REPAIR_EDIT_INVALID'")
+                        .query(Integer.class).single());
+                assertEquals(409, reply.statusCode());
+                assertEquals(0, db.sql("SELECT count(*) FROM java_repair_candidate").query(Integer.class).single());
+                assertEquals(0, db.sql("SELECT count(*) FROM investigation_turn WHERE action->>'tool'='EDIT_SOURCE'")
+                        .query(Integer.class).single());
+            } else {
+                assertEquals("COMPLETED", status.path("state").asText(), status.toString());
+                assertEquals(200, reply.statusCode(), reply.body());
+                var candidate = FailureEvent.JSON.readValue(reply.body(), JavaRepairWorkspace.Candidate.class);
+                assertEquals(1, candidate.version());
+                assertEquals(job, candidate.job());
+                assertEquals(parent, candidate.investigation());
+                assertEquals("c".repeat(40), candidate.source().commit());
+                assertEquals(ReleaseEvidence.sha256(candidate.diff().getBytes(StandardCharsets.UTF_8)), candidate.diffSha256());
+                assertEquals(scenario.equals("multi") ? 3 : 1, candidate.files().size());
+                assertTrue(candidate.evidence().contains("r-e1"));
+                for (var entry : candidate.files()) {
+                    String original = sources.get(entry.path());
+                    assertEquals(ReleaseEvidence.sha256(original.getBytes(StandardCharsets.UTF_8)), entry.originalSha256());
+                    var blob = root.resolve("blobs").resolve(entry.originalSha256() + ".java");
+                    assertEquals(original, java.nio.file.Files.readString(blob));
+                }
+                verifyCandidate(root, sources, candidate, oracle);
+            }
+            assertEquals(0, db.sql("SELECT count(*) FROM repair_job").query(Integer.class).single());
+            assertEquals(0, db.sql("SELECT count(*) FROM investigation_turn WHERE settled_at IS NULL").query(Integer.class).single());
+            if (scenario.equals("selector"))
+                assertEquals(168000, db.sql("SELECT sum(cost_micro) FROM investigation_turn WHERE job_id=:id")
+                        .param("id", job).query(Integer.class).single());
+        }
+    }
+
+    private static tools.jackson.databind.JsonNode investigationAction(String base, InvestigationContract.Claim claim,
+                                                                         String tool, String json) throws Exception {
+        String path = claim.job() + "/";
+        var response = investigationRequest(base, path + "reserve", INVESTIGATOR, claim.lease(), null);
+        assertEquals(200, response.statusCode(), response.body());
+        var ticket = FailureEvent.JSON.readValue(response.body(), InvestigationContract.Ticket.class).ticket();
+        var action = new InvestigationContract.Action(InvestigationContract.Tool.valueOf(tool), FailureEvent.JSON.readTree(json));
+        var record = investigationRequest(base, path + "record", INVESTIGATOR, claim.lease(),
+                new InvestigationContract.Decision(ticket, InvestigationContract.ModelOutcome.SUCCESS, action, 100, 20, null));
+        assertEquals(204, record.statusCode(), record.body());
+        var result = investigationRequest(base, path + "advance", INVESTIGATOR, claim.lease(),
+                new InvestigationContract.Advance(ticket));
+        assertEquals(200, result.statusCode(), result.body());
+        return FailureEvent.JSON.readTree(result.body());
+    }
+
+    private static void verifyCandidate(java.nio.file.Path root, Map<String, String> originals,
+                                        JavaRepairWorkspace.Candidate candidate, String assertion) throws Exception {
+        var workspace = java.nio.file.Files.createDirectory(root.resolve("verification"));
+        for (var source : originals.entrySet()) {
+            var file = workspace.resolve(source.getKey());
+            java.nio.file.Files.createDirectories(file.getParent());
+            java.nio.file.Files.writeString(file, source.getValue());
+        }
+        var javaFiles = new ArrayList<>(originals.keySet());
+        javaFiles.add("Oracle.java");
+        java.nio.file.Files.writeString(workspace.resolve("Oracle.java"),
+                "class Oracle { public static void main(String[] args) { " + assertion + " } }");
+        assertEquals(1, compileAndRun(workspace, javaFiles), "The oracle must fail on the original fixture");
+        var patch = java.nio.file.Files.writeString(root.resolve("candidate.diff"), candidate.diff());
+        assertEquals(0, runIn(workspace, "git", "apply", "--check", patch.toString()));
+        assertEquals(0, runIn(workspace, "git", "apply", patch.toString()));
+        for (var file : candidate.files())
+            assertEquals(file.candidateSha256(), ReleaseEvidence.sha256(java.nio.file.Files.readAllBytes(workspace.resolve(file.path()))));
+        assertEquals(0, compileAndRun(workspace, javaFiles), "The patched fixture must satisfy the independent oracle");
+    }
+
+    private static int compileAndRun(java.nio.file.Path workspace, List<String> files) throws Exception {
+        var bin = java.nio.file.Path.of(System.getProperty("java.home"), "bin");
+        var javac = new ArrayList<>(List.of(bin.resolve("javac").toString(), "-d", "classes"));
+        java.nio.file.Files.createDirectories(workspace.resolve("classes"));
+        javac.addAll(files);
+        assertEquals(0, runIn(workspace, javac.toArray(String[]::new)));
+        return runIn(workspace, bin.resolve("java").toString(), "-cp", "classes", "Oracle");
+    }
+
+    private static int runIn(java.nio.file.Path workspace, String... command) throws Exception {
+        var process = new ProcessBuilder(command).directory(workspace.toFile()).redirectErrorStream(true).start();
+        try {
+            assertTrue(process.waitFor(8, TimeUnit.SECONDS));
+            if (process.exitValue() != 0)
+                System.out.print(new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+            return process.exitValue();
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
+    }
+
     private static InvestigationContract.Claim claimInvestigation(String base) throws Exception {
         var reply = investigationRequest(base, "claim", INVESTIGATOR, null, null);
         assertEquals(200, reply.statusCode(), reply.body());
@@ -972,7 +1187,7 @@ class IncidentIT {
                 .header("Authorization", "Bearer " + token);
         if (lease != null) request.header("Investigation-Lease", lease.key().toString())
                 .header("Investigation-Fence", Long.toString(lease.fence()));
-        if (path.endsWith("/status")) request.GET();
+        if (path.endsWith("/status") || path.endsWith("/candidate")) request.GET();
         else request.POST(payload == null ? java.net.http.HttpRequest.BodyPublishers.noBody()
                 : java.net.http.HttpRequest.BodyPublishers.ofString(FailureEvent.JSON.writeValueAsString(payload)));
         try (var http = java.net.http.HttpClient.newHttpClient()) {
@@ -982,12 +1197,17 @@ class IncidentIT {
 
     private ConfigurableApplicationContext investigationApp(java.nio.file.Path root, EvidenceFixture snapshot, int budget)
             throws Exception {
+        return investigationApp(root, snapshot, budget,
+                Map.of("src/main/java/Bank.java", "class Bank {\n    String form = \"#previous-form\";\n}\n",
+                        "bank-script-api/src/main/java/BankScript.java", "interface BankScript { void run(); }\n"), false);
+    }
+
+    private ConfigurableApplicationContext investigationApp(java.nio.file.Path root, EvidenceFixture snapshot, int budget,
+                                                             Map<String, String> sources, boolean javaRepair) throws Exception {
         var blobs = java.nio.file.Files.createDirectory(root.resolve("blobs"));
         String commit = "c".repeat(40);
         String rows = "source-v1\t" + A + "\tbank-source\t" + commit + "\n";
-        for (var file : Map.of("src/main/java/Bank.java", "class Bank {\n    String form = \"#previous-form\";\n}\n",
-                "bank-script-api/src/main/java/BankScript.java", "interface BankScript { void run(); }\n")
-                .entrySet().stream().sorted((x,y) -> y.getKey().compareTo(x.getKey())).toList()) {
+        for (var file : sources.entrySet().stream().sorted((x,y) -> y.getKey().compareTo(x.getKey())).toList()) {
             byte[] bytes = file.getValue().getBytes(StandardCharsets.UTF_8);
             String hash = ReleaseEvidence.sha256(bytes);
             java.nio.file.Files.write(blobs.resolve(hash + ".java"), bytes);
@@ -1002,7 +1222,7 @@ class IncidentIT {
                         "--incident.diagnosis.snapshot-url=http://127.0.0.1:" + snapshot.server.getAddress().getPort()
                                 + EvidenceFixture.API, "--incident.diagnosis.read-token=" + EvidenceFixture.TOKEN,
                         "--incident.investigation.enabled=true", "--incident.investigation.worker-token=" + INVESTIGATOR,
-                        "--incident.investigation.model=gpt-5.4-mini",
+                        "--incident.investigation.model=gpt-5.4-mini", "--incident.java-repair.enabled=" + javaRepair,
                         "--incident.investigation.operator-token=" + INVESTIGATION_OPERATOR,
                         "--incident.investigation.synthetic-scope=bank:" + A, "--incident.investigation.blobs=" + blobs,
                         "--incident.investigation.daily-micro=" + budget, "--incident.investigation.requests-per-minute=20",
@@ -1274,16 +1494,22 @@ class IncidentIT {
         volatile int failureStatus = 200;
         volatile boolean baselineAvailable = true;
         volatile boolean corruptFailure;
+        volatile String selectorPolicy;
 
         EvidenceFixture(Instant observed) throws IOException {
             this(observed, BASELINE_HTML, FAILURE_HTML);
         }
 
         EvidenceFixture(Instant observed, String baselineHtml, String failureHtml) throws IOException {
+            this(observed, baselineHtml, failureHtml, BankOperation.LOGIN, PageRole.LOGIN_FORM);
+        }
+
+        EvidenceFixture(Instant observed, String baselineHtml, String failureHtml, BankOperation operation, PageRole role)
+                throws IOException {
             this.baselineHtml = baselineHtml;
             this.failureHtml = failureHtml;
-            failure = reference(failureHtml, observed, Outcome.FAILURE);
-            baseline = reference(baselineHtml, observed.minusNanos(1), Outcome.SUCCESS);
+            failure = reference(failureHtml, observed, Outcome.FAILURE, operation, role);
+            baseline = reference(baselineHtml, observed.minusNanos(1), Outcome.SUCCESS, operation, role);
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext(API, this::respond);
             server.start();
@@ -1298,8 +1524,13 @@ class IncidentIT {
         }
 
         static EvidenceReference reference(String html, Instant observed, Outcome outcome) {
+            return reference(html, observed, outcome, BankOperation.LOGIN, PageRole.LOGIN_FORM);
+        }
+
+        private static EvidenceReference reference(String html, Instant observed, Outcome outcome,
+                                                    BankOperation operation, PageRole role) {
             return new EvidenceReference(new RunIdentity(UUID.randomUUID(), "bank", "v1", "r1", A), 0,
-                    observed.getEpochSecond(), observed.getNano(), BankOperation.LOGIN, PageRole.LOGIN_FORM,
+                    observed.getEpochSecond(), observed.getNano(), operation, role,
                     outcome, digest("ngwi-html-structure-v1\n" + html), digest(html), html.length());
         }
 
@@ -1317,8 +1548,8 @@ class IncidentIT {
                 var path = exchange.getRequestURI().getPath().substring(API.length());
                 if (path.equals("/baseline")) {
                     lookups.incrementAndGet();
-                    String scope = "bankId=bank&scriptVersion=v1&artifactDigest=" + A + "&operation=LOGIN"
-                            + "&pageRole=LOGIN_FORM&before=" + failure.observedAt();
+                    String scope = "bankId=bank&scriptVersion=v1&artifactDigest=" + A + "&operation=" + failure.operation()
+                            + "&pageRole=" + failure.pageRole() + "&before=" + failure.observedAt();
                     if (!scope.equals(exchange.getRequestURI().getRawQuery())) reply(exchange, 400, new byte[0]);
                     else if (baselineAvailable) reply(exchange, 200, metadata(baseline));
                     else reply(exchange, 404, new byte[0]);
@@ -1342,6 +1573,8 @@ class IncidentIT {
                     reply(exchange, 200, metadata(baseline));
                 } else if (path.equals("/" + failure.run().runId() + "/0/html")) {
                     String html = corruptFailure ? failureHtml.replace("form", "main") : failureHtml;
+                    if (selectorPolicy != null)
+                        exchange.getResponseHeaders().add(DomSanitizer.SELECTOR_POLICY_HEADER, selectorPolicy);
                     reply(exchange, failureStatus, html.getBytes(StandardCharsets.US_ASCII));
                 } else if (path.equals("/" + baseline.run().runId() + "/0/html")) {
                     baselineReads.incrementAndGet();

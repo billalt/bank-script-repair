@@ -43,3 +43,13 @@ A separately authorized evaluation uses a dedicated synthetic Incident Manager w
 The operator status includes the latest settlement's optional `diagnostic` code. Codes distinguish provider and output failures from rejected tool decisions and findings. Diagnostic records contain no model output or provider error details. The original 20 cases are historical. The [next holdout](tests/investigation_eval/next_holdout/README.md) is kept outside the current runner and awaits a separately approved quality gate.
 
 The [corrected development set](tests/investigation_eval/development_v2/README.md) supports a separate paired comparison. Run `python tests/investigation_comparison.py --ledger <reconciled-ledger.json>` from the AI platform to calculate ceilings, or use `--fixtures` to export the four unlabeled cases. The planner is offline-only. The two provider arms require equivalent synthetic evidence and separate model-scoped queues. Paid execution requires new authorization.
+
+## Component 11.3 Java repair worker
+
+Use the C11.2 synthetic evidence configuration, then enable `INCIDENT_JAVA_REPAIR_ENABLED=true` on Incident Manager. Java repair shares `INCIDENT_INVESTIGATION_DAILY_MICRO` and the investigation rate limit. Both modes default to zero spend. `AI_JAVA_REPAIR_MODEL` defaults to `gpt-6.2-sol` and accepts `gpt-5.4-mini` as an override. The repair worker uses low reasoning effort.
+
+With the investigation operator credential, POST to `/internal/v1/investigation/java-repair/admit/{investigationId}` after C11.2 accepts findings. Poll the returned repair job at `/internal/v1/investigation/{jobId}/status`. Retrieve a completed patch at `/internal/v1/investigation/java-repair/{jobId}/candidate`. An abstention has a reason in the status result and no candidate artifact.
+
+The worker uses the existing loopback `INCIDENT_INVESTIGATION_URL` and `INCIDENT_INVESTIGATION_WORKER_TOKEN`. For separately authorized use, provide `OPENAI_API_KEY` securely, set `AI_JAVA_REPAIR_OPENAI_ENABLED=true`, and run `uv run --locked python -m repair_worker.java_repair` from this module. The offline suite supplies a deterministic provider through the existing `IncidentIT` test harness and requires no API key.
+
+The candidate is an unapplied, source-pinned unified diff. The functional evaluation verified a stale form lookup changing from `#previous-form` to `#replacement-form`, two related control lookups plus their pinned Java test, and a pagination repair that replaces the first-row return with a loop that consumes SDK pages and accumulates their rows. See the [verification and handoff contract](../docs/architecture.md#component-113--autonomous-java-code-repair).

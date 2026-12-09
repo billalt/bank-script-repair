@@ -215,12 +215,13 @@ CLAIM_RESPONSE_BYTES = MAX_TURNS * (8192 * 2 + 256) + 4096
 
 
 class InvestigationApi:
-    def __init__(self, url: str, token: str):
+    def __init__(self, url: str, token: str, *, repair: bool = False):
         address = urlsplit(url)
         if (address.scheme not in ("http", "https") or address.hostname not in ("127.0.0.1", "::1")
                 or address.username or address.password or address.query or address.fragment
                 or address.path not in ("", "/") or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token)):
             raise ValueError("Invalid loopback investigation configuration")
+        self.repair = repair
         self.http = httpx.AsyncClient(base_url=url.rstrip("/") + "/internal/v1/investigation/",
                                       timeout=httpx.Timeout(25, connect=3), trust_env=False, follow_redirects=False,
                                       headers={"Authorization": "Bearer " + token, "Accept-Encoding": "identity"})
@@ -229,7 +230,7 @@ class InvestigationApi:
         if action not in {"claim", "reserve", "record", "advance", "stop"}:
             raise ValueError("Unknown internal action")
         headers = {}
-        route = action
+        route = "java-repair/claim" if self.repair and action == "claim" else action
         if claim is not None:
             route = f"{UUID(claim['job'])}/{action}"
             lease = claim["lease"]
@@ -243,14 +244,20 @@ class InvestigationApi:
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise ApiFailure(422)
                 data = bytearray()
+                limit = 8192
+                if action == "claim":
+                    limit = CLAIM_RESPONSE_BYTES * (2 if self.repair else 1)
                 async for chunk in response.aiter_raw(chunk_size=4096):
-                    if len(data) + len(chunk) > (CLAIM_RESPONSE_BYTES if action == "claim" else 8192):
+                    if len(data) + len(chunk) > limit:
                         raise ApiFailure(422)
                     data.extend(chunk)
-                return json.loads(data, object_pairs_hook=strict_object)
+                result = json.loads(data, object_pairs_hook=strict_object)
+                if self.repair and action == "claim":
+                    return {**result["claim"], "repair": result["repair"]}
+                return result
         except (httpx.HTTPError, TimeoutError) as error:
             raise ApiFailure(503) from error
-        except (ValueError, AttributeError) as error:
+        except (ValueError, AttributeError, KeyError, TypeError) as error:
             raise ApiFailure(422) from error
 
     async def close(self):
@@ -334,7 +341,7 @@ def prompt(turns, last_step=0, decision_schema=InvestigationDecision, correction
     return None
 
 
-def parse_decision(text, schema):
+def parse_decision(text, schema, allowed=None):
     try:
         if len(text.encode()) > 7200:
             return None, "OUTPUT_SIZE_LIMIT"
@@ -344,7 +351,8 @@ def parse_decision(text, schema):
     action = decoded.get("action") if isinstance(decoded, dict) else None
     if isinstance(action, dict) and "tool" in action:
         tool = action["tool"]
-        allowed = {"INCIDENT", "RUN_EVIDENCE"} if schema is InitialInvestigationDecision else TOOLS
+        if allowed is None:
+            allowed = {"INCIDENT", "RUN_EVIDENCE"} if schema is InitialInvestigationDecision else TOOLS
         if not isinstance(tool, str) or tool not in allowed:
             return None, "TOOL_DECISION_INVALID"
     try:
@@ -369,7 +377,12 @@ def available_decision(turns):
     return EvidenceDecision
 
 
-def build_graph(api, provider):
+def build_graph(api, provider, *, repair=False):
+    if repair:
+        from . import java_repair
+    instructions = java_repair.INSTRUCTIONS if repair else INSTRUCTIONS
+    final_tool = "SUBMIT_PATCH" if repair else "SUBMIT_FINDINGS"
+
     async def stop(state):
         await api.call("stop", state["claim"])
         return {"next": END}
@@ -383,8 +396,12 @@ def build_graph(api, provider):
         correction = state["correction"]
         if state["last_step"] >= MAX_TURNS or correction is not None and correction["remainingAttempts"] == 0:
             return await stop(state)
-        decision_schema = available_decision(turns)
-        context = prompt(turns, state["last_step"], decision_schema, correction)
+        if repair:
+            decision_schema = java_repair.RepairDecision
+            context = java_repair.prompt(state["claim"]["repair"], turns, state["last_step"], correction)
+        else:
+            decision_schema = available_decision(turns)
+            context = prompt(turns, state["last_step"], decision_schema, correction)
         if context is None:
             return await stop(state)
         started = monotonic()
@@ -399,7 +416,7 @@ def build_graph(api, provider):
             raise ApiFailure(503)
         try:
             async with asyncio.timeout(45):
-                reply = await provider.complete(state["claim"]["model"], INSTRUCTIONS, context,
+                reply = await provider.complete(state["claim"]["model"], instructions, context,
                                                 decision_schema, OUTPUT_CAP)
         except TimeoutError:
             reply = Reply("RETRYABLE", diagnostic="PROVIDER_TIMEOUT")
@@ -410,7 +427,7 @@ def build_graph(api, provider):
                for n, cap in zip(usage, (INPUT_CAP, OUTPUT_CAP), strict=True)):
             outcome, diagnostic, usage = "INVALID_OUTPUT", "OUTPUT_USAGE_INVALID", (None, None)
         if outcome == "SUCCESS":
-            action, diagnostic = parse_decision(reply.text, decision_schema)
+            action, diagnostic = parse_decision(reply.text, decision_schema, java_repair.TOOLS if repair else None)
             if action is None:
                 outcome = "INVALID_OUTPUT"
         report = {"ticket": ticket["ticket"], "outcome": outcome, "action": action,
@@ -431,7 +448,7 @@ def build_graph(api, provider):
         receipt = await api.call("advance", state["claim"], {"ticket": turns[-1]["ticket"]})
         applied = {**turns[-1], "receipt": receipt}
         return {"turns": [*turns[:-1], applied],
-                "next": END if applied["action"]["tool"] == "SUBMIT_FINDINGS" else "model"}
+                "next": END if applied["action"]["tool"] == final_tool else "model"}
 
     graph = StateGraph(State)
     graph.add_node("restore", route_initial)
@@ -443,26 +460,27 @@ def build_graph(api, provider):
     return graph.compile()
 
 
-async def investigate_once(api, provider):
+async def investigate_once(api, provider, *, repair=False):
     claim = await api.call("claim")
     if claim is None:
         return None
-    if claim["version"] != 1 or claim["model"] not in APPROVED_MODELS:
+    if claim["version"] != 1 or claim["model"] not in APPROVED_MODELS or bool(claim.get("repair")) != repair:
         raise ApiFailure(422)
     with tracing_context(enabled=False):
-        return await build_graph(api, provider).ainvoke(
+        return await build_graph(api, provider, repair=repair).ainvoke(
             {"claim": claim, "turns": claim["turns"], "next": "", "last_step": claim["lastStep"],
              "correction": claim.get("correction")},
             {"recursion_limit": 24})
 
 
-async def run_worker():
-    api = InvestigationApi(os.environ["INCIDENT_INVESTIGATION_URL"], os.environ["INCIDENT_INVESTIGATION_WORKER_TOKEN"])
+async def run_worker(*, repair=False):
+    api = InvestigationApi(os.environ["INCIDENT_INVESTIGATION_URL"], os.environ["INCIDENT_INVESTIGATION_WORKER_TOKEN"],
+                           repair=repair)
     provider = OpenAIProvider(reasoning_effort="low")
     try:
         while True:
             try:
-                result = await investigate_once(api, provider)
+                result = await investigate_once(api, provider, repair=repair)
                 if result is None:
                     await asyncio.sleep(2)
             except ApiFailure as error:

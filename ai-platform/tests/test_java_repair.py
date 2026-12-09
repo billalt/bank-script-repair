@@ -1,0 +1,105 @@
+import json
+import unittest
+
+from repair_worker.investigation import parse_decision
+from repair_worker.java_repair import INSTRUCTIONS, TOOLS, RepairDecision, prompt
+from repair_worker.provider import input_cap
+
+
+def turn(step, tool, arguments, data, ranges=()):
+    return {"step": step, "action": {"tool": tool, "arguments": arguments},
+            "receipt": {"id": f"e{step}", "status": "OK", "data": data, "sourceRanges": list(ranges)}}
+
+
+class JavaRepairPolicyTest(unittest.TestCase):
+    def test_separates_investigation_and_repair_references_when_trimming(self):
+        read = {"file": "f0", "first": 2, "last": 4}
+        investigation = {"findings": {"plan": [{"test": "Verify the complete result."}]}, "evidence": [
+            turn(i, "SNAPSHOT", {"id": "anchor", "offset": i * 1500}, {"sanitizedHtml": "x" * 1500})
+            for i in range(1, 10)
+        ]}
+        current = [
+            turn(1, "READ_SOURCE", read, {"lines": ["    return result;"]}, [read]),
+            turn(2, "EDIT_SOURCE", {"file": "f0", "first": 3, "last": 3, "evidence": "r-e1",
+                                    "lines": ["    record(result);", "    return result;"]}, {"staged": True}),
+        ]
+        content = prompt(investigation, current, 3, {"diagnostic": "REPAIR_EDIT_INVALID", "remainingAttempts": 1})
+        self.assertLessEqual(input_cap(INSTRUCTIONS, content, RepairDecision), 16000)
+        result = json.loads(content)
+        self.assertEqual("OMITTED_FOR_CONTEXT_LIMIT", result["untrustedEvidence"][0]["receipt"]["data"]["excerpt"])
+        self.assertEqual("r-e1", result["citationGuide"]["sourceRanges"][0]["evidence"])
+        self.assertIn("e1", result["citationGuide"]["runtimeIds"])
+        self.assertNotIn("r-e2", result["citationGuide"]["evidenceIds"])
+        self.assertEqual("    record(result);", result["stagedEdits"][0]["lines"][0])
+        self.assertEqual(1, result["decisionCorrection"]["remainingAttempts"])
+        self.assertEqual("e1", current[0]["receipt"]["id"])
+
+    def test_review_surfaces_related_tests_and_live_expectations_after_staging(self):
+        source = {"id": "f0", "path": "module/src/main/java/Status.java", "sdk": False}
+        test = {"id": "f1", "path": "module/src/test/java/StatusTest.java", "sdk": False}
+        unread = {"id": "f2", "path": "src/test/java/OtherTest.java", "sdk": False}
+        investigation = {
+            "findings": {},
+            "evidence": [
+                turn(1, "INCIDENT", {}, {"sourceFiles": [source, test, unread]}),
+                *[turn(i, "SNAPSHOT", {"id": "anchor", "offset": i * 1500},
+                       {"sanitizedHtml": "x" * 1500}) for i in range(2, 10)],
+            ],
+        }
+
+        def read(step, file, first, *lines):
+            span = {"file": file["id"], "first": first, "last": first + len(lines) - 1}
+            return turn(step, "READ_SOURCE", span, {"file": file, "range": span, "lines": lines}, [span])
+
+        def edit(step, file, first, evidence, *lines):
+            args = {"file": file["id"], "first": first, "last": first, "evidence": evidence, "lines": list(lines)}
+            return turn(step, "EDIT_SOURCE", args, {"staged": True})
+
+        current = [
+            read(1, source, 11, '    return "older status";', '    return "retired status";'),
+            read(2, test, 4, '    assertEquals("retired status", status());',
+                 '    assertNotEquals("older status", status());'),
+            edit(3, source, 12, "r-e1", '    return "current status";'),
+        ]
+        result = json.loads(prompt(investigation, current, 3, None))
+        review = result["candidateReview"]
+        self.assertEqual([{"file": "f1", "path": test["path"], "read": True, "edited": False},
+                          {"file": "f2", "path": unread["path"], "read": False, "edited": False}],
+                         review["testFiles"])
+        self.assertEqual([{"file": "f1", "line": 4, "literal": '"retired status"', "evidence": "r-e2"}],
+                         review["remainingReferencesToRemovedLiterals"])
+        self.assertEqual("OMITTED_FOR_CONTEXT_LIMIT", result["untrustedEvidence"][0]["receipt"]["data"]["excerpt"])
+
+        current.append(edit(4, test, 4, "r-e2", '    assertEquals("current status", status());'))
+        review = json.loads(prompt(investigation, current, 4, None))["candidateReview"]
+        self.assertTrue(review["testFiles"][0]["edited"])
+        self.assertEqual([], review["remainingReferencesToRemovedLiterals"])
+
+    def test_review_keeps_an_old_literal_when_a_staged_test_still_references_it(self):
+        source = {"id": "f0", "path": "src/main/java/Format.java"}
+        test = {"id": "f1", "path": "src/test/java/FormatTest.java"}
+        source_range = {"file": "f0", "first": 1, "last": 1}
+        test_range = {"file": "f1", "first": 1, "last": 1}
+        current = [
+            turn(1, "READ_SOURCE", source_range,
+                 {"file": source, "range": source_range, "lines": ['return "old";']}, [source_range]),
+            turn(2, "READ_SOURCE", test_range,
+                 {"file": test, "range": test_range, "lines": ['assertEquals("old", value());']}, [test_range]),
+            turn(3, "EDIT_SOURCE", {**source_range, "evidence": "r-e1", "lines": ['return "new";']}, {"staged": True}),
+            turn(4, "EDIT_SOURCE", {**test_range, "evidence": "r-e2",
+                                    "lines": ['assertNotEquals("old", value());']}, {"staged": True}),
+        ]
+        review = json.loads(prompt({"findings": {}, "evidence": []}, current, 4, None))["candidateReview"]
+        self.assertEqual('"old"', review["remainingReferencesToRemovedLiterals"][0]["literal"])
+        self.assertTrue(review["testFiles"][0]["edited"])
+
+    def test_only_accepts_typed_repairs_to_source_handles(self):
+        def parse(tool, **arguments):
+            return parse_decision(json.dumps({"action": {"tool": tool, "arguments": arguments}}), RepairDecision, TOOLS)
+
+        self.assertEqual((None, "TOOL_DECISION_INVALID"), parse("SHELL", command="fixture"))
+        self.assertEqual((None, "TOOL_DECISION_INVALID"), parse("SUBMIT_FINDINGS", disposition="FINDINGS"))
+        edit = {"first": 4, "last": 4, "evidence": "e2", "lines": ["        if (next == null) return result;",
+                                                                 "        result.addAll(next);"]}
+        self.assertEqual((None, "OUTPUT_SCHEMA_INVALID"), parse("EDIT_SOURCE", file="../Bank.java", **edit))
+        self.assertEqual("EDIT_SOURCE", parse("EDIT_SOURCE", file="f2", **edit)[0]["tool"])

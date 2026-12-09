@@ -1,6 +1,7 @@
 package local.bankscriptrepair.snapshot;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
@@ -24,6 +25,7 @@ import software.amazon.awssdk.core.exception.SdkException;
 
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
+import local.bankscriptrepair.hintsdk.DomSanitizer;
 import local.bankscriptrepair.hintsdk.SnapshotSubmission;
 
 @RestController
@@ -32,11 +34,14 @@ final class SnapshotController {
     private final SnapshotStorage storage;
     private final SnapshotIngestion ingestion;
     private final RunEvidenceStore runEvidence;
+    private final SnapshotSettings settings;
 
-    SnapshotController(SnapshotStorage storage, SnapshotIngestion ingestion, RunEvidenceStore runEvidence) {
+    SnapshotController(SnapshotStorage storage, SnapshotIngestion ingestion, RunEvidenceStore runEvidence,
+                       SnapshotSettings settings) {
         this.storage = storage;
         this.ingestion = ingestion;
         this.runEvidence = runEvidence;
+        this.settings = settings;
     }
 
     @GetMapping("/runs/{runId}/evidence")
@@ -70,9 +75,12 @@ final class SnapshotController {
     ResponseEntity<byte[]> html(@PathVariable("runId") UUID runId, @PathVariable("observationNo") int observationNo) {
         SnapshotIngestion.validateNumber(observationNo);
         byte[] html = storage.html(new SnapshotObservation.Id(runId, observationNo));
-        return ResponseEntity.ok().contentType(MediaType.APPLICATION_OCTET_STREAM)
+        var response = ResponseEntity.ok().contentType(MediaType.APPLICATION_OCTET_STREAM)
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"snapshot.html\"")
-                .header("Content-Security-Policy", "default-src 'none'; sandbox").body(html);
+                .header("Content-Security-Policy", "default-src 'none'; sandbox");
+        if (DomSanitizer.verifiesSelectorPolicy(new String(html, StandardCharsets.US_ASCII), settings.trustedSelectors()))
+            response.header(DomSanitizer.SELECTOR_POLICY_HEADER, DomSanitizer.SELECTOR_POLICY_V1);
+        return response.body(html);
     }
 
     @GetMapping("/orphans")

@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
@@ -22,6 +23,11 @@ public final class DomSanitizer {
     private static final List<String> ATTRIBUTES = List.of("id", "class", "name");
     private static final Pattern ALIAS = Pattern.compile("ngwi-alias-[a-f0-9]{32}");
     private static final Pattern LITERAL = Pattern.compile("[A-Za-z_][A-Za-z0-9_-]{0,63}");
+    public static final String SELECTOR_POLICY_HEADER = "Snapshot-Selector-Policy";
+    public static final String SELECTOR_POLICY_V1 = "ngwi-dom-sanitizer-v1";
+    private static final Pattern SELECTOR_ATTRIBUTE = Pattern.compile(" (id|class|name)=\"([^\"]*)\"");
+    private static final Pattern OPEN_TAG = Pattern.compile("<([a-z]+)(?: (?:id|class|name)=\"[A-Za-z0-9_ -]+\")*>");
+    private static final int MAX_RECEIPT_SELECTORS = 24;
     private static final Pattern DEPTH = Pattern.compile("0|[1-9][0-9]?");
 
     private DomSanitizer() {}
@@ -96,6 +102,51 @@ public final class DomSanitizer {
         return html.length() <= maxBytes ? html.toString() : null;
     }
 
+    /**
+     * Recheck the selector policy on stored canonical output before advertising it on the read API.
+     * Stored HTML has already passed render during ingestion. A changed allowlist can only withdraw trust.
+     */
+    public static boolean verifiesSelectorPolicy(String sanitizedHtml, Set<String> trustedSelectors) {
+        var attrs = SELECTOR_ATTRIBUTE.matcher(sanitizedHtml);
+        while (attrs.find()) {
+            for (String token : attrs.group(2).split(" ", -1)) {
+                if (!allowedToken(token, trustedSelectors)) return false;
+            }
+        }
+        return true;
+    }
+
+    public enum SelectorKind { TRUSTED_LITERAL, SANITIZED_ALIAS, UNKNOWN }
+    public record SelectorToken(String tag, String attribute, String token, SelectorKind provenance) {}
+
+    /** Describe only complete, already-visible attributes within a verified ASCII HTML excerpt. */
+    public static List<SelectorToken> selectorTokens(String htmlExcerpt, boolean verifiedPolicy) {
+        var tokens = new LinkedHashSet<SelectorToken>();
+        var tags = OPEN_TAG.matcher(htmlExcerpt);
+        while (tags.find()) {
+            if (!TAGS.contains(tags.group(1))) continue;
+            var attrs = SELECTOR_ATTRIBUTE.matcher(tags.group());
+            while (attrs.find()) {
+                for (String token : attrs.group(2).split(" ", -1)) {
+                    SelectorKind kind = SelectorKind.UNKNOWN;
+                    if (verifiedPolicy) {
+                        if (ALIAS.matcher(token).matches()) kind = SelectorKind.SANITIZED_ALIAS;
+                        else if (LITERAL.matcher(token).matches() && !token.startsWith("ngwi-alias-"))
+                            kind = SelectorKind.TRUSTED_LITERAL;
+                    }
+                    tokens.add(new SelectorToken(tags.group(1), attrs.group(1), token, kind));
+                    if (tokens.size() == MAX_RECEIPT_SELECTORS) return List.copyOf(tokens);
+                }
+            }
+        }
+        return List.copyOf(tokens);
+    }
+
+    private static boolean allowedToken(String token, Set<String> trustedSelectors) {
+        return ALIAS.matcher(token).matches() || (trustedSelectors.contains(token) && LITERAL.matcher(token).matches()
+                && !token.startsWith("ngwi-alias-"));
+    }
+
     private static boolean writeAttribute(StringBuilder html, String attribute, String value, Set<String> trustedSelectors) {
         if (value.isEmpty()) {
             return true;
@@ -106,7 +157,7 @@ public final class DomSanitizer {
             return false;
         }
         for (String token : tokens) {
-            if (!(trustedSelectors.contains(token) && LITERAL.matcher(token).matches()) && !ALIAS.matcher(token).matches()) {
+            if (!allowedToken(token, trustedSelectors)) {
                 return false;
             }
             ordered.add(token);

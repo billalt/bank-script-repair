@@ -41,6 +41,7 @@ import tools.jackson.databind.node.ObjectNode;
 import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
+import local.bankscriptrepair.hintsdk.DomSanitizer;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot.RunIdentity;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -226,7 +227,10 @@ class SnapshotStorageIT {
         var metadata = send(evidenceRequest(path));
         assertStatus(200, metadata);
         assertEquals(run.runId().toString(), JSON.readTree(metadata.body()).path("run").path("runId").asString());
-        assertEquals(evidence.html(), send(evidenceRequest(path + "/html")).body());
+        var verifiedHtml = send(evidenceRequest(path + "/html"));
+        assertEquals(evidence.html(), verifiedHtml.body());
+        assertEquals(List.of(DomSanitizer.SELECTOR_POLICY_V1),
+                verifiedHtml.headers().allValues(DomSanitizer.SELECTOR_POLICY_HEADER));
         assertStatus(401, send(post(input.toString(), evidenceToken)));
         assertStatus(401, send(evidenceRequest("/orphans")));
         objects.putObject(request -> request.bucket(bucket).key(evidence.key()),

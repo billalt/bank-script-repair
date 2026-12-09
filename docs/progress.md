@@ -20,8 +20,9 @@ The project is a local proof of concept for learning and demonstrating autonomou
 - **Component 11 · AI Java Repair Agent.** Gate 3 evaluation completed. Production rollout remains gated on quality, provenance and capacity. [Component 11 verification](architecture.md#component-11-gate-3-verification)
 - **Component 11.1 · Generalized evidence collection.** Bounded run timelines and authenticated evidence retrieval. [Architecture](architecture.md#component-111--generalized-evidence-collection)
 - **Component 11.2 · Autonomous investigation — POC complete.** Opt-in read-only investigation with job-scoped tools and durable evidence requests. GPT-6.2 Sol demonstrated grounded findings and abstention. [Paired comparison](architecture.md#paired-comparison-and-poc-decision)
-- **Component 11.3 · General Java repair — next.** Connect the findings to bounded repair generation and end-to-end verification on the synthetic workflow.
-- **Later work.** Repair testing, engineer approval, and dashboard.
+- **Component 11.3 · General Java repair — functional POC complete.** Live single-selector, multi-file, pagination and abstention cases passed. C12 is next. [Architecture](architecture.md#component-113--autonomous-java-code-repair)
+- **Component 12 · Independent repair validation — next.** Apply candidate diffs to isolated copies of the pinned source and verify compilation, target behavior, and preservation checks.
+- **Later work.** Engineer approval and dashboard.
 
 ## Component 11.1 · Generalized evidence collection
 
@@ -78,6 +79,17 @@ The project is a local proof of concept for learning and demonstrating autonomou
 - The comparison used 54 calls, $0.221612 in measured token usage and $2.288 in reservations. Cumulative reservations are $3.848. No unsettled sends, fabricated references or unauthorized tool executions occurred.
 - The exact replacement export selector remains unresolved, and the eight independent holdout cases remain unexecuted.
 - Final checks passed seven focused Python tests, six Java contract and review tests, and two managed Incident Manager tests for recovery and budget enforcement.
+
+## Component 11.3 · Autonomous Java code repair
+
+- Added opt-in repair admission, a job-scoped source overlay, and a fenced unified-diff handoff for C12. The agent can gather more evidence, read SDK contracts, and stage arbitrary scoped Java edits.
+- Managed deterministic scenarios produced three applicable patches. Java 21 oracles failed before the patches and passed after. The insufficient-evidence case abstained. The service rejected SDK and out-of-scope edits and a fabricated receipt. A stale worker could not advance a recorded edit, and recovery resumed it with the original reservation.
+- The authorized four-case GPT-6.2 Sol probe produced an applicable pagination patch and a correct abstention. It abstained on both selector cases, including the multi-file case whose staged edits passed the offline checks. Both selector cases identified missing provenance as the blocker at that checkpoint.
+- The probe used 31 calls and $0.1662655 in rated usage. New reservations were $1.736, with $5.584 reserved cumulatively. The independent C11.2 holdout remains unexecuted. C12 implementation remains pending.
+- Added verified selector provenance to repair receipts. The two-case rerun published both patches and passed the single-selector gate. Both production selectors in the multi-file patch are correct, and the existing login path is preserved. The full oracle still fails on the stale confirmation expectation in `BankCheck.java`.
+- The provenance rerun used 13 calls and $0.0707267 in rated usage. New reservations were $0.728, with $6.312 reserved cumulatively.
+- The agent now reviews staged source edits against related pinned tests before submission. In the single authorized multi-file rerun it updated both production selectors and the affected test's verified expectation. The patch applied cleanly and passed the unchanged Java 21 target and preservation checks.
+- The final rerun used nine calls, $0.0566246 in rated usage and $0.504 in reservations. All four functional scenarios passed across the three cycles. C11.3 totaled 53 calls, $0.2936168 in rated usage and $2.968 in reservations. Cumulative evaluation reservations were $6.816. The independent holdout remains untouched, and C12 implementation remains pending.
 
 ## Design checkpoint · Component 11 Gate 1
 

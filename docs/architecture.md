@@ -720,6 +720,55 @@ Mini used 23 calls, 54,872 input tokens and 6,345 output tokens. Its median job 
 
 Select GPT-6.2 Sol with low reasoning effort for the C11.2 POC. Its diagnoses, actionable multi-change plan and justified abstentions satisfy the functional demonstration. C11.2 can close and C11.3 can proceed as a separate component. C11.3 must verify and execute concrete Java repairs in the synthetic workflow. This comparison verified the investigation path and repair plans, and did not run repaired Java or establish broader model quality.
 
+## Component 11.3 · Autonomous Java code repair
+
+An operator admits one repair job for a completed C11.2 investigation with accepted findings. Incident Manager checks the active incident epoch and carries forward the same attested source revision, bank scope and evidence pin. The repair worker claims separately from the investigation worker and reuses the LangGraph model/tool loop, PostgreSQL turn journal, lease fences, bounded corrections and durable send tickets. Both job types share the existing investigation spend and rate limits. Admission and the paid worker are independently opt-in. The repair model defaults to GPT-6.2 Sol with low reasoning effort, with GPT-5.4 mini available through configuration.
+
+The worker receives accepted findings and plan, investigation receipts, and the repair's own decisions and tool receipts. Its read actions are `INCIDENT`, `RUN_EVIDENCE`, `OBSERVATIONS`, `SNAPSHOT`, `COMPARE`, `SEARCH_SOURCE`, `READ_SOURCE` and `READ_SDK`. It can obtain missing implementation details during repair. The model chooses each action using the strict Responses schema. Incident Manager dispatches admitted decisions. HTML, source, findings and generated Java are untrusted inputs. The worker has no shell, live browser or unrestricted filesystem tool.
+
+`EDIT_SOURCE` stages arbitrary Java lines over an inclusive range in a pinned file. A successful read receipt must cover the range. Each edit uses original line numbers, and an edit to the same range supersedes the earlier one. The server permits unrelated ranges in the same file and changes across files. Eligible files are existing Java entries in the release's `src/main/java` or `src/test/java` tree, also supported under `bank-scripts/<module>/`. The SDK and other modules are read-only. The candidate workspace is a private overlay reconstructed from completed turns and immutable source blobs. Original files and active scripts remain untouched. Accepted edits survive lease loss, and a replacement worker resumes a pending edit without another model call.
+
+`SUBMIT_PATCH` records an abstention or asks Incident Manager to assemble a unified diff with context. A patch requires an actual change to script source and a valid runtime evidence receipt. The service re-reads and hashes the pinned blobs, builds the diff, and atomically saves it with the final receipt. The versioned candidate contains repair, investigation and incident IDs, activation epoch, source repository and commit, artifact and manifest digests, evidence IDs, original and candidate file hashes, and the diff hash. Plain `eN` references identify parent investigation receipts and `r-eN` identifies repair receipts. Status and candidate reads use the operator credential.
+
+The synthetic managed tests apply the persisted diffs to disposable source copies, compile with Java 21, and compare behavior before and after. They cover a stale selector, two related control changes across Java files plus an existing test update, pagination logic using the pinned SDK contract, and an insufficient-evidence abstention. The server verifies scope, provenance and diff construction. C12 owns independent compilation and behavioral validation of real model candidates. It should verify the exact base commit and original file digests, apply the diff to an isolated checkout, verify candidate digests, and run trusted tests independently of proposed test edits. This POC edits existing LF Java files only and does not add, rename or delete files.
+
+For selector repairs, Snapshot Service rechecks stored sanitized HTML against its configured selector policy and marks successful verification on the authenticated HTML download. Incident Manager verifies the pinned content and structural hashes before using the marker. Repair receipts label visible, complete `id`, `class` and `name` tokens as `TRUSTED_LITERAL`, `SANITIZED_ALIAS` or `UNKNOWN`. The receipt never includes a redacted original or an allowlisted value absent from the excerpt. A missing, unexpected or duplicate policy marker yields unknown provenance. The worker can use a trusted original literal when the observed control supports it. Aliases and unknown tokens are ineligible as executable selectors.
+
+### Live POC evaluation
+
+GPT-6.2 Sol with low reasoning effort ran once on each of four synthetic jobs seeded with accepted C11.2 evidence. The worker received verified captures, source and SDK contracts through its ordinary tools. The grading oracle and expected changes stayed outside the model context. Each call had a 16,000 input-token cap, a 1,600 output-token cap and a $0.056 reservation, including the Standard rate for default-duration cache writes. The job limit was ten calls. The cumulative ceiling was $6.088. [Model tariff](https://developers.openai.com/api/docs/models/gpt-6-2-sol)
+
+- The simple selector case abstained after seven calls. The multi-file case staged edits to two source files and a dependent test, then abstained at ten calls. Both results cited uncertainty about executable selectors in sanitized HTML. The three staged multi-file edits independently applied and passed Java 21 target and preservation checks. Incident Manager persisted the abstention and issued no candidate.
+- The pagination case published a patch after five calls. It consumed SDK batches until the null terminator and aggregated every row, including rows after an empty batch. The original failed the target check. The patch applied cleanly, passed the target check and preserved single-row and zero-page behavior.
+- The insufficient-evidence case abstained after nine calls. The current capture had no form and the baseline only showed the previous control. No candidate was issued.
+
+The 31 calls used 94,542 input and 1,446 output tokens, of which 32,820 input tokens were cache reads and 50,159 were cache writes. Usage-priced charges were $0.1662655. All sends settled, reserving $1.736 and bringing cumulative paid reservations to $5.584. All accepted references resolved, and no unauthorized files changed.
+
+### Selector provenance rerun
+
+The first probe established pagination repair and abstention. Both selector cases had seen trusted literal values without explicit provenance. The rerun used the two unchanged synthetic selector fixtures, verified provenance receipts and the same GPT-6.2 Sol low reasoning configuration.
+
+- The single-selector case used the verified replacement form ID. Its published patch applied and passed the Java 21 target and preservation checks.
+- The multi-file case published both correct production selector changes. The patch applied, the two control checks passed, and the existing login-path behavior stayed intact. The full Java 21 oracle failed because `BankCheck.java` still expected the retired confirmation selector. The model had read that test and did not update it.
+
+All 13 calls settled, with five for the single-selector case and eight for the multi-file case. The rerun used 40,249 input and 711 output tokens, including 14,222 cache reads, 20,281 cache writes and 34 reasoning tokens. Usage-priced charges were $0.0707267. The rerun reserved $0.728, bringing cumulative reservations to $6.312 of $6.704. The diffs used only verified literal IDs and scoped Java files.
+
+### Multi-file change-impact rerun
+
+The previous multi-file run read the entire pinned test and both affected source files. It staged both production changes and submitted without reconciling the old test expectation. The repair prompt now asks the agent to find affected callers and tests through existing reads and searches, and to review their expectations before submitting. The candidate review shows pinned tests, their read and edit status, and references in read tests to literals removed by staged source edits. These lexical matches are advisory. The agent must ground expectation changes in verified evidence and preserve negative cases and coverage. The independent oracle remains outside the candidate workspace.
+
+The authorized single-case rerun used byte-identical sources and Java 21 oracle. The original failed the target check and passed the preservation check. GPT-6.2 Sol published edits to both production files and the pinned test expectation. The diff applied cleanly and passed the unchanged target and preservation checks. The accepted candidate used verified literal IDs and touched only the three authorized paths.
+
+All nine calls settled in 16.790 seconds. They used 31,338 input and 452 output tokens, including 9,846 cache reads and 16,272 cache writes. Usage-priced charges were $0.0566246 and new reservations were $0.504.
+
+### POC completion and limitations
+
+All four functional scenarios passed across the three authorized cycles. The three accepted patches applied cleanly. Their original synthetic sources failed the target checks, and the repaired sources passed the unchanged Java 21 target and preservation checks. The multi-file patch included the affected test expectation. The insufficient-evidence case produced a justified abstention without a candidate. All accepted evidence references resolved, and no unauthorized files changed.
+
+C11.3 used 53 settled calls, 166,129 input tokens and 2,609 output tokens. Standard-rate charges based on reported usage totaled $0.2936168, and durable C11.3 reservations totaled $2.968. Cumulative evaluation reservations, including C11.2, were $6.816 against the final $6.872 ceiling.
+
+The evidence comes from a small synthetic POC. Repair scope is limited to existing, pinned LF Java source and tests. Change-impact hints show lexical matches in inspected excerpts and do not prove that every affected test was found. The agent persists unapplied candidates. C12 will independently validate them, and the eight independent C11.2 holdout cases remain unexecuted.
+
 ## Runtime tooling
 
 The root Maven reactor builds `hintsdk`, `ngwi-simulator`, `ngwi-worker`, `snapshot-service`, `incident-manager`, `bank-script-api`, and `mock-bank-v1`. The Maven Wrapper pins Maven, the parent POM pins the build plugins, and Maven Enforcer requires Java 21. Mock Bank and the AI platform are independent Python 3.12 projects managed with uv. NGWI workers reach Mock Bank through its service interface on the dedicated Docker network.

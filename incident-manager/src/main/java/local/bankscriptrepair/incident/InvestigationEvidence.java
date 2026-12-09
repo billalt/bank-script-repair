@@ -12,6 +12,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
+import local.bankscriptrepair.hintsdk.DomSanitizer;
 import local.bankscriptrepair.hintsdk.FailureContext;
 import local.bankscriptrepair.hintsdk.ReleaseEvidence;
 import local.bankscriptrepair.hintsdk.RunEvidence;
@@ -75,12 +76,13 @@ class InvestigationEvidence {
                 case INCIDENT -> ok(id, incident(pin));
                 case RUN_EVIDENCE -> run(id, pin, action.args(Page.class).offset());
                 case OBSERVATIONS -> observations(id, pin);
-                case SNAPSHOT -> snapshot(id, pin, action.args(Snapshot.class));
+                case SNAPSHOT -> snapshot(id, pin, action.args(Snapshot.class), work.repair());
                 case COMPARE -> compare(id, pin);
                 case SEARCH_SOURCE -> search(id, pin, action.args(Search.class));
                 case READ_SOURCE, READ_SDK -> read(id, pin, action.args(Read.class), action.tool() == Tool.READ_SDK);
                 case REQUEST_EVIDENCE -> receipt(id, "REQUESTED", Map.of("requestId", work.turn().ticket()), List.of());
                 case SUBMIT_FINDINGS -> ok(id, Map.of("accepted", true));
+                case EDIT_SOURCE, SUBMIT_PATCH -> throw RepairQueue.invalid();
             };
         } catch (SnapshotEvidenceClient.EvidenceFailure e) {
             return receipt(id, e.fault.name(), Map.of(), List.of());
@@ -154,15 +156,19 @@ class InvestigationEvidence {
                 && observation.structuralSha256().equals(ref.structuralSha256());
     }
 
-    private Receipt snapshot(String id, Pin pin, Snapshot args) throws InterruptedException {
+    private Receipt snapshot(String id, Pin pin, Snapshot args, boolean repair) throws InterruptedException {
         var ref = resolve(pin, args.id());
         if (ref == null) return receipt(id, "MISSING", Map.of(), List.of());
-        byte[] bytes = snapshots.verifiedHtml(ref);
+        var view = snapshots.verifiedSnapshot(ref);
+        byte[] bytes = view.html();
         if (args.offset() >= bytes.length) return receipt(id, "OUT_OF_RANGE", Map.of(), List.of());
         int size = Math.min(bytes.length - args.offset(), 1500);
-        return ok(id, Map.of("observation", args.id(), "contentSha256", ref.contentSha256(),
-                "offset", args.offset(), "next", args.offset() + size, "total", bytes.length,
-                "sanitizedHtml", new String(bytes, args.offset(), size, StandardCharsets.US_ASCII)));
+        String excerpt = new String(bytes, args.offset(), size, StandardCharsets.US_ASCII);
+        var data = new java.util.LinkedHashMap<String, Object>(Map.of("observation", args.id(),
+                "contentSha256", ref.contentSha256(), "offset", args.offset(), "next", args.offset() + size,
+                "total", bytes.length, "sanitizedHtml", excerpt));
+        if (repair) data.put("selectorTokens", DomSanitizer.selectorTokens(excerpt, view.verifiedSelectorPolicy()));
+        return ok(id, data);
     }
 
     private Receipt compare(String id, Pin pin) throws InterruptedException {
@@ -175,7 +181,7 @@ class InvestigationEvidence {
                         : left.sha256().equals(right.sha256()) ? "EQUAL" : "DIFFERENT"));
     }
 
-    private List<Entry> inventory(ReleaseEvidence.Source source) throws IOException {
+    List<Entry> inventory(ReleaseEvidence.Source source) throws IOException {
         byte[] manifest = ReleaseEvidence.read(manifests.resolve(source.manifestSha256() + ".tsv"), 8192);
         if (!source.verifies(manifest)) throw new IllegalArgumentException();
         var lines = new String(manifest, StandardCharsets.US_ASCII).lines().skip(1).toList();
@@ -188,13 +194,17 @@ class InvestigationEvidence {
         return entries;
     }
 
-    private List<String> source(Entry entry) throws IOException {
+    String sourceText(Entry entry) throws IOException {
         byte[] bytes = ReleaseEvidence.read(blobs.resolve(entry.digest() + ".java"), Math.min(entry.bytes(), MAX_SOURCE_BYTES));
         if (bytes.length != entry.bytes() || !ReleaseEvidence.sha256(bytes).equals(entry.digest()))
             throw new IllegalArgumentException();
         String text = FailureEvent.utf8(bytes);
         if (containsCredential(text)) throw new IllegalArgumentException();
-        return text.lines().toList();
+        return text;
+    }
+
+    private List<String> source(Entry entry) throws IOException {
+        return sourceText(entry).lines().toList();
     }
 
     private Receipt search(String id, Pin pin, Search args) throws IOException {
