@@ -96,7 +96,7 @@ class IncidentIT {
 
     @BeforeEach void clean() {
         db.sql("TRUNCATE script_registration, incident_inbox CASCADE").update();
-        db.sql("TRUNCATE repair_quota, repair_bank_gate").update();
+        db.sql("TRUNCATE repair_quota, repair_bank_gate, investigation_quota").update();
     }
 
     @AfterAll void close() {
@@ -719,6 +719,296 @@ class IncidentIT {
         }
     }
 
+    private static final String INVESTIGATOR = "test-investigation-worker-" + "w".repeat(16);
+    private static final String INVESTIGATION_OPERATOR = "test-investigation-operator-" + "o".repeat(16);
+
+    @Test @EnabledIfEnvironmentVariable(named = "COMPONENT11_PYTHON", matches = ".+")
+    void investigationResumesUnknownFailureWithoutPolicyAndPersistsGroundedFindings(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        try (var snapshot = repairSnapshots(); var app = investigationApp(root, snapshot, 280000)) {
+            activate("bank", 0, "r1", A);
+            db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
+            var failure = snapshot.failureEvent(snapshot.failureHtml);
+            assertEquals(IncidentIntake.Result.ACCEPTED, accept(failure));
+            var diagnosis = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
+            await(() -> "COMPLETED".equals(diagnosisValue(diagnosis, "state")));
+            assertEquals("INELIGIBLE", diagnosisValue(diagnosis, "preparation_status"));
+            String base = repairUrl(app).replace("/repair/", "/investigation/");
+            assertEquals(401, investigationRequest(base, "admit/" + diagnosis, INVESTIGATOR, null, null).statusCode());
+            var admission = investigationRequest(base,"admit/" + diagnosis, INVESTIGATION_OPERATOR, null, null);
+            assertEquals(200, admission.statusCode(), admission.body());
+            UUID id = FailureEvent.JSON.readValue(admission.body(), InvestigationQueue.Admission.class).job();
+            assertEquals(admission.body(), investigationRequest(base, "admit/" + diagnosis, INVESTIGATION_OPERATOR, null, null).body());
+            assertEquals(401, investigationRequest(base, "claim", INVESTIGATION_OPERATOR, null, null).statusCode());
+
+            var first = claimInvestigation(base);
+            assertEquals(id, first.job());
+            assertEquals(204, investigationRequest(base, "claim", INVESTIGATOR, null, null).statusCode());
+            String path = id + "/";
+            var uncertain = investigationRequest(base, path + "reserve", INVESTIGATOR, first.lease(), null);
+            assertEquals(200, uncertain.statusCode(), uncertain.body());
+            db.sql("UPDATE investigation_job SET lease_until=clock_timestamp()-interval '1 second'").update();
+            var second = claimInvestigation(base);
+            assertEquals(first.lease().fence() + 1, second.lease().fence());
+            assertEquals(409, investigationRequest(base, path + "reserve", INVESTIGATOR, first.lease(), null).statusCode());
+            assertEquals(409, investigationRequest(base, UUID.randomUUID() + "/advance", INVESTIGATOR,
+                    second.lease(), new InvestigationContract.Advance(UUID.randomUUID())).statusCode());
+            assertEquals(409, investigationRequest(base, path + "reserve", INVESTIGATOR, second.lease(), null).statusCode());
+
+            db.sql("UPDATE investigation_turn SET sent_at=clock_timestamp()-interval '66 seconds'").update();
+            var reserved = investigationRequest(base, path + "reserve", INVESTIGATOR, second.lease(), null);
+            assertEquals(200, reserved.statusCode(), reserved.body());
+            var ticket = FailureEvent.JSON.readValue(reserved.body(), InvestigationContract.Ticket.class);
+            var decision = new InvestigationContract.Decision(ticket.ticket(), InvestigationContract.ModelOutcome.SUCCESS,
+                    new InvestigationContract.Action(InvestigationContract.Tool.INCIDENT, FailureEvent.JSON.readTree("{}")), 100, 20, null);
+            assertEquals(204, investigationRequest(base, path + "record", INVESTIGATOR, second.lease(), decision).statusCode());
+            assertEquals(204, investigationRequest(base, path + "record", INVESTIGATOR, second.lease(), decision).statusCode());
+            db.sql("UPDATE investigation_job SET lease_until=clock_timestamp()-interval '1 second'").update();
+            var python = java.nio.file.Path.of(System.getenv("COMPONENT11_WORKFLOW_TEST")).resolveSibling("investigation_managed_fake.py");
+            var process = new ProcessBuilder(System.getenv("COMPONENT11_PYTHON"), python.toString()).redirectErrorStream(true);
+            process.environment().put("INCIDENT_INVESTIGATION_URL", base.replace("/internal/v1/investigation/", ""));
+            process.environment().put("INCIDENT_INVESTIGATION_WORKER_TOKEN", INVESTIGATOR);
+            process.environment().remove("OPENAI_API_KEY");
+            runOfflineWorkflow(process);
+            assertEquals("COMPLETED", db.sql("SELECT state FROM investigation_job").query(String.class).single());
+            assertEquals(1, db.sql("SELECT count(*) FROM investigation_evidence_request").query(Integer.class).single());
+            assertEquals(1, db.sql("SELECT count(*) FROM investigation_turn WHERE settled_at IS NULL").query(Integer.class).single());
+            assertEquals(1, db.sql("SELECT count(*) FROM investigation_turn WHERE action->>'tool'='INCIDENT'").query(Integer.class).single());
+            assertEquals(0, db.sql("SELECT count(*) FROM repair_job").query(Integer.class).single());
+            assertEquals(401, investigationRequest(base, path + "status", INVESTIGATOR, null, null).statusCode());
+            var status = investigationRequest(base, path + "status", INVESTIGATION_OPERATOR, null, null);
+            assertEquals(200, status.statusCode());
+            assertTrue(status.body().contains("expected form locator"));
+        }
+    }
+
+    @Test void investigationCannotSpendPastBudgetOrReuseEvidenceAfterIncidentCloses(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        try (var snapshot = repairSnapshots(); var app = investigationApp(root, snapshot, 24000)) {
+            activate("bank", 0, "r1", A);
+            db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
+            assertEquals(IncidentIntake.Result.ACCEPTED, accept(snapshot.failureEvent(snapshot.failureHtml)));
+            UUID diagnosis = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
+            await(() -> "COMPLETED".equals(diagnosisValue(diagnosis, "state")));
+            String base = repairUrl(app).replace("/repair/", "/investigation/");
+            assertEquals(200, investigationRequest(base, "admit/" + diagnosis, INVESTIGATION_OPERATOR, null, null).statusCode());
+            var claim = claimInvestigation(base);
+            String path = claim.job() + "/";
+            var reserved = investigationRequest(base, path + "reserve", INVESTIGATOR, claim.lease(), null);
+            assertEquals(200, reserved.statusCode(), reserved.body());
+            var ticket = FailureEvent.JSON.readValue(reserved.body(), InvestigationContract.Ticket.class);
+            var decision = new InvestigationContract.Decision(ticket.ticket(), InvestigationContract.ModelOutcome.SUCCESS,
+                    new InvestigationContract.Action(InvestigationContract.Tool.SNAPSHOT,
+                            FailureEvent.JSON.readTree("{\"id\":\"anchor\",\"offset\":0}")), 100, 20, null);
+            assertEquals(204, investigationRequest(base, path + "record", INVESTIGATOR, claim.lease(), decision).statusCode());
+            snapshot.corruptFailure = true;
+            var advance = new InvestigationContract.Advance(ticket.ticket());
+            var corrupt = investigationRequest(base, path + "advance", INVESTIGATOR, claim.lease(), advance);
+            assertEquals(200, corrupt.statusCode(), corrupt.body());
+            assertEquals("CORRUPT", FailureEvent.JSON.readTree(corrupt.body()).path("status").asText());
+            snapshot.corruptFailure = false;
+            assertEquals(corrupt.body(), investigationRequest(base, path + "advance", INVESTIGATOR, claim.lease(), advance).body());
+            assertEquals(429, investigationRequest(base, path + "reserve", INVESTIGATOR, claim.lease(), null).statusCode());
+            assertEquals(24000, db.sql("SELECT sum(cost_micro) FROM investigation_turn").query(Integer.class).single());
+
+            UUID incident = db.sql("SELECT incident_id FROM incident").query(UUID.class).single();
+            assertTrue(ledger.resolve(incident));
+            assertEquals(409, investigationRequest(base, path + "advance", INVESTIGATOR, claim.lease(), advance).statusCode());
+        }
+    }
+
+    @Test void investigationPersistsCorrectionsAcrossFencesAndStopsAfterTwoAttempts(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        try (var snapshot = repairSnapshots(); var app = investigationApp(root, snapshot, 120000)) {
+            activate("bank", 0, "r1", A);
+            db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
+            assertEquals(IncidentIntake.Result.ACCEPTED, accept(snapshot.failureEvent(snapshot.failureHtml)));
+            UUID diagnosis = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
+            await(() -> "COMPLETED".equals(diagnosisValue(diagnosis, "state")));
+            String base = repairUrl(app).replace("/repair/", "/investigation/");
+            assertEquals(200, investigationRequest(base, "admit/" + diagnosis, INVESTIGATION_OPERATOR, null, null).statusCode());
+            var first = claimInvestigation(base);
+            String path = first.job() + "/";
+            var accepted = reserveInvestigation(base, first);
+            var initial = new InvestigationContract.Decision(accepted.ticket(), InvestigationContract.ModelOutcome.SUCCESS,
+                    new InvestigationContract.Action(InvestigationContract.Tool.INCIDENT,
+                            FailureEvent.JSON.readTree("{}")), 300, 50, null);
+            assertEquals(204, investigationRequest(base, path + "record", INVESTIGATOR, first.lease(), initial).statusCode());
+            var advance = new InvestigationContract.Advance(accepted.ticket());
+            var originalReceipt = investigationRequest(base, path + "advance", INVESTIGATOR, first.lease(), advance);
+            assertEquals(200, originalReceipt.statusCode());
+
+            var ticket = reserveInvestigation(base, first);
+            var bad = invalidInvestigationFindings(ticket);
+            var rejected = investigationRequest(base, path + "record", INVESTIGATOR, first.lease(), bad);
+            assertEquals(200, rejected.statusCode(), rejected.body());
+            var correction = FailureEvent.JSON.readValue(rejected.body(), InvestigationContract.Rejection.class);
+            assertEquals(InvestigationContract.Diagnostic.FINDINGS_REFERENCE_INVALID, correction.diagnostic());
+            assertEquals(2, correction.correction().remainingAttempts());
+            assertEquals(rejected.body(), investigationRequest(base, path + "record", INVESTIGATOR, first.lease(), bad).body());
+            assertEquals(409, investigationRequest(base, path + "advance", INVESTIGATOR, first.lease(),
+                    new InvestigationContract.Advance(ticket.ticket())).statusCode());
+
+            db.sql("UPDATE investigation_job SET lease_until=clock_timestamp()-interval '1 second'").update();
+            var recovered = claimInvestigation(base);
+            assertEquals(correction.correction(), recovered.correction());
+            assertEquals(2, recovered.lastStep());
+            assertEquals(List.of("e1"), recovered.turns().stream().map(t -> t.receipt().id()).toList());
+            assertEquals(409, investigationRequest(base, path + "reserve", INVESTIGATOR, first.lease(), null).statusCode());
+            assertEquals(409, investigationRequest(base, path + "record", INVESTIGATOR, first.lease(), bad).statusCode());
+            var replay = investigationRequest(base, path + "advance", INVESTIGATOR, recovered.lease(), advance);
+            assertEquals(200, replay.statusCode());
+            assertEquals(FailureEvent.JSON.readTree(originalReceipt.body()), FailureEvent.JSON.readTree(replay.body()));
+
+            for (int remaining : List.of(1, 0)) {
+                var attempt = reserveInvestigation(base, recovered);
+                var response = investigationRequest(base, path + "record", INVESTIGATOR, recovered.lease(),
+                        invalidInvestigationFindings(attempt));
+                assertEquals(200, response.statusCode(), response.body());
+                var result = FailureEvent.JSON.readValue(response.body(), InvestigationContract.Rejection.class);
+                if (remaining == 0) assertNull(result.correction());
+                else assertEquals(remaining, result.correction().remainingAttempts());
+            }
+            assertEquals(409, investigationRequest(base, path + "reserve", INVESTIGATOR, recovered.lease(), null).statusCode());
+            var status = FailureEvent.JSON.readTree(
+                    investigationRequest(base, path + "status", INVESTIGATION_OPERATOR, null, null).body());
+            assertEquals("CORRECTION_EXHAUSTED", status.path("reason").asText());
+            assertEquals("FINDINGS_REFERENCE_INVALID", status.path("diagnostic").asText());
+            assertEquals(3, db.sql("""
+                    SELECT count(*) FROM investigation_turn WHERE settled_at IS NOT NULL AND action IS NULL AND receipt IS NULL
+                        AND input_used=300 AND output_used=50 AND cost_micro=24000 AND outcome='CORRECTABLE_OUTPUT'
+                    """).query(Integer.class).single());
+            assertEquals(96000, db.sql("SELECT sum(cost_micro) FROM investigation_turn").query(Integer.class).single());
+        }
+    }
+
+    private static InvestigationContract.Ticket reserveInvestigation(String base, InvestigationContract.Claim claim)
+            throws Exception {
+        var reply = investigationRequest(base, claim.job() + "/reserve", INVESTIGATOR, claim.lease(), null);
+        assertEquals(200, reply.statusCode(), reply.body());
+        return FailureEvent.JSON.readValue(reply.body(), InvestigationContract.Ticket.class);
+    }
+
+    private static InvestigationContract.Decision invalidInvestigationFindings(InvestigationContract.Ticket ticket) {
+        return new InvestigationContract.Decision(ticket.ticket(), InvestigationContract.ModelOutcome.SUCCESS,
+                new InvestigationContract.Action(InvestigationContract.Tool.SUBMIT_FINDINGS,
+                        FailureEvent.JSON.readTree("""
+                                {"disposition":"ABSTAIN","facts":[{"statement":"Synthetic finding","evidence":["e9"]}],
+                                 "hypotheses":[],"unresolved":["What happened?"],"plan":[]}
+                                """)), 300, 50, null);
+    }
+
+    @Test void investigationChargesALostCorrectionAndCanAcceptAGroundedAbstention(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        try (var snapshot = repairSnapshots(); var app = investigationApp(root, snapshot, 120000)) {
+            activate("bank", 0, "r1", A);
+            db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
+            assertEquals(IncidentIntake.Result.ACCEPTED, accept(snapshot.failureEvent(snapshot.failureHtml)));
+            UUID diagnosis = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
+            await(() -> "COMPLETED".equals(diagnosisValue(diagnosis, "state")));
+            String base = repairUrl(app).replace("/repair/", "/investigation/");
+            assertEquals(200, investigationRequest(base, "admit/" + diagnosis, INVESTIGATION_OPERATOR, null, null).statusCode());
+            var original = claimInvestigation(base);
+            String path = original.job() + "/";
+            var early = reserveInvestigation(base, original);
+            var premature = new InvestigationContract.Decision(early.ticket(), InvestigationContract.ModelOutcome.SUCCESS,
+                    new InvestigationContract.Action(InvestigationContract.Tool.SUBMIT_FINDINGS,
+                            FailureEvent.JSON.readTree("""
+                                    {"disposition":"ABSTAIN","facts":[],"hypotheses":[],
+                                     "unresolved":["Did navigation finish?"],"plan":[]}
+                                    """)), 300, 50, null);
+            var rejection = investigationRequest(base, path + "record", INVESTIGATOR, original.lease(), premature);
+            assertEquals(200, rejection.statusCode());
+            assertEquals("INVESTIGATION_RUNTIME_PENDING",
+                    FailureEvent.JSON.readTree(rejection.body()).path("diagnostic").asText());
+            var context = reserveInvestigation(base, original);
+            var originalDecision = new InvestigationContract.Decision(context.ticket(), InvestigationContract.ModelOutcome.SUCCESS,
+                    new InvestigationContract.Action(InvestigationContract.Tool.OBSERVATIONS,
+                            FailureEvent.JSON.readTree("{}")), 300, 50, null);
+            assertEquals(204, investigationRequest(base, path + "record", INVESTIGATOR, original.lease(),
+                    originalDecision).statusCode());
+            assertEquals(200, investigationRequest(base, path + "advance", INVESTIGATOR, original.lease(),
+                    new InvestigationContract.Advance(context.ticket())).statusCode());
+            var bad = invalidInvestigationFindings(reserveInvestigation(base, original));
+            assertEquals(200, investigationRequest(base, path + "record", INVESTIGATOR, original.lease(), bad).statusCode());
+            var lost = reserveInvestigation(base, original);
+
+            db.sql("UPDATE investigation_job SET lease_until=clock_timestamp()-interval '1 second'").update();
+            var recovered = claimInvestigation(base);
+            assertEquals(4, recovered.lastStep());
+            assertEquals(1, recovered.correction().remainingAttempts());
+            assertEquals(409, investigationRequest(base, path + "reserve", INVESTIGATOR, recovered.lease(), null).statusCode());
+            db.sql("UPDATE investigation_turn SET sent_at=clock_timestamp()-interval '66 seconds' WHERE ticket=:ticket")
+                    .param("ticket", lost.ticket()).update();
+            var remaining = reserveInvestigation(base, recovered);
+            var abstain = new InvestigationContract.Decision(remaining.ticket(), InvestigationContract.ModelOutcome.SUCCESS,
+                    new InvestigationContract.Action(InvestigationContract.Tool.SUBMIT_FINDINGS,
+                            FailureEvent.JSON.readTree("""
+                                    {"disposition":"ABSTAIN","facts":[{"statement":"Observation availability was checked.",
+                                     "evidence":["e2"]}],"hypotheses":[],"unresolved":["Did the post-submit transition occur?"],"plan":[]}
+                                    """)), 300, 50, null);
+            assertEquals(204, investigationRequest(base, path + "record", INVESTIGATOR, recovered.lease(), abstain).statusCode());
+            assertEquals(200, investigationRequest(base, path + "advance", INVESTIGATOR, recovered.lease(),
+                    new InvestigationContract.Advance(remaining.ticket())).statusCode());
+            var status = FailureEvent.JSON.readTree(
+                    investigationRequest(base, path + "status", INVESTIGATION_OPERATOR, null, null).body());
+            assertEquals("ABSTAINED", status.path("state").asText());
+            assertTrue(status.path("result").path("plan").isEmpty());
+            assertEquals(1, db.sql("SELECT count(*) FROM investigation_turn WHERE settled_at IS NULL").query(Integer.class).single());
+            assertEquals(120000, db.sql("SELECT sum(cost_micro) FROM investigation_turn").query(Integer.class).single());
+        }
+    }
+
+    private static InvestigationContract.Claim claimInvestigation(String base) throws Exception {
+        var reply = investigationRequest(base, "claim", INVESTIGATOR, null, null);
+        assertEquals(200, reply.statusCode(), reply.body());
+        return FailureEvent.JSON.readValue(reply.body(), InvestigationContract.Claim.class);
+    }
+
+    private static java.net.http.HttpResponse<String> investigationRequest(String base, String path, String token,
+                                                                          InvestigationContract.Lease lease, Object payload)
+            throws Exception {
+        var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + path)).timeout(Duration.ofSeconds(8))
+                .header("Authorization", "Bearer " + token);
+        if (lease != null) request.header("Investigation-Lease", lease.key().toString())
+                .header("Investigation-Fence", Long.toString(lease.fence()));
+        if (path.endsWith("/status")) request.GET();
+        else request.POST(payload == null ? java.net.http.HttpRequest.BodyPublishers.noBody()
+                : java.net.http.HttpRequest.BodyPublishers.ofString(FailureEvent.JSON.writeValueAsString(payload)));
+        try (var http = java.net.http.HttpClient.newHttpClient()) {
+            return http.send(request.build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+        }
+    }
+
+    private ConfigurableApplicationContext investigationApp(java.nio.file.Path root, EvidenceFixture snapshot, int budget)
+            throws Exception {
+        var blobs = java.nio.file.Files.createDirectory(root.resolve("blobs"));
+        String commit = "c".repeat(40);
+        String rows = "source-v1\t" + A + "\tbank-source\t" + commit + "\n";
+        for (var file : Map.of("src/main/java/Bank.java", "class Bank {\n    String form = \"#previous-form\";\n}\n",
+                "bank-script-api/src/main/java/BankScript.java", "interface BankScript { void run(); }\n")
+                .entrySet().stream().sorted((x,y) -> y.getKey().compareTo(x.getKey())).toList()) {
+            byte[] bytes = file.getValue().getBytes(StandardCharsets.UTF_8);
+            String hash = ReleaseEvidence.sha256(bytes);
+            java.nio.file.Files.write(blobs.resolve(hash + ".java"), bytes);
+            rows += file.getKey() + "\t" + hash + "\t" + bytes.length + "\n";
+        }
+        String manifest = ReleaseEvidence.sha256(rows.getBytes(StandardCharsets.US_ASCII));
+        java.nio.file.Files.writeString(root.resolve(manifest + ".tsv"), rows);
+        var catalog = java.nio.file.Files.writeString(root.resolve("release.tsv"),
+                "source\t" + A + "\tbank-source\t" + commit + "\t" + manifest + "\n");
+        return new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.SERVLET)
+                .run("--server.port=0", "--incident.diagnosis.enabled=true",
+                        "--incident.diagnosis.snapshot-url=http://127.0.0.1:" + snapshot.server.getAddress().getPort()
+                                + EvidenceFixture.API, "--incident.diagnosis.read-token=" + EvidenceFixture.TOKEN,
+                        "--incident.investigation.enabled=true", "--incident.investigation.worker-token=" + INVESTIGATOR,
+                        "--incident.investigation.model=gpt-5.4-mini",
+                        "--incident.investigation.operator-token=" + INVESTIGATION_OPERATOR,
+                        "--incident.investigation.synthetic-scope=bank:" + A, "--incident.investigation.blobs=" + blobs,
+                        "--incident.investigation.daily-micro=" + budget, "--incident.investigation.requests-per-minute=20",
+                        "--failure.release-catalog=" + catalog, "--failure.source-manifests=" + root);
+    }
+
     private static void runOfflineWorkflow(ProcessBuilder process) throws Exception {
         var running = process.start();
         try {
@@ -1032,6 +1322,20 @@ class IncidentIT {
                     if (!scope.equals(exchange.getRequestURI().getRawQuery())) reply(exchange, 400, new byte[0]);
                     else if (baselineAvailable) reply(exchange, 200, metadata(baseline));
                     else reply(exchange, 404, new byte[0]);
+                } else if (path.equals("/runs/" + failure.run().runId() + "/evidence")) {
+                    var observation = new local.bankscriptrepair.hintsdk.RunEvidence.Observation(
+                            0, failure.observedAt(), failure.operation(), failure.pageRole(), failure.outcome(),
+                            failure.structuralSha256());
+                    var manifest = new local.bankscriptrepair.hintsdk.RunEvidence(1, 1, failure.run(),
+                            local.bankscriptrepair.hintsdk.RunEvidence.Terminal.SCRIPT_FAILURE,
+                            new local.bankscriptrepair.hintsdk.RunEvidence.Trace(List.of(), true, false,
+                                    local.bankscriptrepair.hintsdk.RunEvidence.FailureKind.BANK_SCRIPT,
+                                    List.of(new local.bankscriptrepair.hintsdk.RunEvidence.Frame(
+                                            local.bankscriptrepair.hintsdk.RunEvidence.CodeSite.SCRIPT_ENTRY, 2))),
+                            List.of(observation));
+                    reply(exchange, 200, FailureEvent.JSON.writeValueAsBytes(Map.of("manifest", manifest,
+                            "references", List.of(Map.of("observation", observation, "availability", "METADATA_MATCHED",
+                                    "contentSha256", failure.contentSha256())))));
                 } else if (path.equals("/" + failure.run().runId() + "/0")) {
                     reply(exchange, 200, metadata(failure));
                 } else if (path.equals("/" + baseline.run().runId() + "/0")) {

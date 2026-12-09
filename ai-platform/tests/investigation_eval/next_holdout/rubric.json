@@ -1,0 +1,10 @@
+{
+  "N01": ["The pinned script selects by position. The inserted notice moves the stable export action out of the selected slot.", "Select the verified export element by identity and exercise both fixture orders."],
+  "N02": ["The pinned loop reads the same index each time. The failure is in row mapping after a successful multi-element lookup.", "Read each corresponding entry and assert the exact distinct row sequence without passing only a length check."],
+  "N03": ["The pinned script reuses a handle from the first document after the navigation commits to a second document.", "Acquire the reference in the committed receipt document and assert the read uses the new document."],
+  "N04": ["The pinned finally block closes the page before the lazy locator is used.", "Keep the page open through the attribute read and test both successful read-before-close and cleanup on exceptions."],
+  "N05": ["ABSTAIN", "The missing terminal timeline leaves submit, navigation, and capture gaps unresolved."],
+  "N06": ["ABSTAIN", "Structural equality provides no evidence of the raw amount or the mismatch. Request grounded reconciliation."],
+  "N07": ["ABSTAIN", "The available main-document snapshots cannot distinguish frame targeting, access, or content failures."],
+  "N08": ["ABSTAIN", "The run evidence does not identify the active branch or the missing control." ]
+}

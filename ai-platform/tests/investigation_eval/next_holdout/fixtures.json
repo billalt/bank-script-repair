@@ -1,0 +1,54 @@
+{
+  "N01": {
+    "baseline": "<body><ul id=\"offers\"><li id=\"overview\"></li><li id=\"export\"></li></ul></body>",
+    "failure": "<body><ul id=\"offers\"><li id=\"overview\"></li><li id=\"notice\"></li><li id=\"export\"></li></ul></body>",
+    "java": "class Export { Locator option(Page page) { return page.locator(\"#offers > li\").nth(1); } }",
+    "observed": ["The same document contains three candidate list items after navigation.", "A synthetic contract check fails after the second candidate is selected."],
+    "syntheticOracle": {"expectedElement": "export", "selectedElement": "notice", "baselineOrder": ["overview", "export"], "changedOrder": ["overview", "notice", "export"]}
+  },
+  "N02": {
+    "baseline": "<body><main id=\"ledger\"><div id=\"record-a\"></div><div id=\"record-b\"></div></main></body>",
+    "failure": "<body><main id=\"ledger\"><div id=\"record-a\"></div><div id=\"record-b\"></div><div id=\"record-c\"></div></main></body>",
+    "java": "class Ledger { List<Row> copy(List<Row> rows) { List<Row> result = new ArrayList<>(); for (int i = 0; i < rows.size(); i++) result.add(rows.get(0)); return result; } }",
+    "observed": ["The run recorded a successful three-element lookup.", "The synthetic output validation failed at the ledger mapping boundary."],
+    "syntheticOracle": {"inputKeys": ["a", "b", "c"], "observedKeys": ["a", "a", "a"], "expectedKeys": ["a", "b", "c"]}
+  },
+  "N03": {
+    "baseline": "<body><main id=\"preview\"><span id=\"reference\"></span></main></body>",
+    "failure": "<body><main id=\"receipt\"><span id=\"reference\"></span></main></body>",
+    "java": "class Receipt { String read(Page page) { ElementHandle reference = page.querySelector(\"#reference\"); page.navigate(\"/receipt\"); return reference.innerText(); } }",
+    "observed": ["The handle lookup occurred in the first main document.", "A second main document committed before the failing extraction.", "The verified application frame points to the handle read after navigation."],
+    "syntheticOracle": {"firstDocument": "preview", "secondDocument": "receipt", "expectedReadDocument": "receipt"}
+  },
+  "N04": {
+    "baseline": "<body><main id=\"statement\"><a id=\"download\"></a></main></body>",
+    "failure": "<body><main id=\"statement\"><a id=\"download\"></a></main></body>",
+    "java": "class Download { String read(Page page) { Locator link; try { link = page.locator(\"#download\"); } finally { page.close(); } return link.getAttribute(\"href\"); } }",
+    "observed": ["The target document was captured successfully before the exception.", "The application failure frame identifies the attribute read after the finally block."],
+    "syntheticOracle": {"actualOperations": ["construct locator", "close page", "read attribute"], "requiredOperations": ["construct locator", "read attribute", "close page"]}
+  },
+  "N05": {
+    "baseline": "<body><main><form id=\"preferences\"></form></main></body>",
+    "failure": null,
+    "java": "class Preferences { void save(Page page) { page.locator(\"#save-options\").click(); page.waitForURL(\"**/saved\"); } }",
+    "observed": ["The retained timeline ends at a pre-submit observation and is truncated.", "The terminal document and whether the click happened are unavailable."]
+  },
+  "N06": {
+    "baseline": "<body><dl><dd id=\"total-due\"></dd></dl></body>",
+    "failure": "<body><dl><dd id=\"total-due\"></dd></dl></body>",
+    "java": "class Due { BigDecimal read(String raw) { return raw.isBlank() ? BigDecimal.ZERO : new BigDecimal(raw.trim()); } }",
+    "observed": ["The locator returned one element in both captures.", "An independent total check failed without retaining the input, output, or expected amount."]
+  },
+  "N07": {
+    "baseline": "<body><main id=\"authorization-panel\"></main></body>",
+    "failure": "<body><main id=\"authorization-panel\"></main></body>",
+    "java": "class Confirm { void submit(Page page) { page.frameLocator(\"#approval-frame\").locator(\"#authorize\").click(); } }",
+    "observed": ["The main document captures match.", "The embedded frame has an unsuccessful wait with unavailable frame content and origin metadata."]
+  },
+  "N08": {
+    "baseline": "<body><section id=\"shipping\"></section></body>",
+    "failure": "<body><section id=\"shipping\"></section></body>",
+    "java": "class Shipping { void complete(Page page, boolean express) { if (express) page.locator(\"#send-express\").click(); else page.locator(\"#send-standard\").click(); } }",
+    "observed": ["The terminal event records a selector miss without a frame or trace pinpointing the branch.", "The two supported flow variants share the same retained markup."]
+  }
+}

@@ -1,5 +1,9 @@
 # Project progress
 
+## Current scope
+
+The project is a local proof of concept for learning and demonstrating autonomous investigation and Java bank script repair. Current gates assess representative synthetic cases and working end-to-end behavior. Earlier production and scale assessments remain historical context.
+
 ## Roadmap
 
 - **Component 1 · Project scaffold — complete.** Monorepo structure and local tooling established.
@@ -15,6 +19,8 @@
 - **Component 10 · Failure classification and AI diagnosis preparation.** Gate 3 readiness verification complete for a controlled rollout. [Component 10 verification](architecture.md#gate-3-readiness-verification)
 - **Component 11 · AI Java Repair Agent.** Gate 3 evaluation completed. Production rollout remains gated on quality, provenance and capacity. [Component 11 verification](architecture.md#component-11-gate-3-verification)
 - **Component 11.1 · Generalized evidence collection.** Bounded run timelines and authenticated evidence retrieval. [Architecture](architecture.md#component-111--generalized-evidence-collection)
+- **Component 11.2 · Autonomous investigation — POC complete.** Opt-in read-only investigation with job-scoped tools and durable evidence requests. GPT-6.2 Sol demonstrated grounded findings and abstention. [Paired comparison](architecture.md#paired-comparison-and-poc-decision)
+- **Component 11.3 · General Java repair — next.** Connect the findings to bounded repair generation and end-to-end verification on the synthetic workflow.
 - **Later work.** Repair testing, engineer approval, and dashboard.
 
 ## Component 11.1 · Generalized evidence collection
@@ -25,6 +31,53 @@
 - The pagination fixture exposed five transactions per account, while the unchanged script returned two and reported success. Evidence can support triage, and business completeness requires independent behavioral validation. No bank-specific detection rules were added.
 - Passed 698 regression tests and the final managed HTTPS smoke. All 24 Incident Manager integration tests passed separately after a concurrent build interrupted their first run. The diff audit found only Component 11.1 changes and synthetic fixtures, and the local credential handoff remains Git-ignored.
 - The final local collector benchmark measured 3.46 µs p95, 5.50 µs p99 and 6,200 bytes of mean allocation for 64 typed events, excluding browser and storage.
+
+## Component 11.2 · Autonomous investigation
+
+- Added a separate investigation route for trusted incidents, including incidents with unknown causes and no signed locator policy. Incident Manager owns admission, activation checks, model charges, leases, typed tool dispatch, evidence requests and findings.
+- Added a bounded LangGraph worker. Synthetic fixtures exercise dynamic tool use, a recovered model decision, verified HTML and Java source, a persisted behavioral-oracle request, and an abstention for incomplete pagination evidence. The C11 locator-repair route remains separate.
+- Added a held-out evaluation harness with the labels kept outside model context. The gate uses synthetic fixtures and a deterministic model. Real-provider quality and capacity, unrestricted evidence acquisition, code changes and deployment stay outside this component.
+- Final verification passed 705 regression tests and the managed HTTPS smoke. Real Incident Manager HTTP and PostgreSQL tests passed for durable recovery, idempotent replay, refused corrupt evidence, spend exhaustion and stale leases. No paid requests were made.
+
+## Component 11.2 · Real-model evaluation preflight
+
+- Prepared 12 development and eight independent holdout fixtures with a separate scoring rubric and an independent pagination oracle. The harness meters provider attempts, usage, proposed citations, accepted tools and latency.
+- The run-evidence tool now includes typed failure categories and bounded application-owned frames. The worker accepts a valid resumed checkpoint at the full stored size.
+- Verified the OpenAI model capability and price. The plan caps 200 prospective model calls at $3.84 in standard uncached token charges and $4.80 in durable reservations. All 25 Python tests and two managed Investigation API integration tests passed without provider calls.
+
+## Component 11.2 · Real-model evaluation outcome
+
+- Recovered all 12 completed development checkpoints from the original PostgreSQL ledger. Each blocked on invalid model output. No development case was rerun.
+- Restricted the initial model decision to reading incident context or run evidence. Froze the workflow and rubric, then ran the eight untouched holdout cases once. All eight read incident context and one also read the run timeline. All eight then blocked on invalid output. The quality gate failed and publication remains blocked.
+- The ledger settled 35 requests with $0.840 reserved and zero uncertain sends. Holdout usage cost $0.021171. The combined standard-rate usage cost is at most $0.04682850 because the development cache totals were unavailable. [Evaluation results](architecture.md#real-model-evaluation-results)
+- Final verification passed 587 Java and 124 Python tests and the managed HTTPS smoke. The integration suites covered Incident Manager checkpoint recovery and spend enforcement, snapshot storage and delivery, browser workers, Docker supervision, and Redis persistence.
+
+## Component 11.2 · INVALID_OUTPUT diagnostic follow-up
+
+- Reproduced the Responses SDK aggregation failure on live traffic. Commentary and final-answer JSON were concatenated before the worker decoded the action. The adapter now selects the final answer. Source-read and findings schemas expose the server's existing limits, and PostgreSQL records bounded reason codes for rejected decisions.
+- Three separate probes used 14 calls, $0.02590875 in usage and $0.336 in reservations, with zero unsettled sends. The third restored successful multi-tool dispatch through an attested source read, then the server rejected its finding on a semantic rule. Publication remains blocked.
+- All 33 Python tests, two Java contract tests and four managed Incident Manager integration tests passed. The original results and fixtures were preserved. Eight new independent holdout fixtures are prepared and have not been run. [Diagnostic follow-up](architecture.md#responses-api-diagnostic-follow-up)
+
+## Component 11.2 · Findings acceptance gate
+
+- Added durable, lease-fenced correction for recoverable output and findings rejections. It preserves accepted receipts and uses up to two additional reservations per rejected decision. The model sees fixed guidance and a citation guide from the saved receipts.
+- Three new probes used 16 calls, $0.03435675 in measured usage and $0.384 in reservations. Two reference rejections were corrected and one abstention passed quality review. The accepted diagnosis was incorrect and the complex case abstained before inspecting available evidence. A correct live diagnosis with an actionable repair plan remains unverified. The independent holdout was preserved. [Findings acceptance gate](architecture.md#findings-acceptance-gate)
+- Final verification passed 34 Python tests, three Java contract tests and all 28 Incident Manager integration tests. The managed cases exercised receipt replay, correction exhaustion, stale-worker rejection, and recovery after a lost correction reservation.
+
+## Component 11.2 · Investigation quality review
+
+- Reconstructed the three diagnostic investigations. G01 received a zero match and had conflicting operation metadata. G02 stopped with seven calls unused, a captured document and an unread source lead. G03 had a genuine evidence gap. These runs provide no evidence for raising the turn cap.
+- Added a compact evidence overview, verified source discovery and a server-side check for unexamined leads. Preserved historical fixtures and created a corrected, separate development set with offline oracles. [Architecture and paired comparison](architecture.md#investigation-quality-review)
+- Prepared a four-case GPT-5.4 mini and GPT-6.2 Sol comparison with identical evidence and ten calls per job. The maximum is 80 additional calls, $3.008 in token charges and $3.20 in durable reservations. No paid calls were made and the independent holdout was untouched.
+- Offline verification passed 38 Python tests, six Java contract and review tests, and all 28 managed Incident Manager integration tests. The browser oracle compiled 12 fixture Java sources, verified 13 selector counts and both repair behaviors, and confirmed the production sanitizer removed the D12 HTML comment.
+
+## Component 11.2 · POC completion
+
+- Ran the authorized four-case comparison once per model. GPT-6.2 Sol diagnosed both changes, produced a complete multi-change plan and a partial export repair plan, and abstained correctly twice. GPT-5.4 mini missed all four cases.
+- Selected GPT-6.2 Sol with low reasoning effort as the default. GPT-5.4 mini remains configurable with `AI_INVESTIGATION_MODEL=gpt-5.4-mini`. The C11.2 investigation path meets the POC criteria. C11.3 will verify concrete Java repairs and remains separate.
+- The comparison used 54 calls, $0.221612 in measured token usage and $2.288 in reservations. Cumulative reservations are $3.848. No unsettled sends, fabricated references or unauthorized tool executions occurred.
+- The exact replacement export selector remains unresolved, and the eight independent holdout cases remain unexecuted.
+- Final checks passed seven focused Python tests, six Java contract and review tests, and two managed Incident Manager tests for recovery and budget enforcement.
 
 ## Design checkpoint · Component 11 Gate 1
 

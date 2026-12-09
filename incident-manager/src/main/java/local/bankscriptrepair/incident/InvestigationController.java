@@ -1,0 +1,161 @@
+package local.bankscriptrepair.incident;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.Semaphore;
+
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.core.JacksonException;
+
+import static local.bankscriptrepair.incident.InvestigationContract.*;
+
+@RestController
+@RequestMapping("/internal/v1/investigation")
+@ConditionalOnProperty(name = "incident.investigation.enabled", havingValue = "true")
+class InvestigationController {
+    private final InvestigationQueue queue;
+    private final InvestigationEvidence evidence;
+    private final byte[] worker;
+    private final byte[] operator;
+    private final Semaphore readers = new Semaphore(4);
+
+    InvestigationController(InvestigationQueue queue, InvestigationEvidence evidence,
+                            @Value("${incident.investigation.worker-token:}") String worker,
+                            @Value("${incident.investigation.operator-token:}") String operator) {
+        require(!worker.equals(operator));
+        this.worker = token(worker);
+        this.operator = token(operator);
+        this.queue = queue;
+        this.evidence = evidence;
+    }
+
+    @PostMapping("/admit/{diagnosis}")
+    ResponseEntity<InvestigationQueue.Admission> admit(@PathVariable("diagnosis") UUID diagnosis, HttpServletRequest request) {
+        authorize(request, operator);
+        return noStore(queue.admit(diagnosis));
+    }
+
+    @GetMapping("/{id}/status")
+    ResponseEntity<InvestigationQueue.Status> status(@PathVariable("id") UUID id, HttpServletRequest request) {
+        authorize(request, operator);
+        return noStore(queue.status(id));
+    }
+
+    @PostMapping("/claim")
+    ResponseEntity<Claim> claim(HttpServletRequest request) {
+        authorize(request, worker);
+        for (var id : queue.candidates()) {
+            var claim = queue.claim(id);
+            if (claim != null) return noStore(claim);
+        }
+        return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/{id}/reserve")
+    ResponseEntity<Ticket> reserve(@PathVariable("id") UUID id, HttpServletRequest request) {
+        return noStore(queue.reserve(id, lease(request)));
+    }
+
+    @PostMapping("/{id}/record")
+    ResponseEntity<Rejection> record(@PathVariable("id") UUID id, HttpServletRequest request) {
+        var lease = lease(request);
+        var rejected = queue.record(id, lease, body(request, Decision.class));
+        return rejected == null ? ResponseEntity.noContent().build() : noStore(rejected);
+    }
+
+    @PostMapping("/{id}/advance")
+    ResponseEntity<Receipt> advance(@PathVariable("id") UUID id, HttpServletRequest request) {
+        var lease = lease(request);
+        var input = body(request, Advance.class);
+        require(input.ticket() != null);
+        if (!readers.tryAcquire()) throw unavailable();
+        try {
+            var work = queue.work(id, lease, input.ticket());
+            if (work.turn().receipt() != null) return noStore(work.turn().receipt());
+            var receipt = evidence.execute(work);
+            return noStore(queue.complete(id, lease, work.turn().ticket(), receipt));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw unavailable();
+        } finally {
+            readers.release();
+        }
+    }
+
+    @PostMapping("/{id}/stop")
+    ResponseEntity<Void> stop(@PathVariable("id") UUID id, HttpServletRequest request) {
+        queue.stop(id, lease(request));
+        return ResponseEntity.noContent().build();
+    }
+
+    private Lease lease(HttpServletRequest request) {
+        authorize(request, worker);
+        try {
+            String id = request.getHeader("Investigation-Lease");
+            String fence = request.getHeader("Investigation-Fence");
+            require(id != null && id.length() == 36 && fence != null && fence.matches("[1-5]"));
+            UUID key = UUID.fromString(id);
+            require(id.equals(key.toString()));
+            return new Lease(key, Long.parseLong(fence));
+        } catch (IllegalArgumentException invalid) {
+            throw RepairQueue.invalid();
+        }
+    }
+
+    private static byte[] token(String token) {
+        require(token.matches("[A-Za-z0-9_-]{32,256}"));
+        return ("Bearer " + token).getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static void authorize(HttpServletRequest request, byte[] expected) {
+        var headers = request.getHeaders("Authorization");
+        String header = headers.hasMoreElements() ? headers.nextElement() : null;
+        if (headers.hasMoreElements() || header == null || header.length() > 263
+                || !MessageDigest.isEqual(header.getBytes(StandardCharsets.UTF_8), expected))
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
+    }
+
+    private static <T> T body(HttpServletRequest request, Class<T> type) {
+        try {
+            byte[] bytes = request.getInputStream().readNBytes(8193);
+            if (bytes.length > 8192) throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
+            T payload = FailureEvent.JSON.readValue(FailureEvent.utf8(bytes), type);
+            require(payload != null);
+            return payload;
+        } catch (IOException | JacksonException error) {
+            throw RepairQueue.invalid();
+        }
+    }
+
+    private static <T> ResponseEntity<T> noStore(T value) {
+        return ResponseEntity.ok().header("Cache-Control", "no-store").body(value);
+    }
+
+    @ExceptionHandler(ResponseStatusException.class)
+    ResponseEntity<Map<String,String>> failure(ResponseStatusException error) {
+        var response = ResponseEntity.status(error.getStatusCode()).header("Cache-Control", "no-store");
+        if (error instanceof DecisionRejected rejected) {
+            response.header("Investigation-Diagnostic", rejected.diagnostic.name());
+            return response.body(Map.of("code", rejected.diagnostic.name()));
+        }
+        return response.body(Map.of("code", "INVESTIGATION_REQUEST_REJECTED"));
+    }
+
+    private static ResponseStatusException unavailable() {
+        return new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+    }
+}

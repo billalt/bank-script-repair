@@ -1,0 +1,415 @@
+package local.bankscriptrepair.incident;
+
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.UUID;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
+
+import local.bankscriptrepair.hintsdk.FailureContext;
+import tools.jackson.databind.JsonNode;
+
+import static local.bankscriptrepair.incident.InvestigationContract.*;
+
+@Component
+@ConditionalOnProperty(name = "incident.investigation.enabled", havingValue = "true")
+class InvestigationQueue {
+    private static final String CORRECTABLE_OUTPUT = "CORRECTABLE_OUTPUT";
+    private final JdbcClient jdbc;
+    private final ActivationLedger ledger;
+    private final InvestigationEvidence evidence;
+    private final String model;
+    private final long daily;
+    private final int rpm;
+
+    record Admission(UUID diagnosis, UUID job, int version) {}
+    record Status(String state, String reason, JsonNode result, List<Turn> turns, String diagnostic) {}
+    record Work(Pin pin, Turn turn) {}
+    private record Binding(UUID diagnosis, UUID incident, String bank, String version, long epoch, String artifact,
+                           String revision, EvidenceReference anchor, EvidenceReference baseline, FailureContext context) {}
+    private record Job(UUID id, UUID diagnosis, Pin pin, String model, String state, UUID key, long fence,
+                       boolean live, boolean expired) {}
+    private record Send(UUID ticket, int step, long fence, boolean settled, boolean uncertainLive, String outcome) {}
+
+    InvestigationQueue(JdbcClient jdbc, ActivationLedger ledger, InvestigationEvidence evidence,
+                       @Value("${incident.investigation.model:gpt-6.2-sol}") String model,
+                       @Value("${incident.investigation.daily-micro:0}") long daily,
+                       @Value("${incident.investigation.requests-per-minute:8}") int rpm) {
+        require(List.of("gpt-5.4-mini", "gpt-6.2-sol").contains(model) && daily >= 0 && rpm >= 1 && rpm <= 60);
+        this.jdbc = jdbc;
+        this.ledger = ledger;
+        this.evidence = evidence;
+        this.model = model;
+        this.daily = daily;
+        this.rpm = rpm;
+    }
+
+    @Transactional
+    public Admission admit(UUID diagnosis) {
+        var binding = binding(diagnosis);
+        if (!active(binding) || binding.anchor() == null) throw RepairQueue.conflict();
+        var anchor = binding.anchor();
+        var run = anchor.run();
+        require(run.bankId().equals(binding.bank()) && run.scriptVersion().equals(binding.version())
+                && run.artifactDigest().equals(binding.artifact()) && run.artifactRevision().equals(binding.revision())
+                && "FAILURE".equals(anchor.outcome().name()));
+        var source = evidence.authorizedSource(binding.bank(), binding.artifact());
+        var baseline = binding.baseline();
+        require(baseline == null || baseline.baselineFor(anchor));
+        var pin = new Pin(VERSION, binding.incident(), binding.epoch(), anchor, baseline,
+                evidence.trustedContext(binding.artifact(), binding.context()), source);
+        lockQuota();
+        var existing = jdbc.sql("SELECT job_id FROM investigation_job WHERE incident_id=:incident")
+                .param("incident", binding.incident()).query(UUID.class).optional();
+        if (existing.isPresent()) {
+            var prior = job(existing.orElseThrow(), false);
+            if (!diagnosis.equals(prior.diagnosis()) || !pin.equals(prior.pin())) throw RepairQueue.conflict();
+            return new Admission(diagnosis, prior.id(), VERSION);
+        }
+        boolean room = jdbc.sql("""
+                SELECT count(*)<64 AND count(*) FILTER (WHERE pin->'anchor'->'run'->>'bankId'=:bank)<8
+                FROM investigation_job WHERE state IN ('QUEUED','RUNNING') AND deadline>clock_timestamp()
+                """).param("bank", binding.bank()).query(Boolean.class).single();
+        if (!room) throw limited();
+        UUID id = jdbc.sql("""
+                INSERT INTO investigation_job(incident_id,diagnosis_id,pin,model)
+                VALUES (:incident,:diagnosis,CAST(:pin AS jsonb),:model) RETURNING job_id
+                """).param("incident", binding.incident()).param("diagnosis", diagnosis).param("pin", json(pin))
+                .param("model", model).query(UUID.class).single();
+        return new Admission(diagnosis, id, VERSION);
+    }
+
+    List<UUID> candidates() {
+        return jdbc.sql("""
+                SELECT next.job_id FROM investigation_job next
+                WHERE (next.state='QUEUED' OR (next.state='RUNNING' AND next.lease_until<=clock_timestamp()))
+                    AND (next.deadline<=clock_timestamp() OR NOT EXISTS (
+                        SELECT 1 FROM investigation_job running WHERE running.state='RUNNING'
+                            AND running.lease_until>clock_timestamp()
+                            AND running.pin->'anchor'->'run'->>'bankId'=next.pin->'anchor'->'run'->>'bankId'))
+                ORDER BY next.created_at, next.job_id LIMIT 16
+                """).query(UUID.class).list();
+    }
+
+    @Transactional
+    public Claim claim(UUID id) {
+        var initial = job(id, false);
+        var binding = binding(initial.diagnosis());
+        boolean eligible = active(binding);
+        var job = job(id, true);
+        if (!List.of("QUEUED", "RUNNING").contains(job.state()) || job.live()) return null;
+        if (!eligible || !pinMatches(job, binding)) {
+            finish(id, "CANCELLED", "ACTIVATION_CHANGED", null);
+            return null;
+        }
+        if (job.expired() || job.fence() >= 5) {
+            finish(id, "EXPIRED", "RECOVERY_LIMIT", null);
+            return null;
+        }
+        lockQuota();
+        boolean room = jdbc.sql("""
+                SELECT count(*)<4 AND count(*) FILTER (WHERE pin->'anchor'->'run'->>'bankId'=:bank)=0
+                FROM investigation_job WHERE state='RUNNING' AND lease_until>clock_timestamp()
+                """).param("bank", binding.bank()).query(Boolean.class).single();
+        if (!room) return null;
+        UUID key = UUID.randomUUID();
+        long fence = job.fence() + 1;
+        jdbc.sql("""
+                UPDATE investigation_job SET state='RUNNING',claim_key=:key,fence=:fence,
+                    lease_until=least(deadline,clock_timestamp()+interval '75 seconds') WHERE job_id=:id
+                """).param("key", key).param("fence", fence).param("id", id).update();
+        var last = last(id);
+        int lastStep = last == null ? 0 : last.step();
+        return new Claim(VERSION, id, new Lease(key, fence), job.model(), lastStep, history(id), correction(id, lastStep));
+    }
+
+    @Transactional
+    public Ticket reserve(UUID id, Lease lease) {
+        var job = owns(id, lease);
+        var last = last(id);
+        var turns = history(id);
+        if (pending(turns) != null || (last != null && last.uncertainLive())) throw RepairQueue.conflict();
+        int step = last == null ? 1 : last.step() + 1;
+        if (step > MAX_TURNS) throw limited();
+        var correction = correction(id, step - 1);
+        if (correction != null && correction.remainingAttempts() == 0) throw limited();
+        lockQuota();
+        int cost = reservationMicro(job.model());
+        boolean allowed = jdbc.sql("""
+                SELECT coalesce(sum(cost_micro),0)+:cost<=:daily
+                  AND count(*) FILTER(WHERE sent_at>clock_timestamp()-interval '1 minute')<:rpm
+                  AND count(*) FILTER(WHERE settled_at IS NULL AND sent_at>clock_timestamp()-interval '65 seconds')<4
+                FROM investigation_turn WHERE sent_at>clock_timestamp()-interval '24 hours'
+                """).param("cost", cost).param("daily", daily).param("rpm", rpm).query(Boolean.class).single();
+        if (!allowed) throw limited();
+        UUID ticket = jdbc.sql("""
+                INSERT INTO investigation_turn (job_id,fence,step,cost_micro)
+                VALUES (:id,:fence,:step,:cost) RETURNING ticket
+                """).param("id", id).param("fence", lease.fence()).param("step", step).param("cost", cost)
+                .query(UUID.class).single();
+        extend(id);
+        return new Ticket(ticket, step, INPUT_CAP, OUTPUT_CAP);
+    }
+
+    @Transactional
+    public Rejection record(UUID id, Lease lease, Decision decision) {
+        var job = owns(id, lease);
+        var last = last(id);
+        require(decision.outcome() != null && within(decision.inputUsed(), INPUT_CAP)
+                && within(decision.outputUsed(), OUTPUT_CAP)
+                && (decision.outcome() != ModelOutcome.SUCCESS || decision.diagnostic() == null)
+                && ((decision.outcome() == ModelOutcome.SUCCESS) == (decision.action() != null)));
+        if (last == null || last.fence() != lease.fence() || !last.ticket().equals(decision.ticket()))
+            throw RepairQueue.conflict();
+        if (last.settled()) {
+            // A rejected ticket is immutable. Replays get its warning and cannot replace it with an action.
+            if (CORRECTABLE_OUTPUT.equals(last.outcome())) {
+                var correction = correction(id, last.step());
+                return new Rejection(correction.diagnostic(), correction);
+            }
+            boolean identical = jdbc.sql("""
+                    SELECT action IS NOT DISTINCT FROM CAST(:action AS jsonb) AND outcome=:outcome
+                        AND input_used IS NOT DISTINCT FROM CAST(:input AS integer)
+                        AND output_used IS NOT DISTINCT FROM CAST(:output AS integer)
+                        AND diagnostic IS NOT DISTINCT FROM CAST(:diagnostic AS varchar)
+                    FROM investigation_turn WHERE ticket=:ticket
+                    """).param("action", decision.action() == null ? null : json(decision.action()))
+                    .param("outcome", decision.outcome().name())
+                    .param("input", decision.inputUsed()).param("output", decision.outputUsed())
+                    .param("diagnostic", decision.diagnostic() == null ? null : decision.diagnostic().name())
+                    .param("ticket", last.ticket()).query(Boolean.class).single();
+            if (!identical) throw RepairQueue.conflict();
+            return null;
+        }
+        var outcome = decision.outcome();
+        var diagnostic = decision.diagnostic();
+        String action = null;
+        if (decision.action() != null) {
+            try {
+                validateAction(job, last.step(), decision.action());
+                action = json(decision.action());
+            } catch (DecisionRejected reject) {
+                outcome = ModelOutcome.INVALID_OUTPUT;
+                diagnostic = reject.diagnostic;
+            }
+        }
+        boolean correctable = outcome == ModelOutcome.INVALID_OUTPUT && diagnostic != null && diagnostic.correctable();
+        jdbc.sql("""
+                UPDATE investigation_turn SET settled_at=clock_timestamp(), outcome=:outcome, action=CAST(:action AS jsonb),
+                    input_used=:input,output_used=:output,diagnostic=:diagnostic WHERE ticket=:ticket
+                """).param("outcome", correctable ? CORRECTABLE_OUTPUT : outcome.name()).param("action", action)
+                .param("input", decision.inputUsed()).param("output", decision.outputUsed())
+                .param("diagnostic", diagnostic == null ? null : diagnostic.name()).param("ticket", last.ticket()).update();
+        if (correctable) {
+            var correction = correction(id, last.step());
+            if (correction.remainingAttempts() == 0) {
+                finish(id, "BLOCKED", "CORRECTION_EXHAUSTED", null);
+                return new Rejection(diagnostic, null);
+            }
+            extend(id);
+            return new Rejection(diagnostic, correction);
+        }
+        if (outcome != ModelOutcome.SUCCESS && outcome != ModelOutcome.RETRYABLE) {
+            finish(id, "BLOCKED", outcome.name(), null);
+        } else extend(id);
+        return outcome == ModelOutcome.INVALID_OUTPUT ? new Rejection(diagnostic, null) : null;
+    }
+
+    private void validateAction(Job job, int step, Action action) {
+        try {
+            action.validate();
+            if (action.tool() == Tool.SUBMIT_FINDINGS) {
+                var findings = action.args(Findings.class);
+                var history = history(job.id());
+                validateFindings(findings, history);
+                InvestigationReview.requireReviewed(job.pin().classification(), findings.disposition(), history, step);
+            }
+            if (action.tool() == Tool.REQUEST_EVIDENCE)
+                require(history(job.id()).stream().filter(t -> t.action().tool() == Tool.REQUEST_EVIDENCE).count() < 2);
+        } catch (ResponseStatusException error) {
+            if (error.getStatusCode().value() != 400) throw error;
+            throw new DecisionRejected(action.tool() == Tool.SUBMIT_FINDINGS
+                    ? Diagnostic.FINDINGS_INVALID : Diagnostic.TOOL_DECISION_INVALID);
+        }
+    }
+
+    @Transactional
+    public Work work(UUID id, Lease lease, UUID ticket) {
+        var job = owns(id, lease);
+        var turns = history(id);
+        var turn = turns.stream().filter(t -> t.ticket().equals(ticket)).findFirst().orElseThrow(RepairQueue::conflict);
+        if (turn.receipt() == null && !turn.equals(pending(turns))) throw RepairQueue.conflict();
+        extend(id);
+        return new Work(job.pin(), turn);
+    }
+
+    @Transactional
+    public Receipt complete(UUID id, Lease lease, UUID ticket, Receipt receipt) {
+        owns(id, lease);
+        var turns = history(id);
+        var turn = turns.stream().filter(t -> ticket.equals(t.ticket())).findFirst().orElseThrow(RepairQueue::conflict);
+        if (turn.receipt() != null) return turn.receipt();
+        if (!turn.equals(pending(turns))) throw RepairQueue.conflict();
+        if (turn.action().tool() == Tool.REQUEST_EVIDENCE) {
+            var request = turn.action().args(Request.class);
+            jdbc.sql("""
+                    INSERT INTO investigation_evidence_request(request_id,job_id,kind,question) VALUES (:ticket,:id,:kind,:question)
+                    """).param("ticket", ticket).param("id", id).param("kind", request.kind().name())
+                    .param("question", request.question()).update();
+        }
+        jdbc.sql("UPDATE investigation_turn SET receipt=CAST(:receipt AS jsonb) WHERE ticket=:ticket")
+                .param("receipt", json(receipt)).param("ticket", ticket).update();
+        if (turn.action().tool() == Tool.SUBMIT_FINDINGS) {
+            var findings = turn.action().args(Findings.class);
+            finish(id, findings.disposition() == Disposition.ABSTAIN ? "ABSTAINED" : "COMPLETED", null, json(findings));
+        } else extend(id);
+        return receipt;
+    }
+
+    @Transactional
+    public void stop(UUID id, Lease lease) {
+        owns(id, lease);
+        var last = last(id);
+        var correction = last == null ? null : correction(id, last.step());
+        finish(id, "BLOCKED", correction != null && correction.remainingAttempts() == 0
+                ? "CORRECTION_EXHAUSTED" : "WORKER_LIMIT", null);
+    }
+
+    Status status(UUID id) {
+        var pin = job(id, false).pin();
+        var run = pin.anchor().run();
+        if (!evidence.authorizes(run.bankId(), run.artifactDigest(), pin.source())) throw RepairQueue.conflict();
+        var turns = history(id);
+        return jdbc.sql("""
+                SELECT state,reason,result::text,
+                    (SELECT diagnostic FROM investigation_turn WHERE job_id=:id ORDER BY step DESC LIMIT 1)
+                FROM investigation_job WHERE job_id=:id
+                """)
+                .param("id", id).query((r,n) -> new Status(r.getString(1), r.getString(2),
+                        decode(r.getString(3), JsonNode.class), turns, r.getString(4)))
+                .optional().orElseThrow(RepairQueue::conflict);
+    }
+
+    private boolean active(Binding b) {
+        var reg = ledger.lock(new ActivationLedger.Slot(b.bank(), b.version())).orElseThrow(RepairQueue::conflict);
+        return reg.epoch() == b.epoch() && "ACTIVE".equals(reg.state()) && IncidentIntake.eligible(jdbc.sql(
+                "SELECT state FROM incident WHERE incident_id=:id FOR UPDATE").param("id", b.incident())
+                .query(String.class).single());
+    }
+
+    private Job owns(UUID id, Lease lease) {
+        var initial = job(id, false);
+        var b = binding(initial.diagnosis());
+        if (!active(b) || !pinMatches(initial, b)) throw RepairQueue.conflict();
+        var job = job(id, true);
+        if (!job.live() || !"RUNNING".equals(job.state()) || !lease.key().equals(job.key()) || lease.fence() != job.fence())
+            throw RepairQueue.conflict();
+        return job;
+    }
+
+    private boolean pinMatches(Job job, Binding b) {
+        var pin = job.pin();
+        return pin.version() == VERSION && pin.incident().equals(b.incident()) && pin.epoch() == b.epoch()
+                && pin.anchor().equals(b.anchor()) && java.util.Objects.equals(pin.baseline(), b.baseline())
+                && evidence.authorizes(b.bank(), b.artifact(), pin.source());
+    }
+
+    private Binding binding(UUID diagnosis) {
+        return jdbc.sql("""
+                SELECT j.job_id,i.incident_id,i.bank_id,i.script_version,i.epoch,a.artifact_digest,a.artifact_revision,
+                       j.failure_ref::text,j.baseline_ref::text,j.failure_context::text
+                FROM diagnosis_job j JOIN incident i USING(incident_id)
+                JOIN script_activation a USING(bank_id,script_version,epoch)
+                WHERE j.job_id=:id AND j.state='COMPLETED'
+                """).param("id", diagnosis).query((r,n) -> new Binding(r.getObject(1, UUID.class),
+                        r.getObject(2, UUID.class), r.getString(3), r.getString(4), r.getLong(5), r.getString(6),
+                        r.getString(7), decode(r.getString(8), EvidenceReference.class),
+                        decode(r.getString(9), EvidenceReference.class), decode(r.getString(10), FailureContext.class)))
+                .optional().orElseThrow(RepairQueue::conflict);
+    }
+
+    private Job job(UUID id, boolean lock) {
+        return jdbc.sql("""
+                SELECT job_id,diagnosis_id,pin::text,model,state,claim_key,fence,
+                       lease_until>clock_timestamp() AND deadline>clock_timestamp(),deadline<=clock_timestamp()
+                FROM investigation_job WHERE job_id=:id
+                """ + (lock ? " FOR UPDATE" : "")).param("id", id).query((r,n) -> new Job(r.getObject(1, UUID.class),
+                        r.getObject(2, UUID.class), decode(r.getString(3), Pin.class), r.getString(4), r.getString(5),
+                        r.getObject(6, UUID.class), r.getLong(7), r.getBoolean(8), r.getBoolean(9)))
+                .optional().orElseThrow(RepairQueue::conflict);
+    }
+
+    private List<Turn> history(UUID id) {
+        return jdbc.sql("""
+                SELECT ticket,step,action::text,receipt::text FROM investigation_turn WHERE job_id=:id AND action IS NOT NULL ORDER BY step
+                """).param("id", id).query((r,n) -> new Turn(r.getObject(1, UUID.class), r.getInt(2),
+                        decode(r.getString(3), Action.class), decode(r.getString(4), Receipt.class))).list();
+    }
+
+    private Send last(UUID id) {
+        return jdbc.sql("""
+                SELECT ticket,step,fence,settled_at IS NOT NULL,
+                       settled_at IS NULL AND sent_at>clock_timestamp()-interval '65 seconds',outcome
+                FROM investigation_turn WHERE job_id=:id ORDER BY step DESC LIMIT 1
+                """).param("id", id).query((r,n) -> new Send(r.getObject(1, UUID.class), r.getInt(2), r.getLong(3),
+                        r.getBoolean(4), r.getBoolean(5), r.getString(6))).optional().orElse(null);
+    }
+
+    private Correction correction(UUID id, int lastStep) {
+        return jdbc.sql("""
+                SELECT min(step) OVER (),diagnostic FROM investigation_turn WHERE job_id=:id AND outcome=:outcome
+                    AND step > coalesce((SELECT max(step) FROM investigation_turn
+                        WHERE job_id=:id AND outcome='SUCCESS'), 0)
+                ORDER BY step DESC LIMIT 1
+                """).param("id", id).param("outcome", CORRECTABLE_OUTPUT)
+                .query((r, n) -> new Correction(Diagnostic.valueOf(r.getString(2)),
+                        Math.max(0, Math.min(MAX_CORRECTIONS - (lastStep - r.getInt(1)), MAX_TURNS - lastStep))))
+                .optional().orElse(null);
+    }
+
+    private static Turn pending(List<Turn> turns) {
+        return !turns.isEmpty() && turns.getLast().receipt() == null ? turns.getLast() : null;
+    }
+
+    private void extend(UUID id) {
+        jdbc.sql("""
+                UPDATE investigation_job SET lease_until=least(deadline,clock_timestamp()+interval '75 seconds') WHERE job_id=:id
+                """).param("id", id).update();
+    }
+
+    private void finish(UUID id, String state, String reason, String result) {
+        jdbc.sql("""
+                UPDATE investigation_job SET state=:state,lease_until=NULL,reason=:reason,result=CAST(:result AS jsonb)
+                WHERE job_id=:id
+                """).param("id", id).param("state", state).param("reason", reason).param("result", result).update();
+    }
+
+    private void lockQuota() {
+        String settings = model + "/" + daily + "/" + rpm;
+        jdbc.sql("INSERT INTO investigation_quota(settings) VALUES (:settings) ON CONFLICT DO NOTHING")
+                .param("settings", settings).update();
+        if (!settings.equals(jdbc.sql("SELECT settings FROM investigation_quota FOR UPDATE").query(String.class).single()))
+            throw RepairQueue.conflict();
+    }
+
+    private static boolean within(Integer tokens, int cap) { return tokens == null || tokens >= 0 && tokens <= cap; }
+
+    private static String json(Object payload) {
+        String json = FailureEvent.JSON.writeValueAsString(payload);
+        require(json.getBytes(StandardCharsets.UTF_8).length <= 7200);
+        return json;
+    }
+
+    private static <T> T decode(String json, Class<T> type) {
+        return json == null ? null : FailureEvent.JSON.readValue(json, type);
+    }
+
+    private static org.springframework.web.server.ResponseStatusException limited() {
+        return new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.TOO_MANY_REQUESTS);
+    }
+}

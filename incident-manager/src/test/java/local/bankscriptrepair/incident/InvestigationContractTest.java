@@ -1,0 +1,88 @@
+package local.bankscriptrepair.incident;
+
+import java.util.List;
+import java.util.UUID;
+
+import org.junit.jupiter.api.Test;
+
+import static local.bankscriptrepair.incident.InvestigationContract.*;
+import static org.junit.jupiter.api.Assertions.*;
+import org.springframework.web.server.ResponseStatusException;
+
+class InvestigationContractTest {
+    @Test void rejectsPathsUrlsUnknownFieldsAndCredentialLiterals() {
+        for (var args : List.of("""
+                {"file":"../../Bank.java","first":1,"last":1}
+                """, """
+                {"file":"f0","first":1,"last":40}
+                """, """
+                {"file":"f0","first":1,"last":2,"url":"https://untrusted.invalid"}
+                """)) {
+            assertThrows(ResponseStatusException.class, () -> action(Tool.READ_SOURCE, args).validate());
+        }
+        assertThrows(ResponseStatusException.class, () -> action(Tool.SEARCH_SOURCE, """
+                {"text":"password = 'synthetic-secret-value'","offset":0}
+                """).validate());
+        assertDoesNotThrow(() -> action(Tool.SEARCH_SOURCE, """
+                {"text":"record Parser","offset":0}
+                """).validate());
+        assertThrows(ResponseStatusException.class, () -> action(Tool.SNAPSHOT, """
+                {"id":"other-bank","offset":0}
+                """).validate());
+    }
+
+    @Test void findingsNeedSuccessfulEvidenceAndActuallyReadSourceRanges() {
+        var source = new SourceCitation("e1", "f0", 2, 3);
+        var valid = new Findings(Disposition.FINDINGS, List.of(new Fact("Fact", List.of("e1"))),
+                List.of(new Hypothesis("Unrestricted previously unknown cause", "Impact", List.of("e1", "e2"), List.of(),
+                        List.of(source))), List.of(), List.of(new RepairStep("Investigate the parser", "Check a fixture", List.of(source))));
+        var read = action(Tool.READ_SOURCE, """
+                {"file":"f0","first":2,"last":4}
+                """);
+        var ranges = List.of(new SourceRange("f0", 2, 4));
+        var data = FailureEvent.JSON.readTree("{}");
+        var runtime = new Turn(UUID.randomUUID(), 2, action(Tool.RUN_EVIDENCE, "{\"offset\":0}"),
+                new Receipt("e2", "OK", data, List.of()));
+        assertDoesNotThrow(() -> validateFindings(valid,
+                List.of(new Turn(UUID.randomUUID(), 1, read, new Receipt("e1", "OK", data, ranges)), runtime)));
+        assertThrows(ResponseStatusException.class, () -> validateFindings(valid,
+                List.of(new Turn(UUID.randomUUID(), 1, read, new Receipt("e1", "MISSING", data, ranges)))));
+        assertThrows(ResponseStatusException.class, () -> validateFindings(valid,
+                List.of(new Turn(UUID.randomUUID(), 1, read, new Receipt("e1", "OK", data, List.of())))));
+        assertThrows(ResponseStatusException.class, () -> validateFindings(valid, List.of()));
+        var incidentOnly = new Turn(UUID.randomUUID(), 2, action(Tool.INCIDENT, "{}"),
+                new Receipt("e2", "OK", data, List.of()));
+        var missingRuntime = assertThrows(DecisionRejected.class, () -> validateFindings(valid,
+                List.of(new Turn(UUID.randomUUID(), 1, read, new Receipt("e1", "OK", data, ranges)), incidentOnly)));
+        assertEquals(Diagnostic.FINDINGS_RUNTIME_REQUIRED, missingRuntime.diagnostic);
+        var invalidAbstention = new Findings(Disposition.ABSTAIN, List.of(), List.of(),
+                List.of("The final document was not captured."), valid.plan());
+        var badDisposition = assertThrows(DecisionRejected.class, () -> validateFindings(invalidAbstention, null));
+        assertEquals(Diagnostic.FINDINGS_DISPOSITION_INVALID, badDisposition.diagnostic);
+    }
+
+    @Test void distinguishesContradictionFromTextLimitsAndUnsafeContent() {
+        var range = new SourceCitation("e1", "f0", 2, 3);
+        var contradictory = new Findings(Disposition.FINDINGS, List.of(new Fact("Fact", List.of("e1"))),
+                List.of(new Hypothesis("Cause", "Impact", List.of("e1"), List.of("e1"), List.of(range))),
+                List.of(), List.of(new RepairStep("Adapt lookup", "Exercise lookup", List.of(range))));
+        var overlap = assertThrows(DecisionRejected.class, () -> validateFindings(contradictory, null));
+        assertEquals(Diagnostic.FINDINGS_REFERENCE_INVALID, overlap.diagnostic);
+
+        var oversized = new Findings(Disposition.ABSTAIN, List.of(), List.of(), List.of("é".repeat(161)), List.of());
+        var byteLimit = assertThrows(DecisionRejected.class, () -> validateFindings(oversized, null));
+        assertEquals(Diagnostic.FINDINGS_TEXT_INVALID, byteLimit.diagnostic);
+        assertTrue(byteLimit.diagnostic.correctable());
+
+        var credential = new Findings(Disposition.ABSTAIN, List.of(), List.of(),
+                List.of("password = 'synthetic-secret-value'"), List.of());
+        var unsafe = assertThrows(DecisionRejected.class, () -> validateFindings(credential, null));
+        assertEquals(Diagnostic.FINDINGS_TEXT_UNSAFE, unsafe.diagnostic);
+        assertFalse(unsafe.diagnostic.correctable());
+        assertFalse(Diagnostic.TOOL_DECISION_INVALID.correctable());
+    }
+
+    private static Action action(Tool tool, String args) {
+        return new Action(tool, FailureEvent.JSON.readTree(args));
+    }
+}

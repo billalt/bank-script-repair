@@ -1,8 +1,8 @@
 # Bank Script Repair
 
-A local development platform for simulating bank-script failures and evaluating future AI-assisted repairs against a mock bank and synthetic fixtures. The simulator targets Java 21. The AI platform targets Python 3.12 and will use LangGraph.
+A local proof of concept for learning and demonstrating how an AI agent investigates bank-script failures and produces Java repairs against a mock bank. The simulator uses Java 21. The AI platform uses Python 3.12 and LangGraph. The stack runs locally on synthetic data, with an explicitly enabled model provider for real-model experiments. Production deployment is outside the project scope.
 
-Components 1–8 are complete. The NGWI Simulator runs the versioned Java bank script in an isolated Docker worker against the synthetic Mock Bank. HintSDK can collect sanitized HTML evidence, and simulators can coordinate success sampling through Redis. See the [architecture](docs/architecture.md) and [project progress](docs/progress.md).
+The NGWI Simulator runs the versioned Java bank script in an isolated Docker worker. HintSDK collects sanitized evidence, and the investigation worker reads it through job-scoped tools to produce grounded findings or abstain. Future work connects findings to general Java repair and verification. See the [architecture](docs/architecture.md) and [project progress](docs/progress.md).
 
 ## Local prerequisites
 

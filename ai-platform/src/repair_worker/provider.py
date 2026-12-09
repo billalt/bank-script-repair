@@ -2,7 +2,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 import httpx
 from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI
@@ -22,6 +22,9 @@ class Reply:
     retry_after: int | None = None
     cached_input_tokens: int | None = None
     service_tier: str | None = None
+    diagnostic: str | None = None
+    cache_write_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
 
 class Provider(Protocol):
@@ -29,7 +32,10 @@ class Provider(Protocol):
 
 
 class OpenAIProvider:
-    def __init__(self):
+    def __init__(self, *, reasoning_effort: Literal["low"] | None = None):
+        if reasoning_effort not in (None, "low"):
+            raise ValueError("Unsupported reasoning effort")
+        self.reasoning_effort = reasoning_effort
         for namespace in ("httpx", "httpcore", "openai"):
             logger = logging.getLogger(namespace)
             logger.setLevel(logging.CRITICAL + 1)
@@ -45,38 +51,61 @@ class OpenAIProvider:
 
     async def complete(self, model, system, data, schema, output_cap):
         if model not in APPROVED_MODELS:
-            return Reply("PROVIDER_FAILED")
+            return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_MODEL")
         try:
+            options = {} if self.reasoning_effort is None else {"reasoning": {"effort": self.reasoning_effort}}
             response = await self.client.responses.create(
                 model=model, instructions=system, input=data, max_output_tokens=output_cap,
                 store=False, service_tier="default", tools=[],
                 text={"format": {"type": "json_schema", "name": schema.__name__.lower() + "_v1",
-                                 "strict": True, "schema": schema.model_json_schema()}},
+                                 "strict": True, "schema": schema.model_json_schema()}}, **options,
             )
         except APIConnectionError:
-            return Reply("RETRYABLE")
+            return Reply("RETRYABLE", diagnostic="PROVIDER_CONNECTION")
         except APIStatusError as error:
             if error.status_code in (408, 429) or error.status_code >= 500:
                 header = error.response.headers.get("retry-after", "")
                 delay = min(30, int(header)) if header.isascii() and header.isdecimal() and len(header) <= 4 else None
-                return Reply("RETRYABLE", retry_after=delay)
-            return Reply("PROVIDER_FAILED")
+                return Reply("RETRYABLE", retry_after=delay, diagnostic="PROVIDER_HTTP_RETRYABLE")
+            return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_HTTP_TERMINAL")
         except APIError:
-            return Reply("PROVIDER_FAILED")
+            return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_PROTOCOL")
 
         usage = response.usage
         details = getattr(usage, "input_tokens_details", None)
+        output_details = getattr(usage, "output_tokens_details", None)
         audit = dict(request_id=response._request_id,
                      input_tokens=usage.input_tokens if usage else None,
                      output_tokens=usage.output_tokens if usage else None,
                      cached_input_tokens=details.cached_tokens if details else None,
+                     cache_write_input_tokens=getattr(details, "cache_write_tokens", None),
+                     reasoning_tokens=getattr(output_details, "reasoning_tokens", None),
                      service_tier=getattr(response, "service_tier", None))
-        if any(getattr(part, "type", None) == "refusal" for item in response.output
-               for part in getattr(item, "content", ())):
-            return Reply("REFUSAL", **audit)
-        if response.status != "completed" or usage is None:
-            return Reply("INVALID_OUTPUT", **audit)
-        return Reply("SUCCESS", response.output_text, **audit)
+        messages = [item for item in response.output if item.type == "message"
+                    and getattr(item, "phase", None) != "commentary"]
+        if any(part.type == "refusal" for item in messages for part in item.content):
+            return Reply("REFUSAL", diagnostic="PROVIDER_REFUSAL", **audit)
+        if response.status == "incomplete":
+            reason = getattr(response.incomplete_details, "reason", None)
+            diagnostic = {"max_output_tokens": "OUTPUT_TOKEN_LIMIT",
+                          "content_filter": "OUTPUT_CONTENT_FILTER"}.get(reason, "OUTPUT_INCOMPLETE")
+            return Reply("INVALID_OUTPUT", diagnostic=diagnostic, **audit)
+        if response.status != "completed":
+            return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_RESPONSE_STATE", **audit)
+        if usage is None:
+            return Reply("INVALID_OUTPUT", diagnostic="OUTPUT_USAGE_MISSING", **audit)
+        finals = [item for item in messages if getattr(item, "phase", None) == "final_answer"]
+        selected = finals or messages
+        if not selected:
+            return Reply("INVALID_OUTPUT", diagnostic="OUTPUT_NO_FINAL", **audit)
+        if len(selected) != 1:
+            return Reply("INVALID_OUTPUT", diagnostic="OUTPUT_AMBIGUOUS_FINAL", **audit)
+        if getattr(selected[0], "status", None) not in (None, "completed"):
+            return Reply("INVALID_OUTPUT", diagnostic="OUTPUT_INCOMPLETE", **audit)
+        output = "".join(part.text for part in selected[0].content if part.type == "output_text" and part.text)
+        if not output.strip():
+            return Reply("INVALID_OUTPUT", diagnostic="OUTPUT_NO_FINAL", **audit)
+        return Reply("SUCCESS", output, **audit)
 
     async def close(self):
         await self.client.close()

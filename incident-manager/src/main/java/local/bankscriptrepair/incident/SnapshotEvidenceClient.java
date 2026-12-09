@@ -12,6 +12,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -28,6 +30,7 @@ import local.bankscriptrepair.bankscript.api.BankOperation;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot;
+import local.bankscriptrepair.hintsdk.RunEvidence;
 import local.bankscriptrepair.hintsdk.DomNormalization;
 import local.bankscriptrepair.hintsdk.DomNormalizationPolicies;
 import tools.jackson.core.JacksonException;
@@ -93,6 +96,40 @@ final class SnapshotEvidenceClient implements AutoCloseable {
         }
         if (!FailureEvent.digest(domain).equals(pinned.structuralSha256())) throw new EvidenceFailure(Fault.CORRUPT);
         return html;
+    }
+
+    record ManifestView(RunEvidence manifest, Map<Integer, String> availability) {}
+    private record ObservationStatus(RunEvidence.Observation observation, String availability, String contentSha256) {}
+
+    Optional<ManifestView> runEvidence(HtmlSnapshot.RunIdentity run) throws InterruptedException {
+        var response = request("/runs/" + run.runId() + "/evidence", 96 * 1024);
+        if (response.isEmpty()) return Optional.empty();
+        try {
+            var tree = FailureEvent.JSON.readTree(response.orElseThrow());
+            var manifest = FailureEvent.JSON.treeToValue(tree.path("manifest"), RunEvidence.class);
+            var refs = tree.path("references");
+            if (manifest == null || !run.equals(manifest.run()) || !refs.isArray()
+                    || refs.size() != manifest.observations().size()) throw new EvidenceFailure(Fault.CORRUPT);
+            var availability = new HashMap<Integer, String>();
+            for (var value : refs) {
+                var ref = FailureEvent.JSON.treeToValue(value, ObservationStatus.class);
+                if (ref == null || !manifest.observations().contains(ref.observation())
+                        || !List.of("METADATA_MATCHED", "UNAVAILABLE", "IDENTITY_MISMATCH").contains(ref.availability())
+                        || ("METADATA_MATCHED".equals(ref.availability()) != FailureEvent.hash(ref.contentSha256()))
+                        || availability.putIfAbsent(ref.observation().observationNo(), ref.availability()) != null)
+                    throw new EvidenceFailure(Fault.CORRUPT);
+            }
+            return Optional.of(new ManifestView(manifest, Map.copyOf(availability)));
+        } catch (JacksonException | IllegalArgumentException | NullPointerException error) {
+            throw new EvidenceFailure(Fault.CORRUPT);
+        }
+    }
+
+    Optional<EvidenceReference> observation(HtmlSnapshot.RunIdentity run, int number) throws InterruptedException {
+        var metadata = request("/" + run.runId() + "/" + number, MAX_METADATA).map(SnapshotEvidenceClient::metadata);
+        if (metadata.isPresent() && (!run.equals(metadata.get().run()) || metadata.get().observationNo() != number))
+            throw new EvidenceFailure(Fault.CORRUPT);
+        return metadata;
     }
 
     String profileId(EvidenceReference pinned) {

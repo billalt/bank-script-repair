@@ -1,0 +1,238 @@
+package local.bankscriptrepair.incident;
+
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+
+import local.bankscriptrepair.hintsdk.FailureContext;
+import local.bankscriptrepair.hintsdk.ReleaseEvidence;
+import tools.jackson.databind.JsonNode;
+
+final class InvestigationContract {
+    static final int VERSION = 1;
+    static final int MAX_TURNS = 10;
+    static final int MAX_CORRECTIONS = 2;
+    static final int INPUT_CAP = 16000;
+    static final int OUTPUT_CAP = 1600;
+
+    static int reservationMicro(String model) {
+        return switch (model) {
+            case "gpt-5.4-mini" -> INPUT_CAP + OUTPUT_CAP * 5;
+            // Budget the default 30-minute cache-write tariff for every input token.
+            case "gpt-6.2-sol" -> INPUT_CAP * 5 / 2 + OUTPUT_CAP * 10;
+            default -> throw new IllegalArgumentException("Unsupported investigation model");
+        };
+    }
+
+    enum Tool {
+        INCIDENT, RUN_EVIDENCE, OBSERVATIONS, SNAPSHOT, COMPARE, SEARCH_SOURCE, READ_SOURCE, READ_SDK,
+        REQUEST_EVIDENCE, SUBMIT_FINDINGS
+    }
+    enum RequestKind { RUN_OBSERVATIONS, BASELINE, SOURCE, BEHAVIORAL_ORACLE }
+    enum Disposition { FINDINGS, ABSTAIN }
+    enum ModelOutcome { SUCCESS, RETRYABLE, REFUSAL, INVALID_OUTPUT, PROVIDER_FAILED }
+    enum Diagnostic {
+        PROVIDER_MODEL, PROVIDER_CONNECTION, PROVIDER_HTTP_RETRYABLE, PROVIDER_HTTP_TERMINAL,
+        PROVIDER_PROTOCOL, PROVIDER_TIMEOUT, PROVIDER_REFUSAL, PROVIDER_RESPONSE_STATE,
+        OUTPUT_TOKEN_LIMIT, OUTPUT_CONTENT_FILTER, OUTPUT_INCOMPLETE, OUTPUT_USAGE_MISSING,
+        OUTPUT_USAGE_INVALID, OUTPUT_NO_FINAL, OUTPUT_AMBIGUOUS_FINAL, OUTPUT_SIZE_LIMIT,
+        OUTPUT_JSON_INVALID, OUTPUT_SCHEMA_INVALID, TOOL_DECISION_INVALID, FINDINGS_INVALID,
+        FINDINGS_DISPOSITION_INVALID, FINDINGS_REFERENCE_INVALID, FINDINGS_RUNTIME_REQUIRED,
+        FINDINGS_TEXT_INVALID, FINDINGS_TEXT_UNSAFE, DECISION_REJECTED,
+        INVESTIGATION_RUNTIME_PENDING, INVESTIGATION_CAPTURE_PENDING, INVESTIGATION_SOURCE_PENDING;
+
+        boolean correctable() {
+            return switch (this) {
+                case OUTPUT_JSON_INVALID, OUTPUT_SCHEMA_INVALID, OUTPUT_SIZE_LIMIT,
+                        OUTPUT_NO_FINAL, OUTPUT_AMBIGUOUS_FINAL, OUTPUT_TOKEN_LIMIT,
+                        FINDINGS_INVALID, FINDINGS_DISPOSITION_INVALID, FINDINGS_REFERENCE_INVALID,
+                        FINDINGS_RUNTIME_REQUIRED, FINDINGS_TEXT_INVALID, INVESTIGATION_RUNTIME_PENDING,
+                        INVESTIGATION_CAPTURE_PENDING, INVESTIGATION_SOURCE_PENDING -> true;
+                default -> false;
+            };
+        }
+    }
+    static final class DecisionRejected extends ResponseStatusException {
+        final Diagnostic diagnostic;
+
+        DecisionRejected(Diagnostic diagnostic) {
+            super(HttpStatus.UNPROCESSABLE_ENTITY);
+            this.diagnostic = diagnostic;
+        }
+    }
+    record Pin(int version, UUID incident, long epoch, EvidenceReference anchor, EvidenceReference baseline,
+               FailureContext classification, ReleaseEvidence.Source source) {}
+    record Lease(UUID key, long fence) {}
+    record Claim(int version, UUID job, Lease lease, String model, int lastStep, List<Turn> turns,
+                 Correction correction) {}
+    record Correction(Diagnostic diagnostic, int remainingAttempts) {}
+    record Rejection(Diagnostic diagnostic, Correction correction) {}
+    record Ticket(UUID ticket, int step, int inputCap, int outputCap) {}
+    record Turn(UUID ticket, int step, Action action, Receipt receipt) {}
+    record Decision(UUID ticket, ModelOutcome outcome, Action action, Integer inputUsed, Integer outputUsed,
+                    Diagnostic diagnostic) {}
+    record Receipt(String id, String status, JsonNode data, List<SourceRange> sourceRanges) {}
+    record Empty() {}
+    record Advance(UUID ticket) {}
+    record Page(int offset) {}
+    record Snapshot(String id, int offset) {}
+    record Search(String text, int offset) {}
+    record Read(String file, int first, int last) {}
+    record Request(RequestKind kind, String question) {}
+    record SourceRange(String file, int first, int last) {}
+    record SourceCitation(String evidence, String file, int first, int last) {}
+    record Fact(String statement, List<String> evidence) {}
+    record Hypothesis(String cause, String impact, List<String> evidence, List<String> counterEvidence,
+                      List<SourceCitation> source) {}
+    record RepairStep(String change, String test, List<SourceCitation> source) {}
+    record Findings(Disposition disposition, List<Fact> facts, List<Hypothesis> hypotheses,
+                    List<String> unresolved, List<RepairStep> plan) {}
+    record Action(Tool tool, JsonNode arguments) {
+        void validate() {
+            require(tool != null && arguments != null && arguments.isObject());
+            switch (tool) {
+                case INCIDENT, OBSERVATIONS, COMPARE -> args(Empty.class);
+                case RUN_EVIDENCE -> require(args(Page.class).offset() >= 0 && args(Page.class).offset() < 64);
+                case SNAPSHOT -> {
+                    var a = args(Snapshot.class);
+                    require(a.id() != null && a.id().matches("(?:anchor|baseline|run-(?:[0-9]|1[0-5]))")
+                            && a.offset() >= 0 && a.offset() < 131072);
+                }
+                case SEARCH_SOURCE -> {
+                    var a = args(Search.class);
+                    require(a.offset() >= 0 && a.offset() < 128);
+                    text(a.text(), 100);
+                }
+                case READ_SOURCE, READ_SDK -> {
+                    var a = args(Read.class);
+                    require(a.file() != null && a.file().matches("f[0-7]") && a.first() >= 1
+                            && a.last() >= a.first() && a.last() <= 65535 && a.last() - a.first() < 20);
+                }
+                case REQUEST_EVIDENCE -> {
+                    var a = args(Request.class);
+                    require(a.kind() != null);
+                    text(a.question(), 320);
+                }
+                case SUBMIT_FINDINGS -> validateFindings(args(Findings.class), null);
+            }
+        }
+
+        <T> T args(Class<T> type) {
+            try {
+                return FailureEvent.JSON.treeToValue(arguments, type);
+            } catch (tools.jackson.core.JacksonException e) {
+                throw RepairQueue.invalid();
+            }
+        }
+    }
+
+    static void validateFindings(Findings f, List<Turn> history) {
+        require(f.disposition() != null);
+        list(f.facts(), 5);
+        list(f.hypotheses(), 3);
+        list(f.unresolved(), 4);
+        list(f.plan(), 3);
+        if (f.disposition() == Disposition.FINDINGS) {
+            requireFinding(!f.facts().isEmpty() && !f.hypotheses().isEmpty() && !f.plan().isEmpty(),
+                    Diagnostic.FINDINGS_DISPOSITION_INVALID);
+        } else {
+            requireFinding(f.plan().isEmpty() && !f.unresolved().isEmpty(), Diagnostic.FINDINGS_DISPOSITION_INVALID);
+        }
+        Set<String> admissible = new HashSet<>();
+        if (history != null) for (var turn : history) {
+            var receipt = turn.receipt();
+            if (receipt != null && "OK".equals(receipt.status())) admissible.add(receipt.id());
+        }
+        for (var fact : f.facts()) {
+            findingText(fact.statement());
+            refs(fact.evidence(), admissible, history != null, true);
+        }
+        for (var h : f.hypotheses()) {
+            findingText(h.cause());
+            findingText(h.impact());
+            refs(h.evidence(), admissible, history != null, true);
+            refs(h.counterEvidence(), admissible, history != null, false);
+            requireFinding(h.counterEvidence().stream().noneMatch(h.evidence()::contains),
+                    Diagnostic.FINDINGS_REFERENCE_INVALID);
+            source(h.source(), history, f.disposition() == Disposition.FINDINGS);
+            if (history != null && f.disposition() == Disposition.FINDINGS)
+                requireFinding(history.stream().anyMatch(turn -> turn.receipt() != null
+                        && h.evidence().contains(turn.receipt().id())
+                        && List.of(Tool.SNAPSHOT, Tool.COMPARE, Tool.RUN_EVIDENCE).contains(turn.action().tool())),
+                        Diagnostic.FINDINGS_RUNTIME_REQUIRED);
+        }
+        for (String q : f.unresolved()) findingText(q);
+        for (var step : f.plan()) {
+            findingText(step.change());
+            requireFinding(!step.change().contains("ngwi-alias-") && !step.change().contains("```"),
+                    Diagnostic.FINDINGS_TEXT_UNSAFE);
+            findingText(step.test());
+            source(step.source(), history, true);
+        }
+    }
+
+    private static void refs(List<String> ids, Set<String> admissible, boolean verify, boolean required) {
+        list(ids, 4);
+        requireFinding((!required || !ids.isEmpty()) && new HashSet<>(ids).size() == ids.size(),
+                Diagnostic.FINDINGS_REFERENCE_INVALID);
+        for (String id : ids)
+            requireFinding(id.matches("e(?:[1-9]|10)") && (!verify || admissible.contains(id)),
+                    Diagnostic.FINDINGS_REFERENCE_INVALID);
+    }
+
+    private static void source(List<SourceCitation> refs, List<Turn> history, boolean required) {
+        list(refs, 3);
+        requireFinding(!required || !refs.isEmpty(), Diagnostic.FINDINGS_REFERENCE_INVALID);
+        for (var ref : refs) {
+            requireFinding(ref.evidence() != null && ref.evidence().matches("e(?:[1-9]|10)")
+                    && ref.file() != null && ref.file().matches("f[0-7]")
+                    && ref.first() > 0 && ref.last() >= ref.first() && ref.last() <= 65535,
+                    Diagnostic.FINDINGS_REFERENCE_INVALID);
+            if (history != null) requireFinding(history.stream().map(Turn::receipt).anyMatch(r -> r != null
+                    && r.id().equals(ref.evidence()) && "OK".equals(r.status())
+                    && r.sourceRanges().stream().anyMatch(range -> range.file().equals(ref.file())
+                    && range.first() <= ref.first() && range.last() >= ref.last())),
+                    Diagnostic.FINDINGS_REFERENCE_INVALID);
+        }
+    }
+
+    private static void list(List<?> values, int max) {
+        require(values != null && values.size() <= max && values.stream().noneMatch(java.util.Objects::isNull));
+    }
+
+    private static final java.util.regex.Pattern CREDENTIAL = java.util.regex.Pattern.compile(
+            "(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|\\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}"
+            + "|\\b(?:AKIA|ASIA)[A-Z0-9]{16}|\\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{24,}"
+            + "|\\b(?:password|api[_-]?key|client[_-]?secret|access[_-]?token)\\s*[:=]\\s*[\"'][^\"'\\r\\n]+[\"'])");
+
+    static boolean containsCredential(String value) { return CREDENTIAL.matcher(value).find(); }
+
+    static void text(String value, int max) {
+        require(validText(value, max));
+    }
+
+    private static void findingText(String value) {
+        requireFinding(value == null || !containsCredential(value), Diagnostic.FINDINGS_TEXT_UNSAFE);
+        requireFinding(validText(value, 320), Diagnostic.FINDINGS_TEXT_INVALID);
+    }
+
+    private static boolean validText(String value, int max) {
+        return value != null && !value.isBlank() && value.getBytes(StandardCharsets.UTF_8).length <= max
+                && value.codePoints().noneMatch(Character::isISOControl) && !containsCredential(value);
+    }
+
+    private static void requireFinding(boolean valid, Diagnostic diagnostic) {
+        if (!valid) throw new DecisionRejected(diagnostic);
+    }
+
+    static void require(boolean valid) {
+        if (!valid) throw RepairQueue.invalid();
+    }
+
+    private InvestigationContract() {}
+}
