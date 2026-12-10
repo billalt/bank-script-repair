@@ -1,0 +1,19 @@
+# C12 local patch validation
+
+C12 accepts a persisted C11.3 candidate through Incident Manager. Configure the existing synthetic investigation and Java repair services with their release catalog and source manifest directory. Enable `INCIDENT_VALIDATION_ENABLED=true` and set a distinct `INCIDENT_VALIDATION_WORKER_TOKEN`. Keep the operator and repair-worker tokens separate. Run Incident Manager on loopback.
+
+The operator posts `{"profile":"SELECTOR"}`, `{"profile":"MULTI_FILE"}`, or `{"profile":"PAGINATION"}` to `/internal/v1/validation/{repairJob}/submit` and reads `/internal/v1/validation/{repairJob}/status`. The trusted operator selects the scenario. Repeated submission of the same candidate and profile returns the existing job. The worker credential only claims and finalizes validation work. A successful final report sets `approvalEligible`.
+
+Build the two local images from the repository root. `ngwi-worker:base` is the existing local Java/Playwright worker image. Pass a compatible installed image with `--build-arg WORKER_IMAGE=...` when needed. The trusted image preparation can fetch locked Mock Bank dependencies and Maven artifacts. Candidate execution uses the already-built images and Maven's offline mode.
+
+```sh
+docker build -f infrastructure/validation/MockBank.Dockerfile -t c12-mock-bank:local .
+docker build -f infrastructure/validation/Java.Dockerfile -t c12-java:local .
+python3.12 -B infrastructure/validation/worker.py --manifests /path/to/source-manifests
+```
+
+Set the worker credential in the invoking environment. The default checkout is this repository. Use `--repo` for a trusted local clone and `--repository` for the repository name recorded in the attestation. Each candidate's commit must exist locally. Validation supports the existing Java files under `bank-scripts/mock-bank-v1/src/main/java` and `src/test/java`. Use `--once` for a single claim. The worker needs access to the local Docker daemon. The candidate and bank containers receive no Docker socket or host credentials.
+
+The independent oracle reads the trusted Mock Bank fixture data outside the candidate workspace and compares complete records and exact amounts. The expanded preservation profile checks account and transaction variation. The profiles also check wrong credentials and the existing failure on the intermediate transaction page. Candidate test changes cannot change the fixture server or oracle. The worker logs only bounded status codes and the completed stages. Temporary files and containers are removed at the end of each attempt. The containers also have a lifetime limit. An expired lease can be claimed once more, and stale reports cannot replace a newer result.
+
+Run the focused local worker tests with `python3.12 -B -m unittest discover -s infrastructure/validation/tests`. The fixtures in that directory build offline C11.3-shaped patches from the pinned V1 source. This worker uses no LLM.

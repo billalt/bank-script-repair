@@ -143,12 +143,12 @@ class InvestigationController {
         }
     }
 
-    private static byte[] token(String token) {
+    static byte[] token(String token) {
         require(token.matches("[A-Za-z0-9_-]{32,256}"));
         return ("Bearer " + token).getBytes(StandardCharsets.US_ASCII);
     }
 
-    private static void authorize(HttpServletRequest request, byte[] expected) {
+    static void authorize(HttpServletRequest request, byte[] expected) {
         var headers = request.getHeaders("Authorization");
         String header = headers.hasMoreElements() ? headers.nextElement() : null;
         if (headers.hasMoreElements() || header == null || header.length() > 263
@@ -156,7 +156,7 @@ class InvestigationController {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
     }
 
-    private static <T> T body(HttpServletRequest request, Class<T> type) {
+    static <T> T body(HttpServletRequest request, Class<T> type) {
         try {
             byte[] bytes = request.getInputStream().readNBytes(8193);
             if (bytes.length > 8192) throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
@@ -168,7 +168,7 @@ class InvestigationController {
         }
     }
 
-    private static <T> ResponseEntity<T> noStore(T value) {
+    static <T> ResponseEntity<T> noStore(T value) {
         return ResponseEntity.ok().header("Cache-Control", "no-store").body(value);
     }
 

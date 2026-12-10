@@ -20,9 +20,10 @@ The project is a local proof of concept for learning and demonstrating autonomou
 - **Component 11 · AI Java Repair Agent.** Gate 3 evaluation completed. Production rollout remains gated on quality, provenance and capacity. [Component 11 verification](architecture.md#component-11-gate-3-verification)
 - **Component 11.1 · Generalized evidence collection.** Bounded run timelines and authenticated evidence retrieval. [Architecture](architecture.md#component-111--generalized-evidence-collection)
 - **Component 11.2 · Autonomous investigation — POC complete.** Opt-in read-only investigation with job-scoped tools and durable evidence requests. GPT-6.2 Sol demonstrated grounded findings and abstention. [Paired comparison](architecture.md#paired-comparison-and-poc-decision)
-- **Component 11.3 · General Java repair — functional POC complete.** Live single-selector, multi-file, pagination and abstention cases passed. C12 is next. [Architecture](architecture.md#component-113--autonomous-java-code-repair)
-- **Component 12 · Independent repair validation — next.** Apply candidate diffs to isolated copies of the pinned source and verify compilation, target behavior, and preservation checks.
-- **Later work.** Engineer approval and dashboard.
+- **Component 11.3 · General Java repair — functional POC complete.** Live single-selector, multi-file, pagination and abstention cases passed. [Architecture](architecture.md#component-113--autonomous-java-code-repair)
+- **Component 12 · Automated patch validation — POC complete.** Three synthetic repairs passed the independent Java 21 and Mock Bank checks. The Incident Manager report records C13 eligibility. [Architecture](architecture.md#component-12--automated-patch-validation)
+- **Component 13 · Human approval — next.** Review candidates that passed C12.
+- **Later work.** Dashboard.
 
 ## Component 11.1 · Generalized evidence collection
 
@@ -89,7 +90,13 @@ The project is a local proof of concept for learning and demonstrating autonomou
 - Added verified selector provenance to repair receipts. The two-case rerun published both patches and passed the single-selector gate. Both production selectors in the multi-file patch are correct, and the existing login path is preserved. The full oracle still fails on the stale confirmation expectation in `BankCheck.java`.
 - The provenance rerun used 13 calls and $0.0707267 in rated usage. New reservations were $0.728, with $6.312 reserved cumulatively.
 - The agent now reviews staged source edits against related pinned tests before submission. In the single authorized multi-file rerun it updated both production selectors and the affected test's verified expectation. The patch applied cleanly and passed the unchanged Java 21 target and preservation checks.
-- The final rerun used nine calls, $0.0566246 in rated usage and $0.504 in reservations. All four functional scenarios passed across the three cycles. C11.3 totaled 53 calls, $0.2936168 in rated usage and $2.968 in reservations. Cumulative evaluation reservations were $6.816. The independent holdout remains untouched, and C12 implementation remains pending.
+- The final rerun used nine calls, $0.0566246 in rated usage and $0.504 in reservations. All four functional scenarios passed across the three cycles. C11.3 totaled 53 calls, $0.2936168 in rated usage and $2.968 in reservations. Cumulative evaluation reservations were $6.816. The independent holdout remains untouched.
+
+## Component 12 · Automated patch validation
+
+- Added a PostgreSQL validation queue and an offline worker that verifies source and patch hashes, runs Maven in isolated Java 21 containers, and compares behavior against independent Mock Bank fixtures.
+- Selector, multi-file and pagination candidates passed. The isolated checks rejected compilation failure, behavioral failure after compilation and tests, unauthorized changes, and a timed-out candidate. Duplicate submits and exact report retransmissions were idempotent, and a stale report was rejected after reclaim.
+- The validator exposes approval eligibility for passing candidates. C13 is next. No model or paid API calls were made.
 
 ## Design checkpoint · Component 11 Gate 1
 

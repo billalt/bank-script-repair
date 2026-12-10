@@ -1,0 +1,5 @@
+**
+!mock-bank/app/**
+!infrastructure/validation/bank.py
+!mock-bank/pyproject.toml
+!mock-bank/uv.lock

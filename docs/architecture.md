@@ -767,7 +767,22 @@ All four functional scenarios passed across the three authorized cycles. The thr
 
 C11.3 used 53 settled calls, 166,129 input tokens and 2,609 output tokens. Standard-rate charges based on reported usage totaled $0.2936168, and durable C11.3 reservations totaled $2.968. Cumulative evaluation reservations, including C11.2, were $6.816 against the final $6.872 ceiling.
 
-The evidence comes from a small synthetic POC. Repair scope is limited to existing, pinned LF Java source and tests. Change-impact hints show lexical matches in inspected excerpts and do not prove that every affected test was found. The agent persists unapplied candidates. C12 will independently validate them, and the eight independent C11.2 holdout cases remain unexecuted.
+The evidence comes from a small synthetic POC. Repair scope is limited to existing, pinned LF Java source and tests. Change-impact hints show lexical matches in inspected excerpts and do not prove that every affected test was found. The agent persists unapplied candidates. C12 independently validates them. The eight independent C11.2 holdout cases remain unexecuted.
+
+
+## Component 12 · Automated patch validation
+
+The operator submits an immutable C11.3 candidate with a trusted synthetic validation profile. Incident Manager adds one `patch_validation` row per candidate in the existing PostgreSQL database. A distinct validation worker credential can claim and finalize jobs. Claims commit a random lease key with a ten-minute deadline, and PostgreSQL locks a row while claiming it. An expired attempt can be reclaimed once. Duplicate submissions with the same profile and exact retries of a finished report are idempotent. The approval eligibility flag requires a complete passing report. C13 still needs to check that the candidate and incident are current when accepting an approval.
+
+The worker exports only the required Maven POMs and source trees from the attested revision in a trusted local Git clone. It verifies the source manifest hash and pinned original file hashes, parses the diff with Git, and checks the resulting file inventory and candidate hashes. The original export, SDK and active script stay read-only to candidate code. Existing Mock Bank V1 Java files and tests are the editable scope.
+
+A prepared Docker image reuses the Java 21 Playwright worker and an offline Maven cache. Per-attempt containers run as non-root with read-only image and source mounts, limited temporary filesystems, capped output, CPU, memory and process limits, and execution deadlines. Only the worker host accesses Docker and the private Incident Manager API. The trusted Mock Bank container starts with no external network, and the Java containers share only its loopback network namespace. The independent fixture ports keep administration disabled. The tests that intentionally exercise layout changes use their own Mock Bank process. The normal cleanup removes containers and temporary checkouts, and container lifetimes also expire after a host interruption.
+
+The worker first verifies the original selector failure or the expected two-row pagination truncation. It compiles the candidate and runs selected Maven unit and Mock Bank integration tests. The independent host oracle compares complete account and transaction records, amounts, ordering and totals on the target and expanded preservation fixtures. Separate executions verify a bad credential fails and the existing intermediate-page error is preserved. Results retain the failed stage and a bounded reason code. Candidate execution output and synthetic credentials are omitted from persisted reports.
+
+The offline demonstration passed selector, multi-file and pagination candidates. The same queue rejected a compile error, a behavioral mismatch after successful compilation and tests, an unauthorized edit, and a timed-out Java execution. It also rejected a stale worker report after reclaim and accepted an exact retransmission of a result. The test exercised the real Incident Manager API and PostgreSQL using C11.3-shaped offline fixture patches. No model was invoked.
+
+The POC supports one local Mock Bank module, three operator-selected reproduction profiles and existing pinned Java files. The oracle covers representative synthetic behavior and validates the script's outputs. It does not guarantee correctness for other layouts or defend against a script deliberately fabricating all expected synthetic output. Trusted image preparation may download Maven and locked Mock Bank dependencies. Candidate execution remains offline except for the synthetic loopback bank. C13 is the next component. [Runbook](../infrastructure/validation/README.md)
 
 ## Runtime tooling
 

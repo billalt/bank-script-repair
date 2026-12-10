@@ -1,0 +1,12 @@
+**
+!pom.xml
+!bank-scripts/bank-script-api/pom.xml
+!bank-scripts/mock-bank-v1/pom.xml
+!hintsdk/pom.xml
+!incident-manager/pom.xml
+!ngwi-simulator/pom.xml
+!ngwi-worker/pom.xml
+!snapshot-service/pom.xml
+!bank-scripts/bank-script-api/src/main/**
+!bank-scripts/mock-bank-v1/src/**
+!hintsdk/src/**
