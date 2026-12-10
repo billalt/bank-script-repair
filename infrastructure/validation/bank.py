@@ -6,10 +6,10 @@ import signal
 import subprocess
 import sys
 
-from jinja2 import ChoiceLoader, DictLoader
 import uvicorn
 
 from app.main import create_app, templates
+from app.validation_layout import selector_layout
 
 profile = sys.argv[1]
 if profile == "suite":
@@ -33,15 +33,9 @@ if profile != "integration":
     if profile == "broken":
         app.state.fixture_mode = "evidence-intermediate"
     if profile in {"selector", "multi"}:
-        env = templates.env
-        original = env.loader
-        login, _, _ = original.get_source(env, "v1/login.html")
-        login = login.replace('id="loginForm"', 'id="validationLogin"')
-        overrides = {"v1/login.html": login}
-        if profile == "multi":
-            accounts, _, _ = original.get_source(env, "v1/accounts.html")
-            overrides["v1/accounts.html"] = accounts.replace('id="accountsList"', 'id="validationAccounts"')
-        env.loader = ChoiceLoader([DictLoader(overrides), original])
+        selector_layout(templates.env, multiple=profile == "multi")
+
+
 async def suite_app(scope, receive, send):
     if scope["type"] == "http" and profile != "integration" and scope["path"].startswith("/admin/"):
         await send({"type": "http.response.start", "status": 404, "headers": []})

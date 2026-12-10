@@ -1,0 +1,511 @@
+"""Real local POC workflow. Only model responses and GitHub are simulated by default."""
+
+import argparse
+import asyncio
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from decimal import Decimal
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+from time import monotonic
+from urllib.parse import urlencode
+import uuid
+
+from artifact import digest, provision_release
+from dev import ROOT, Stack, DockerNetworkPoolExhausted, http, poll, read, save, wait_for
+
+sys.path[:0] = [str(ROOT / "infrastructure" / part) for part in ("review", "validation")]
+sys.path.append(str(ROOT / "ai-platform/tests"))
+from investigation_comparison import usage_usd
+from publisher import LocalPulls, git, publish_one
+from review import Client
+from worker import POMS, TREE, expected_snapshot, request as validation_request, validate
+
+from demo_models import InvestigationFixture, RepairFixture
+from repair_worker.investigation import InvestigationApi, investigate_once
+from repair_worker.provider import APPROVED_MODELS, OpenAIProvider
+
+
+SCRIPT = "bank-scripts/mock-bank-v1"
+LOGIN = SCRIPT + "/src/main/java/local/bankscriptrepair/mockbank/v1/MockBankV1Login.java"
+SOURCE_INPUTS = ("pom.xml", ".mvn", SCRIPT, "bank-scripts/bank-script-api", "hintsdk")
+INVENTORY = (
+    LOGIN,
+    SCRIPT + "/src/main/java/local/bankscriptrepair/mockbank/v1/MockBankV1Script.java",
+    "bank-scripts/bank-script-api/src/main/java/local/bankscriptrepair/bankscript/api/BankScriptConfig.java",
+)
+STAGES = (
+    "preflight", "services", "synthetic activation", "original extraction", "layout change", "original failure",
+    "runtime evidence and HTML", "Kafka delivery and snapshot storage", "incident diagnosis",
+    "investigation agent", "coding agent", "candidate persistence", "C12 validator images",
+    "C12 independent validation", "C13 review and patch download", "C13 revalidation",
+    "synthetic human approval", "local publication and fake pull request",
+    "C15 knowledge ingestion and retrieval", "cleanup",
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+class Report:
+    def __init__(self, path, project, live):
+        self.path = path
+        self.started = monotonic()
+        self.results = {"project": project, "mode": "live-ai" if live else "offline", "stages": []}
+
+    def append(self, name, status, started, info):
+        stage = {"name": name, "status": status, "seconds": round(monotonic() - started, 3), **info}
+        self.results["stages"].append(stage)
+        print(f"{status:7} {name} ({stage['seconds']:.3f}s) " +
+              (" ".join(f"{k}={v}" for k, v in info.items() if k != "checks")), flush=True)
+
+    @contextmanager
+    def stage(self, name):
+        started, info = monotonic(), {}
+        print(f"START   {name}", flush=True)
+        try:
+            yield info
+        except (Exception, KeyboardInterrupt) as error:
+            # Report our own bounded diagnostics; third-party errors can contain response contents.
+            if type(error) is RuntimeError and len(str(error)) <= 300:
+                info["reason"] = str(error)
+            else:
+                info["reason"] = type(error).__name__
+            self.append(name, "FAIL", started, info)
+            raise
+        else:
+            self.append(name, "PASS", started, info)
+
+    def skip(self, name, reason):
+        self.append(name, "SKIPPED", monotonic(), {"reason": reason})
+
+    def finish(self):
+        recorded = {stage["name"] for stage in self.results["stages"]}
+        for name in STAGES:
+            if name not in recorded:
+                self.skip(name, "An earlier required stage failed")
+        self.results["seconds"] = round(monotonic() - self.started, 3)
+        stages = self.results["stages"]
+        meters = [stage for stage in stages if "modelCalls" in stage]
+        self.results.update(modelCalls=sum(stage["modelCalls"] for stage in meters),
+                            paidCalls=sum(stage["paidCalls"] for stage in meters),
+                            reservedMicrodollars=sum(stage.get("reservedMicrodollars", 0) for stage in meters),
+                            usageUsd=str(sum(Decimal(stage["usageUsd"] or 0) for stage in meters)),
+                            usageFullyReported=all(stage["usageFullyReported"] for stage in meters))
+        failed = any(stage["status"] != "PASS" for stage in stages
+                     if stage["name"] != "C15 knowledge ingestion and retrieval")
+        self.results["status"] = "FAIL" if failed else "PASS"
+        save(self.path, self.results)
+        print(f"{self.results['status']} in {self.results['seconds']:.3f}s. Report: {self.path}", flush=True)
+        return self.results["status"] != "PASS"
+
+
+class DemoStack(Stack):
+    def __init__(self, state, project, config):
+        super().__init__(state, project, isolated=True)
+        self.classified_smoke = True
+        self.run_evidence_smoke = True
+        self.trusted_selectors += ",validationLogin"
+        self.configured = config
+        self.workflow = {}
+        self.release = self.state / "release-evidence"
+
+    def start(self, name, command, environment, inputs, cwd=ROOT):
+        if name == "bank":
+            environment = {**environment, "MOCK_BANK_DEMO_SELECTOR_LAYOUT": "true"}
+        super().start(name, command, environment, inputs, cwd)
+
+    def prepare_classified_smoke_release(self):
+        pin = self.configured["source"]
+        inventory = [{"path": path, "sha256": digest(ROOT / path), "bytes": (ROOT / path).stat().st_size}
+                     for path in INVENTORY]
+        path = provision_release(self.revision, self.release, self.revision.name, [],
+                                 source={"repository": "bank-script-repair", "commit": pin, "files": inventory},
+                                 repository=ROOT, retain_source=True)
+        self.workflow = {
+            "FAILURE_SOURCE_MANIFESTS": str(self.release),
+            "INCIDENT_INVESTIGATION_ENABLED": "true",
+            "INCIDENT_INVESTIGATION_SYNTHETIC_SCOPE": f"mock-bank:{self.revision.name}",
+            "INCIDENT_INVESTIGATION_BLOBS": str(self.release / "blobs"),
+            "INCIDENT_INVESTIGATION_WORKER_TOKEN": secrets.token_hex(24),
+            "INCIDENT_INVESTIGATION_OPERATOR_TOKEN": secrets.token_hex(24),
+            "AI_INVESTIGATION_MODEL": self.configured["investigation_model"],
+            "AI_JAVA_REPAIR_MODEL": self.configured["repair_model"],
+            "INCIDENT_INVESTIGATION_DAILY_MICRO": str(self.configured["reservation"]),
+            "INCIDENT_INVESTIGATION_REQUESTS_PER_MINUTE": "60",
+            "INCIDENT_JAVA_REPAIR_ENABLED": "true",
+            "INCIDENT_VALIDATION_ENABLED": "true",
+            "INCIDENT_VALIDATION_WORKER_TOKEN": secrets.token_hex(24),
+            "INCIDENT_REVIEW_ENABLED": "true",
+            "INCIDENT_REVIEW_REVIEWERS": "synthetic-demo:" + secrets.token_hex(24),
+            "INCIDENT_REVIEW_PUBLISHER_TOKEN": secrets.token_hex(24),
+        }
+        return [path]
+
+    def incident_environment(self):
+        return {**super().incident_environment(), **self.workflow}
+
+    def db(self, query, database="incidents"):
+        user = "ngwi_incident" if database == "incidents" else self.env["SNAPSHOT_DB_USER"]
+        output = self.compose("exec", "-T", "postgres", "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
+                              "-U", user, "-d", database, input=query.encode(), capture=True)
+        return output
+
+    def activate(self):
+        scripts = parse(self.url("ngwi") + "/api/v1/scripts")
+        script, = [value for value in scripts if value["bankId"] == "mock-bank" and value["isDefault"]]
+        require(script["artifactDigest"] == self.revision.name, "The installed artifact differs from the pinned build")
+        self.activate_synthetic_script(script)
+        return script
+
+
+def parse(url, **options):
+    return json.loads(http(url, **options), parse_float=Decimal)
+
+
+def layout(stack, version=None):
+    endpoint = stack.url("bank") + "/admin/layout"
+    if version is None:
+        return parse(endpoint, ca=stack.ca)["version"]
+    response = parse(endpoint, ca=stack.ca, method="PUT", data={"version": version})
+    require(response["version"] == version, "Mock Bank did not switch to the requested layout")
+    return version
+
+
+def run_script(stack):
+    result = parse(stack.url("ngwi") + "/api/v1/runs", data={"bankId": "mock-bank"}, timeout=65)
+    result["runId"] = str(uuid.UUID(result["runId"]))
+    return result
+
+
+def lookup_baseline(stack):
+    query = urlencode({
+        "bankId": "mock-bank", "scriptVersion": "v1", "artifactDigest": stack.revision.name,
+        "operation": "LOGIN", "pageRole": "LOGIN_FORM", "before": datetime.now(timezone.utc).isoformat(),
+    })
+    return parse(stack.url("snapshot") + "/internal/v1/snapshots/baseline?" + query,
+                 token=stack.evidence_read_token())
+
+
+class Meter:
+    def __init__(self, provider, report, live):
+        self.provider, self.report, self.live = provider, report, live
+        self.report.update(modelCalls=0, paidCalls=0, usageUsd="0" if not live else None,
+                           usageFullyReported=True, usageIsEstimate=live)
+
+    async def complete(self, model, instructions, data, schema, output_cap):
+        self.report["modelCalls"] += 1
+        if self.live:
+            self.report["paidCalls"] += 1
+        try:
+            reply = await self.provider.complete(model, instructions, data, schema, output_cap)
+        except BaseException:
+            if self.live:
+                self.report["usageFullyReported"] = False
+            raise
+        if self.live:
+            if reply.input_tokens is None or reply.output_tokens is None:
+                self.report["usageFullyReported"] = False
+            else:
+                if model == "gpt-6.2-sol" and reply.cache_write_input_tokens is None:
+                    self.report["usageFullyReported"] = False
+                price = usage_usd(model, reply.input_tokens, reply.output_tokens, reply.cached_input_tokens or 0,
+                                  reply.cache_write_input_tokens or 0)
+                self.report["usageUsd"] = str(Decimal(self.report["usageUsd"] or 0) + price)
+        return reply
+
+
+async def agent(stack, repair, job, details, live):
+    provider = OpenAIProvider(reasoning_effort="low") if live else (RepairFixture() if repair else InvestigationFixture())
+    api = InvestigationApi(stack.url("incident"), stack.workflow["INCIDENT_INVESTIGATION_WORKER_TOKEN"],
+                           repair=repair)
+    try:
+        result = await asyncio.wait_for(investigate_once(api, Meter(provider, details, live), repair=repair), 530)
+        require(result is not None and result["claim"]["job"] == job, "The worker did not claim the expected demo job")
+    finally:
+        await api.close()
+        if live:
+            await provider.close()
+
+
+def agent_stage(stack, repair, job, details, live):
+    try:
+        asyncio.run(agent(stack, repair, job, details, live))
+    finally:
+        query = f"""SELECT coalesce(sum(cost_micro),0),
+            coalesce(string_agg(concat_ws(':', action->>'tool', receipt->>'status'), ',' ORDER BY step)
+              FILTER (WHERE action IS NOT NULL),''),
+            coalesce(string_agg(diagnostic, ',' ORDER BY step),'')
+            FROM investigation_turn WHERE job_id='{uuid.UUID(job)}'"""
+        reserved, tools, diagnostics = stack.db(query).split("|")
+        details.update(reservedMicrodollars=int(reserved), tools=tools.split(",") if tools else [],
+                       diagnostics=diagnostics.split(",") if diagnostics else [])
+
+
+def validation_images(stack):
+    # The Java runner uses the verified base image built by the existing local stack.
+    build = read(stack.cache_path)
+    key = build["groups"]["worker-context"]["output"][:24]
+    base = f"ngwi-local-worker-base:{stack.project}-{key}"
+    bank_tag = "c12-demo-bank:local"
+    java_tag = "c12-demo-java:local"
+    revision = stack.configured["source"]
+    bank = git(ROOT, "archive", revision, "--", "mock-bank/app", "mock-bank/pyproject.toml", "mock-bank/uv.lock")
+    # Only pass declared build inputs to Docker. Local environments and reports stay on the host.
+    with tempfile.TemporaryDirectory(prefix="demo-bank-image-", dir=stack.state) as folder:
+        context = Path(folder)
+        with tarfile.open(fileobj=io.BytesIO(bank)) as archive:
+            archive.extractall(context, filter="data")
+        for file in ("mock-bank/app/main.py", "mock-bank/app/validation_layout.py", "infrastructure/validation/bank.py"):
+            target = context / file
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT / file).read_bytes())
+        stack.docker("build", "-f", ROOT / "infrastructure/validation/MockBank.Dockerfile",
+                     "-t", bank_tag, context, timeout=300)
+    java = git(ROOT, "archive", revision, "--", *POMS, *TREE, "infrastructure/validation/Java.Dockerfile")
+    stack.docker("build", "-f", "infrastructure/validation/Java.Dockerfile", "--build-arg", f"WORKER_IMAGE={base}",
+                 "-t", java_tag, "-", input=java, timeout=400)
+    return bank_tag, java_tag
+
+
+def validate_job(stack, job, images, details):
+    from types import SimpleNamespace
+
+    port = stack.ports["incident"]
+    token = stack.workflow["INCIDENT_VALIDATION_WORKER_TOKEN"]
+    claim = validation_request(port, token, "claim")
+    require(claim is not None and claim["candidate"]["job"] == job, "C12 did not claim the expected demo candidate")
+    key = claim["key"]
+    options = SimpleNamespace(repo=ROOT, manifests=stack.release, repository="bank-script-repair",
+                              bank_image=images[0], java_image=images[1], seconds=240)
+    result = validate(claim["candidate"], claim["profile"], options, progress=lambda stage: validation_request(
+        port, token, job + "/progress", {"key": key, "stage": stage}))
+    state = validation_request(port, token, job + "/finish", {"key": key, "report": result})
+    details.update(candidate=job, validation=state["run"], result=result["code"], checks=result["passed"])
+    require(state["approvalEligible"], f"C12 rejected the patch at {result['stage']} with {result['code']}")
+    return state
+
+
+def workflow(stack, report, live, cleanup):
+    with report.stage("services"):
+        cleanup["started"] = True
+        try:
+            stack.up()
+        except DockerNetworkPoolExhausted:
+            if not stack.reclaim_test_networks():
+                raise
+            stack.up()
+    with report.stage("synthetic activation") as info:
+        cleanup["layout"] = layout(stack)
+        layout(stack, "v1")
+        installed = stack.activate()
+        info["artifact"] = installed["artifactDigest"]
+    with report.stage("original extraction") as info:
+        result, baseline = None, None
+        available = set()
+        for _ in range(3):
+            result = run_script(stack)
+            require(result["status"] == "SUCCESS" and result["snapshot"] == expected_snapshot(),
+                    "The original script did not return the complete expected Mock Bank records")
+            available.add(result["runId"])
+            baseline = poll(lambda: lookup_baseline(stack), 8)
+            if baseline and baseline["run"]["runId"] in available:
+                break
+        require(baseline is not None and baseline["run"]["runId"] in available, "Missing fresh baseline HTML")
+        info.update(run=baseline["run"]["runId"], accounts=len(result["snapshot"]["accounts"]),
+                    transactions=sum(len(account["transactions"]) for account in result["snapshot"]["accounts"]))
+    with report.stage("layout change") as info:
+        info["layout"] = layout(stack, "v2")
+    with report.stage("original failure") as info:
+        result = run_script(stack)
+        failure = result.get("scriptFailure") or {}
+        require(result["status"] == "SCRIPT_FAILURE" and failure.get("operation") == "LOGIN"
+                and failure.get("failureReason") == "SELECTOR_MISMATCH", "The expected login selector failure did not reproduce")
+        run = result["runId"]
+        info.update(run=run, operation="LOGIN", reason="SELECTOR_MISMATCH")
+    with report.stage("runtime evidence and HTML") as info:
+        view = stack.verify_run_evidence(run, "SCRIPT_FAILURE", True)
+        endpoint = stack.url("snapshot") + f"/internal/v1/snapshots/{run}"
+        token = stack.evidence_read_token()
+        for reference in view["references"]:
+            if reference["availability"] != "METADATA_MATCHED":
+                continue
+            number = reference["observation"]["observationNo"]
+            raw = http(f"{endpoint}/{number}/html", token=token)
+            if b'<form id="validationLogin"' in raw:
+                require(not any(secret in raw for secret in (b"demo_user", b"demo_password")),
+                        "The evidence contained a synthetic credential")
+                break
+        else:
+            raise RuntimeError("No persisted run capture contained the expected form")
+        info.update(run=run, observation=number, events=len(view["timeline"]), bytes=len(raw))
+    with report.stage("Kafka delivery and snapshot storage") as info:
+        query = f"""SELECT count(*) FROM snapshot_outbox WHERE
+            (run_id='{run}' OR evidence_run_id='{run}') AND sent_at IS NOT NULL
+            AND topic IN ('ngwi.snapshot.failure-stored.v3','ngwi.run-evidence.stored.v1')"""
+        wait_for("snapshot outbox Kafka acknowledgements", lambda: int(stack.db(query, "snapshots")) >= 2, 45)
+        info.update(run=run, acknowledgedEvents=int(stack.db(query, "snapshots")))
+    with report.stage("incident diagnosis") as info:
+        query = f"""SELECT i.incident_id,j.job_id FROM incident i JOIN diagnosis_job j USING(incident_id)
+            WHERE i.anchor_run_id='{run}' AND j.state='COMPLETED' AND j.notified_at IS NOT NULL"""
+        row = wait_for("persisted and notified incident diagnosis", lambda: stack.db(query), 55)
+        incident, diagnosis = [str(uuid.UUID(value)) for value in row.split("|")]
+        info.update(incident=incident, diagnosis=diagnosis)
+    base_url = stack.url("incident") + "/internal/v1/investigation/"
+    operator = stack.workflow["INCIDENT_INVESTIGATION_OPERATOR_TOKEN"]
+    with report.stage("investigation agent") as info:
+        job = parse(base_url + "admit/" + diagnosis, token=operator, method="POST")["job"]
+        info["investigation"] = job
+        agent_stage(stack, False, job, info, live)
+        findings = parse(base_url + job + "/status", token=operator)
+        require(findings["state"] == "COMPLETED" and findings["result"]["disposition"] == "FINDINGS",
+                "Investigation did not produce accepted findings")
+    with report.stage("coding agent") as info:
+        candidate = parse(base_url + "java-repair/admit/" + job, token=operator, method="POST")["job"]
+        info["candidate"] = candidate
+        agent_stage(stack, True, candidate, info, live)
+    with report.stage("candidate persistence") as info:
+        patch = parse(base_url + "java-repair/" + candidate + "/candidate", token=operator)
+        require(patch["job"] == candidate and patch["incident"] == incident and
+                patch["source"]["commit"] == stack.configured["source"] and patch["files"],
+                "The persisted candidate did not match this demo incident and pinned source")
+        info.update(candidate=candidate, files=len(patch["files"]), patchSha256=patch["diffSha256"])
+    with report.stage("C12 validator images"):
+        images = validation_images(stack)
+    with report.stage("C12 independent validation") as info:
+        parse(stack.url("incident") + f"/internal/v1/validation/{candidate}/submit",
+              token=operator, method="POST", data={"profile": "SELECTOR"})
+        original_validation = validate_job(stack, candidate, images, info)
+    reviewer = Client(stack.ports["incident"], stack.workflow["INCIDENT_REVIEW_REVIEWERS"].split(":", 1)[1])
+    with report.stage("C13 review and patch download") as info:
+        eligible = reviewer.call()
+        detail = reviewer.call(candidate)
+        downloaded = reviewer.call(candidate + "/patch", binary=True)
+        require(any(entry["job"] == candidate for entry in eligible) and downloaded == patch["diff"].encode()
+                and detail["incident"]["id"] == incident and detail["investigationEvidence"]
+                and detail["findings"]["disposition"] == "FINDINGS"
+                and detail["validation"] == original_validation,
+                "Review did not expose the exact eligible candidate, evidence and report")
+        info.update(candidate=candidate, bytes=len(downloaded), validation=original_validation["run"])
+    with report.stage("C13 revalidation") as info:
+        binding = {"run": original_validation["run"], "candidateHash": detail["candidateHash"]}
+        request = str(uuid.uuid4())
+        pending = reviewer.call(candidate + "/revalidate", method="POST", data={**binding, "request": request})
+        require(pending["state"] == "QUEUED", "Revalidation did not enqueue a fresh run")
+        latest = validate_job(stack, candidate, images, info)
+        detail = reviewer.call(candidate)
+        require(latest["run"] == request and detail["previousValidations"][0]["run"] == original_validation["run"]
+                and detail["candidate"]["diffSha256"] == patch["diffSha256"],
+                "Revalidation did not preserve the prior report and exact patch")
+    with report.stage("synthetic human approval") as info:
+        require(stack.isolated and stack.project.startswith("ngwi-test-") and detail["incident"]["id"] == incident,
+                "Automatic demo approval is restricted to its own isolated incident")
+        approval = reviewer.call(candidate + "/decision", method="POST", data={
+            "candidateHash": detail["candidateHash"], "run": latest["run"], "decision": "APPROVE",
+            "comment": "Synthetic demo approval after independent validation",
+        })
+        require(approval["reviewer"] == "synthetic-demo" and approval["publicationState"] == "QUEUED",
+                "Approval did not bind the synthetic reviewer and validated patch")
+        info.update(incident=incident, candidate=candidate, validation=latest["run"], reviewer=approval["reviewer"])
+    with report.stage("local publication and fake pull request") as info:
+        with tempfile.TemporaryDirectory(prefix="demo-publication-", dir=stack.state) as folder:
+            root = Path(folder)
+            remote = root / "remote.git"
+            git(root, "clone", "--bare", "--no-local", "--", str(ROOT), str(remote))
+            publisher = Client(stack.ports["incident"], stack.workflow["INCIDENT_REVIEW_PUBLISHER_TOKEN"])
+            published = publish_one(publisher, {"repo": ROOT, "manifests": stack.release,
+                                                "repository": "bank-script-repair", "remote": str(remote),
+                                                "pulls": LocalPulls(root / "pulls.json")})
+            require(published is not None and published["publicationState"] == "PUBLISHED",
+                    "The local Git publication did not complete")
+            commit, branch = published["commit"], published["branch"]
+            require(git(remote, "rev-parse", branch).decode().strip() == commit
+                    and git(remote, "rev-parse", commit + "^").decode().strip() == stack.configured["source"]
+                    and git(remote, "rev-parse", "main").decode().strip() == stack.configured["source"]
+                    and len(read(root / "pulls.json")) == 1 and published["prUrl"].startswith("https://example.invalid/"),
+                    "The local repair ref, commit parent, main or simulated pull request did not match")
+            published_files = git(remote, "diff", "--name-only", commit + "^", commit).decode().splitlines()
+            require(set(published_files) == {file["path"] for file in patch["files"]} and all(
+                hashlib.sha256(git(remote, "show", f"{commit}:{file['path']}")).hexdigest() == file["candidateSha256"]
+                for file in patch["files"]), "The published commit did not contain the exact approved files")
+            require(installed in parse(stack.url("ngwi") + "/api/v1/scripts"),
+                    "The active script changed unexpectedly")
+            require(git(ROOT, "rev-parse", "main").decode().strip() == stack.configured["source"]
+                    and not git(ROOT, "status", "--porcelain", "--untracked-files=all", "--", *SOURCE_INPUTS),
+                    "The source checkout or local main changed during the demonstration")
+            info.update(branch=branch, commit=commit, pullRequest=published["prUrl"], candidate=candidate)
+    report.skip("C15 knowledge ingestion and retrieval", "No C15 RAG implementation exists in this checkout")
+
+
+def configuration(live):
+    source = git(ROOT, "rev-parse", "main").decode().strip()
+    require(git(ROOT, "rev-parse", "HEAD").decode().strip() == source, "Run the demo from the local main revision")
+    require(not git(ROOT, "status", "--porcelain", "--untracked-files=all", "--", *SOURCE_INPUTS),
+            "The bank script, SDK, or build inputs differ from the committed source revision")
+    if live:
+        models = (os.environ.get("AI_INVESTIGATION_MODEL", "gpt-6.2-sol"),
+                  os.environ.get("AI_JAVA_REPAIR_MODEL", "gpt-6.2-sol"))
+        amount = os.environ.get("DEMO_AI_BUDGET_MICRO", "")
+        require(all(model in APPROVED_MODELS for model in models) and amount.isdecimal() and 0 < int(amount) <= 1120000,
+                "Live mode requires supported models and DEMO_AI_BUDGET_MICRO between 1 and 1120000")
+        print(f"Live AI reservation limit: USD {Decimal(amount) / 1000000:.6f}; at most 10 calls per job", flush=True)
+        require(bool(os.environ.get("OPENAI_API_KEY")), "Live mode requires OPENAI_API_KEY")
+    else:
+        models, amount = ("gpt-6.2-sol", "gpt-6.2-sol"), "1120000"
+    return {"source": source, "investigation_model": models[0], "repair_model": models[1], "reservation": int(amount)}
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="./run.sh demo", description=__doc__)
+    parser.add_argument("--live-ai", action="store_true")
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
+    project = "ngwi-test-" + secrets.token_hex(5)
+    state = ROOT / ".local" / project
+    state.mkdir(mode=0o700, parents=True)
+    report = Report(state / "demo-report.json", project, args.live_ai)
+    stack, cleanup = None, {}
+    locked = False
+    with (state.parent / "dev.lock").open("a") as lock:
+        try:
+            with report.stage("preflight") as info:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                settings = configuration(args.live_ai)
+                info.update(source=settings["source"], live=args.live_ai)
+                stack = DemoStack(state, project, settings)
+            workflow(stack, report, args.live_ai, cleanup)
+        except (Exception, KeyboardInterrupt):
+            pass
+        finally:
+            try:
+                with report.stage("cleanup") as info:
+                    if stack and locked and cleanup.get("started"):
+                        try:
+                            if "layout" in cleanup:
+                                layout(stack, cleanup["layout"])
+                                info["layoutRestored"] = cleanup["layout"]
+                        finally:
+                            stack.down()
+                            info["servicesStopped"] = True
+                    else:
+                        info["servicesStarted"] = False
+            except (Exception, KeyboardInterrupt):
+                pass
+            return int(report.finish())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

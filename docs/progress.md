@@ -25,6 +25,13 @@ The project is a local proof of concept for learning and demonstrating autonomou
 - **Component 13 · Human review and Git publication — POC complete.** Review, revalidate, and approve pinned candidates. A separately enabled publisher can open a PR. [Architecture](architecture.md#component-13--human-review-and-git-publication)
 - **Later work.** Dashboard.
 
+## Unified local demonstration
+
+- `./run.sh` exposes the existing managed lifecycle and smoke tests. `./run.sh demo` starts an isolated synthetic stack and runs extraction, failure, evidence delivery, investigation, Java repair, validation, review, revalidation, synthetic approval and local Git publication.
+- Offline mode uses receipt-driven model fixtures and a file-backed fake GitHub adapter. The separately opted-in `--live-ai` mode keeps the durable model budget and still publishes only locally. C15 is skipped because this checkout has no RAG workflow.
+- Run conditions, spending configuration and the JSON report location are documented in [Run the POC](../README.md#run-the-poc).
+- Two full offline runs completed in 94.6 and 90.6 seconds. Each run passed 19 stages, verified two accounts and ten transactions, passed all nine C12 checks on both validation runs, and published the exact approved patch to its disposable Git remote. Each used ten fixture model turns and zero paid calls. The focused suites passed 84 tests across local orchestration, Mock Bank layouts, validation and publication.
+
 ## Component 11.1 · Generalized evidence collection
 
 - Added opt-in worker protocol v3 and a v1 run manifest alongside existing snapshot events. Added independent relay validation, bounded typed telemetry, a Kafka manifest lane, immutable PostgreSQL storage with an outbox receipt, and authenticated ordered retrieval.

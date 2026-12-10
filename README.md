@@ -11,6 +11,23 @@ The NGWI Simulator runs the versioned Java bank script in an isolated Docker wor
 - Git for version control.
 - A local Docker engine with Linux ARM64 support on a Unix socket for NGWI workers. The managed Docker Compose stack runs Redis, PostgreSQL, MinIO, and Kafka on loopback.
 
+## Run the POC
+
+```sh
+./run.sh help
+./run.sh up
+./run.sh status
+./run.sh logs incident
+./run.sh restart
+./run.sh test
+./run.sh down
+./run.sh demo
+```
+
+The lifecycle and smoke-test commands use `dev.sh`. The demo owns a separate synthetic stack and can run without starting the managed stack. Run it from local `main` with the bank script, SDK, and Maven inputs matching that revision. The demo checks the original extraction, reproduces a selector failure, follows Kafka evidence through incident creation, runs both LangGraph agents, validates and revalidates the saved patch, and approves only its synthetic candidate before publishing it to a disposable local Git remote. It prints each stage, restores the demo bank layout, stops the services, and saves a JSON report under `.local/ngwi-test-*/demo-report.json`. Docker volumes and historical reports are retained. C15 is reported as skipped in this checkout.
+
+The default demo uses deterministic model responses and makes zero paid calls. To opt in to the configured OpenAI models, supply `OPENAI_API_KEY` privately and set `DEMO_AI_BUDGET_MICRO` to a cap in USD millionths, up to `1120000` ($1.12), then run `./run.sh demo --live-ai`. The demo prints the cap before starting. `AI_INVESTIGATION_MODEL` and `AI_JAVA_REPAIR_MODEL` default to GPT-6.2 Sol with low reasoning effort. The existing ten-call limit per job still applies. GitHub publication is simulated in both modes.
+
 ## Component 2 · Mock Bank
 
 Mock Bank is a standalone FastAPI service managed with uv on Python 3.12. It provides a local website for exercising login, account extraction, transaction extraction, and selector changes against synthetic data. The service uses Jinja2 for both layouts and signed, one-hour cookies for authenticated routes. Frozen account and transaction fixtures use `Decimal` for USD amounts. The standalone Java bank script uses the service over HTTP. Mock Bank owns the website, session validation, and synthetic data.

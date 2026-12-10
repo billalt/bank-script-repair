@@ -995,16 +995,24 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                             output = output.replace(settings[key], "[redacted]")
                     print("\n".join(output.replace("demo_password", "[redacted]").splitlines()[-100:]))
 
-    def smoke_kafka(self, run=None):
-        scripts = json.loads(http(self.url("ngwi") + "/api/v1/scripts"))
-        installed = next(script for script in scripts if script["bankId"] == "mock-bank" and script["isDefault"])
+    def activate_synthetic_script(self, installed):
         bank, version = installed["bankId"], installed["scriptVersion"]
         revision, artifact = installed["artifactRevision"], installed["artifactDigest"]
         change = str(uuid.uuid4())
         activation = ["java", "-jar", self.app_jars["incident-manager"], "activation"]
         env = self.incident_environment()
+        # The activation CLI disables diagnosis, so omit features that depend on its application beans.
+        env.update({f"INCIDENT_{feature}_ENABLED": "false" for feature in
+                    ("INVESTIGATION", "JAVA_REPAIR", "VALIDATION", "REVIEW")})
         self.cmd(activation + ["begin", bank, version, "0", change, revision, artifact], env=env, timeout=30)
         self.cmd(activation + ["confirm", bank, version, change, revision, artifact], env=env, timeout=30)
+
+    def smoke_kafka(self, run=None):
+        scripts = json.loads(http(self.url("ngwi") + "/api/v1/scripts"))
+        installed = next(script for script in scripts if script["bankId"] == "mock-bank" and script["isDefault"])
+        self.activate_synthetic_script(installed)
+        bank, version = installed["bankId"], installed["scriptVersion"]
+        revision, artifact = installed["artifactRevision"], installed["artifactDigest"]
         if self.classified_smoke:
             self.smoke_classified_runs(run)
             return

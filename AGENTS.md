@@ -17,5 +17,6 @@
 - Complete approved work autonomously. Ask before a major architecture or scope change, a destructive action, or provider spend beyond the approved budget.
 - Self-review the work and batch related fixes within the approved scope. Avoid repeated reviews without new evidence.
 - Run focused tests for changed behavior, including a regression for every confirmed bug. Run broader suites when a change crosses shared contracts or focused checks leave a concrete gap. Reuse recent successful results.
+- As part of the Definition of Done for every future component, update `run.sh` and its delegated workflow to cover the component, and verify the affected `run.sh` commands before marking the component complete.
 - Report critical and high-risk findings immediately. Keep tool output and implementation reports concise.
 - Update [project progress](docs/progress.md) at approved engineering checkpoints. Never commit or push without approval.

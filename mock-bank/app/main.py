@@ -217,6 +217,10 @@ async def transactions(request: Request, account_id: str, part: str | None = Non
 
 
 def create_app() -> FastAPI:
+    if os.environ.get("MOCK_BANK_DEMO_SELECTOR_LAYOUT") == "true":
+        from app.validation_layout import selector_layout
+
+        selector_layout(templates.env, destination="v2")
     application = FastAPI(openapi_url=None)
     application.state.layout_manager = LayoutManager()
     application.state.fixture_mode = "default"
