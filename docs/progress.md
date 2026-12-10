@@ -22,7 +22,7 @@ The project is a local proof of concept for learning and demonstrating autonomou
 - **Component 11.2 · Autonomous investigation — POC complete.** Opt-in read-only investigation with job-scoped tools and durable evidence requests. GPT-6.2 Sol demonstrated grounded findings and abstention. [Paired comparison](architecture.md#paired-comparison-and-poc-decision)
 - **Component 11.3 · General Java repair — functional POC complete.** Live single-selector, multi-file, pagination and abstention cases passed. [Architecture](architecture.md#component-113--autonomous-java-code-repair)
 - **Component 12 · Automated patch validation — POC complete.** Three synthetic repairs passed the independent Java 21 and Mock Bank checks. The Incident Manager report records C13 eligibility. [Architecture](architecture.md#component-12--automated-patch-validation)
-- **Component 13 · Human approval — next.** Review candidates that passed C12.
+- **Component 13 · Human review and Git publication — POC complete.** Review, revalidate, and approve pinned candidates. A separately enabled publisher can open a PR. [Architecture](architecture.md#component-13--human-review-and-git-publication)
 - **Later work.** Dashboard.
 
 ## Component 11.1 · Generalized evidence collection
@@ -96,7 +96,13 @@ The project is a local proof of concept for learning and demonstrating autonomou
 
 - Added a PostgreSQL validation queue and an offline worker that verifies source and patch hashes, runs Maven in isolated Java 21 containers, and compares behavior against independent Mock Bank fixtures.
 - Selector, multi-file and pagination candidates passed. The isolated checks rejected compilation failure, behavioral failure after compilation and tests, unauthorized changes, and a timed-out candidate. Duplicate submits and exact report retransmissions were idempotent, and a stale report was rejected after reclaim.
-- The validator exposes approval eligibility for passing candidates. C13 is next. No model or paid API calls were made.
+- The validator exposes approval eligibility for passing candidates. No model or paid API calls were made.
+
+## Component 13 · Human review and Git publication
+
+- Added the review API and CLI for incident and evidence inspection, exact patch download, tracked C12 revalidation, manual candidate revisions, and authenticated decisions.
+- Added a fenced Git publisher with deterministic commits, dedicated branches, base-revision checks, and idempotent fake and opt-in GitHub adapters.
+- The managed local demo exercised exact patch application, successful C12 revalidation, failed revalidation blocking approval, rejection, stale and modified candidates, and a lost fake GitHub response recovered without duplicate commits or PRs. The source and main branch were preserved. No paid calls or real GitHub publication occurred.
 
 ## Design checkpoint · Component 11 Gate 1
 

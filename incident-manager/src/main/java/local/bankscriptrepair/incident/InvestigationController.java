@@ -157,9 +157,13 @@ class InvestigationController {
     }
 
     static <T> T body(HttpServletRequest request, Class<T> type) {
+        return body(request, type, 8192);
+    }
+
+    static <T> T body(HttpServletRequest request, Class<T> type, int limit) {
         try {
-            byte[] bytes = request.getInputStream().readNBytes(8193);
-            if (bytes.length > 8192) throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
+            byte[] bytes = request.getInputStream().readNBytes(limit + 1);
+            if (bytes.length > limit) throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
             T payload = FailureEvent.JSON.readValue(FailureEvent.utf8(bytes), type);
             require(payload != null);
             return payload;

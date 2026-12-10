@@ -46,6 +46,13 @@ class PatchValidationController {
         return claim == null ? ResponseEntity.noContent().build() : InvestigationController.noStore(claim);
     }
 
+    @PostMapping("/{job}/progress")
+    ResponseEntity<PatchValidation.Status> progress(@PathVariable("job") UUID job, HttpServletRequest request) {
+        InvestigationController.authorize(request, worker);
+        return InvestigationController.noStore(jobs.progress(job,
+                InvestigationController.body(request, PatchValidation.Progress.class)));
+    }
+
     @PostMapping("/{job}/finish")
     ResponseEntity<PatchValidation.Status> finish(@PathVariable("job") UUID job, HttpServletRequest request) {
         InvestigationController.authorize(request, worker);

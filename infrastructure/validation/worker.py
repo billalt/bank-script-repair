@@ -270,17 +270,23 @@ def failure_is(reply, operation, reason, selector=None):
             and diagnostic.get("failureReason") == reason and (selector is None or diagnostic.get("selector") == selector))
 
 
-def validate(candidate, profile, options):
+def validate(candidate, profile, options, progress=None):
     stage = "SOURCE"
     passed = []
+
+    def passed_stage():
+        passed.append(stage)
+        if progress is not None:
+            progress(stage)
+
     try:
         with tempfile.TemporaryDirectory(prefix="c12-") as root, ExitStack() as stack:
             original, patched = Path(root) / "original", Path(root) / "patched"
             verified = pinned_workspace(options.repo, options.manifests, options.repository, candidate, original)
-            passed.append(stage)
+            passed_stage()
             stage = "PATCH"
             apply_patch(original, patched, verified, candidate)
-            passed.append(stage)
+            passed_stage()
             stage = "ORIGINAL"
             sandbox = Sandbox(stack, profile, options.bank_image, options.java_image, options.seconds)
             base = sandbox.java(original)
@@ -295,12 +301,12 @@ def validate(candidate, profile, options):
                     raise Invalid("BASELINE_MISMATCH")
             elif not failure_is(original_run, "LOGIN", "SELECTOR_MISMATCH", "#loginForm"):
                 raise Invalid("BASELINE_MISMATCH")
-            passed.append(stage)
+            passed_stage()
             stage = "COMPILE"
             repair = sandbox.java(patched)
             if not sandbox.maven(repair, "-DskipTests", "compile"):
                 raise Invalid("COMPILE_FAILED")
-            passed.append(stage)
+            passed_stage()
             stage = "TESTS"
             if not sandbox.maven(repair, "-Pmock-bank-it",
                                  "-Dtest=MockBankV1MainTest,MockBankV1TransactionsExtractorTest,MockBankV1AccountsExtractorTest",
@@ -309,23 +315,23 @@ def validate(candidate, profile, options):
                                  "+invalidCredentialsReportAuthenticationFailureWithoutSecrets+v2ReportsMissingV1LoginForm",
                                  "-Dfailsafe.failIfNoSpecifiedTests=false", "verify"):
                 raise Invalid("TESTS_FAILED")
-            passed.append(stage)
+            passed_stage()
             stage = "TARGET"
             check_records(sandbox.run_script(repair, 8082), expected)
-            passed.append(stage)
+            passed_stage()
             stage = "PRESERVATION"
             check_records(sandbox.run_script(repair, 8083), expected_snapshot("expanded"))
-            passed.append(stage)
+            passed_stage()
             stage = "AUTHENTICATION"
             if not failure_is(sandbox.run_script(repair, 8083, "invalid-synthetic-credential"),
                               "LOGIN", "AUTHENTICATION_FAILED"):
                 raise Invalid("BEHAVIOR_MISMATCH")
-            passed.append(stage)
+            passed_stage()
             stage = "FAILURE"
             if not failure_is(sandbox.run_script(repair, 8084), "GET_TRANSACTIONS", "SELECTOR_MISMATCH",
                               "#transactionsTable"):
                 raise Invalid("BEHAVIOR_MISMATCH")
-            passed.append(stage)
+            passed_stage()
         return {"code": "OK", "stage": stage, "passed": passed}
     except Invalid as error:
         return {"code": error.code, "stage": stage, "passed": passed}
@@ -372,8 +378,10 @@ def main():
         job = request(options.port, token, "claim")
         if job is not None:
             candidate = job["candidate"]
-            report = validate(candidate, job["profile"], options)
             job_id = str(uuid.UUID(candidate["job"]))
+            report = validate(candidate, job["profile"], options,
+                              progress=lambda stage: request(options.port, token, job_id + "/progress",
+                                                             {"key": job["key"], "stage": stage}))
             for attempt in range(3):
                 try:
                     result = request(options.port, token, job_id + "/finish", {"key": job["key"], "report": report})

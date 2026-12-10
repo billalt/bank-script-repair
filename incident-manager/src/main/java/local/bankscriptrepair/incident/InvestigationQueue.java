@@ -90,7 +90,7 @@ class InvestigationQueue {
                 || !pinMatches(parent, binding) || findings(investigation).disposition() != Disposition.FINDINGS)
             throw RepairQueue.conflict();
         lockQuota();
-        var existing = jdbc.sql("SELECT job_id FROM investigation_job WHERE parent_investigation=:id")
+        var existing = jdbc.sql("SELECT job_id FROM investigation_job WHERE parent_investigation=:id AND manual_parent IS NULL")
                 .param("id", investigation).query(UUID.class).optional();
         return existing.map(id -> new Admission(parent.diagnosis(), id, VERSION))
                 .orElseGet(() -> enqueue(binding, parent.pin(), repairModel, investigation));
@@ -352,6 +352,16 @@ class InvestigationQueue {
         return jdbc.sql("SELECT candidate::text FROM java_repair_candidate WHERE job_id=:id")
                 .param("id", id).query((r, n) -> decode(r.getString(1), JavaRepairWorkspace.Candidate.class))
                 .optional().orElseThrow(RepairQueue::conflict);
+    }
+
+    // Review calls this inside its validation-row transaction so approval and activation serialize.
+    void requireCurrentCandidate(UUID id, JavaRepairWorkspace.Candidate candidate) {
+        var job = job(id, false);
+        var binding = binding(job.diagnosis());
+        if (!"COMPLETED".equals(job.state()) || !id.equals(candidate.job())
+                || !job.pin().incident().equals(candidate.incident()) || job.pin().epoch() != candidate.epoch()
+                || !java.util.Objects.equals(job.parent(), candidate.investigation()) || !job.pin().source().equals(candidate.source())
+                || !active(binding) || !pinMatches(job, binding)) throw RepairQueue.conflict();
     }
 
     private void requireRepairEnabled() {
