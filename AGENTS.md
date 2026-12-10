@@ -17,6 +17,27 @@
 - Complete approved work autonomously. Ask before a major architecture or scope change, a destructive action, or provider spend beyond the approved budget.
 - Self-review the work and batch related fixes within the approved scope. Avoid repeated reviews without new evidence.
 - Run focused tests for changed behavior, including a regression for every confirmed bug. Run broader suites when a change crosses shared contracts or focused checks leave a concrete gap. Reuse recent successful results.
-- As part of the Definition of Done for every future component, update `run.sh` and its delegated workflow to cover the component, and verify the affected `run.sh` commands before marking the component complete.
 - Report critical and high-risk findings immediately. Keep tool output and implementation reports concise.
 - Update [project progress](docs/progress.md) at approved engineering checkpoints. Never commit or push without approval.
+
+### Mandatory run.sh Integration
+
+Every new or modified component must be integrated into the root-level `run.sh` as part of its Definition of Done.
+
+Before declaring any component complete:
+
+- Update `run.sh` and its underlying orchestration scripts as necessary.
+- Integrate new services, workers, dependencies, configuration, and database migrations.
+- Update startup, shutdown, restart, health checks, logs, and testing commands where applicable.
+- Extend the automated end-to-end demonstration to cover the new functionality.
+- Verify that previously implemented components remain integrated.
+- Run the relevant end-to-end verification.
+- Keep the default execution mode free of paid AI API calls.
+- Update `README.md` and the relevant architecture and progress documentation.
+- Include `run.sh` integration and verification results in the final implementation report.
+
+Reuse existing orchestration logic and avoid duplication.
+
+A component is not considered complete until its `run.sh` integration is implemented and verified.
+
+Apply this rule to all remaining components, including RAG, Reporting, React Dashboard, Deployment, and Multi-user Support.
