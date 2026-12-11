@@ -76,7 +76,7 @@ The only GitHub actions are pushing the dedicated branch and opening or looking 
 
 ## Offline checks
 
-Run focused publisher tests and the managed demonstration. The managed demo uses a temporary PostgreSQL database on an existing local test container, the prebuilt C12 images, a temporary Git remote, and fake GitHub. It drops its own database and removes the temporary repository on exit.
+Run focused publisher tests and the managed demonstration. The managed demo uses a temporary PostgreSQL database on an existing local test container with pgvector available, the prebuilt C12 images, a temporary Git remote, and fake GitHub. It enables the extension in its temporary database before Flyway starts. It drops its own database and removes the temporary repository on exit.
 
 ```sh
 python3.12 -B -m unittest discover -s infrastructure/review/tests

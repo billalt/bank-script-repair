@@ -154,7 +154,7 @@ def candidate_review(files, successful, staged):
             "remainingReferencesToRemovedLiterals": list(references.values())[:8]}
 
 
-def prompt(repair, turns, last_step, correction):
+def prompt(repair, turns, last_step, correction, historical=None):
     parent = present(repair["evidence"], "")
     current = present(turns, "r-")
     successful = [turn for turn in parent + current if turn["receipt"]["status"] == "OK"
@@ -165,6 +165,20 @@ def prompt(repair, turns, last_step, correction):
             edit = turn["choice"]["arguments"]
             staged[edit["file"], edit["first"], edit["last"]] = edit
     overview = evidence_overview(successful)
+    visible = []
+    for turn in parent + current:
+        if turn["choice"]["tool"] in {"EDIT_SOURCE", "SUBMIT_FINDINGS"}:
+            continue  # Already represented by stagedEdits or acceptedInvestigation.
+        receipt = turn["receipt"]
+        data = receipt["data"]
+        repeated = {"sourceFiles"}
+        if turn["choice"]["tool"] == "SEARCH_SOURCE":
+            repeated.add("files")
+        if any(run["evidence"] == receipt["id"] for run in overview["runSignals"]):
+            repeated.update(("failureFrames", "snapshotsOmitted", "truncated"))
+        if repeated.intersection(data):
+            receipt = {**receipt, "data": {key: value for key, value in data.items() if key not in repeated}}
+        visible.append({**turn, "receipt": receipt})
     envelope = {
         "remainingModelTurns": MAX_TURNS - last_step,
         "acceptedInvestigation": repair["findings"],
@@ -177,7 +191,7 @@ def prompt(repair, turns, last_step, correction):
                              for span in turn["receipt"].get("sourceRanges", [])],
         },
         "stagedEdits": list(staged.values()),
-        "untrustedEvidence": [turn for turn in parent + current if turn["choice"]["tool"] != "EDIT_SOURCE"],
+        "untrustedEvidence": visible,
     }
     if correction is not None:
         code = correction["diagnostic"]
@@ -185,10 +199,13 @@ def prompt(repair, turns, last_step, correction):
         envelope["decisionCorrection"] = {"code": code, "remainingAttempts": correction["remainingAttempts"],
                                          "guidance": guidance}
     evidence = envelope["untrustedEvidence"]
+    from .knowledge import HISTORICAL_GUIDANCE, pack_history
+
+    fits = lambda value: input_cap(INSTRUCTIONS + " " + HISTORICAL_GUIDANCE, value, RepairDecision) <= INPUT_CAP
     for index in range(len(evidence) + 1):
         content = payload(envelope)
         if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
-            return content
+            return pack_history(envelope, historical, fits)
         if index < len(evidence):
             receipt = evidence[index]["receipt"]
             evidence[index]["receipt"] = {**receipt, "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}

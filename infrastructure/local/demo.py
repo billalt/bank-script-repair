@@ -33,6 +33,7 @@ from worker import POMS, TREE, expected_snapshot, request as validation_request,
 
 from demo_models import InvestigationFixture, RepairFixture
 from repair_worker.investigation import InvestigationApi, investigate_once
+from repair_worker.knowledge import FakeEmbedding, HISTORICAL_GUIDANCE, LocalEmbedding, ingest
 from repair_worker.provider import APPROVED_MODELS, OpenAIProvider
 
 
@@ -104,8 +105,9 @@ class Report:
                             reservedMicrodollars=sum(stage.get("reservedMicrodollars", 0) for stage in meters),
                             usageUsd=str(sum(Decimal(stage["usageUsd"] or 0) for stage in meters)),
                             usageFullyReported=all(stage["usageFullyReported"] for stage in meters))
-        failed = any(stage["status"] != "PASS" for stage in stages
-                     if stage["name"] != "C15 knowledge ingestion and retrieval")
+        failed = any(stage["status"] != "PASS" and not (
+            self.results["mode"] == "live-ai" and stage["name"] == "C15 knowledge ingestion and retrieval"
+            and stage["status"] == "SKIPPED") for stage in stages)
         self.results["status"] = "FAIL" if failed else "PASS"
         save(self.path, self.results)
         print(f"{self.results['status']} in {self.results['seconds']:.3f}s. Report: {self.path}", flush=True)
@@ -151,6 +153,8 @@ class DemoStack(Stack):
             "INCIDENT_REVIEW_ENABLED": "true",
             "INCIDENT_REVIEW_REVIEWERS": "synthetic-demo:" + secrets.token_hex(24),
             "INCIDENT_REVIEW_PUBLISHER_TOKEN": secrets.token_hex(24),
+            "INCIDENT_KNOWLEDGE_ENABLED": "true",
+            "INCIDENT_KNOWLEDGE_FAKE": "true",
         }
         return [path]
 
@@ -209,6 +213,15 @@ class Meter:
         self.report["modelCalls"] += 1
         if self.live:
             self.report["paidCalls"] += 1
+        if "untrustedHistoricalRepairs" in data:
+            context = json.loads(data)
+            matches = context.get("untrustedHistoricalRepairs", [])
+            if matches:
+                require(HISTORICAL_GUIDANCE in instructions, "Historical guidance is absent from the actual model request")
+                guide = context["citationGuide"]
+                require(all(item["id"] not in guide["evidenceIds"] for item in matches),
+                        "A historical identifier appeared in the current citation guide")
+                self.report.setdefault("historicalMatches", {item["id"]: item["similarity"] for item in matches})
         try:
             reply = await self.provider.complete(model, instructions, data, schema, output_cap)
         except BaseException:
@@ -227,22 +240,27 @@ class Meter:
         return reply
 
 
-async def agent(stack, repair, job, details, live):
+async def agent(stack, repair, job, details, live, embedding=None):
     provider = OpenAIProvider(reasoning_effort="low") if live else (RepairFixture() if repair else InvestigationFixture())
     api = InvestigationApi(stack.url("incident"), stack.workflow["INCIDENT_INVESTIGATION_WORKER_TOKEN"],
                            repair=repair)
     try:
-        result = await asyncio.wait_for(investigate_once(api, Meter(provider, details, live), repair=repair), 530)
+        result = await asyncio.wait_for(investigate_once(api, Meter(provider, details, live), repair=repair,
+                                                         embedding=embedding), 530)
         require(result is not None and result["claim"]["job"] == job, "The worker did not claim the expected demo job")
+        if result.get("knowledgeDiagnostic"):
+            details["knowledgeDiagnostic"] = result["knowledgeDiagnostic"]
+        if embedding is not None:
+            details["retrievedKnowledgeCount"] = result["retrievedKnowledgeCount"]
     finally:
         await api.close()
         if live:
             await provider.close()
 
 
-def agent_stage(stack, repair, job, details, live):
+def agent_stage(stack, repair, job, details, live, embedding=None):
     try:
-        asyncio.run(agent(stack, repair, job, details, live))
+        asyncio.run(agent(stack, repair, job, details, live, embedding))
     finally:
         query = f"""SELECT coalesce(sum(cost_micro),0),
             coalesce(string_agg(concat_ws(':', action->>'tool', receipt->>'status'), ',' ORDER BY step)
@@ -446,7 +464,70 @@ def workflow(stack, report, live, cleanup):
                     and not git(ROOT, "status", "--porcelain", "--untracked-files=all", "--", *SOURCE_INPUTS),
                     "The source checkout or local main changed during the demonstration")
             info.update(branch=branch, commit=commit, pullRequest=published["prUrl"], candidate=candidate)
-    report.skip("C15 knowledge ingestion and retrieval", "No C15 RAG implementation exists in this checkout")
+    if live:
+        report.skip("C15 knowledge ingestion and retrieval", "C15 runs in the offline demo and local model smoke modes")
+    else:
+        with report.stage("C15 knowledge ingestion and retrieval") as info:
+            asyncio.run(knowledge_demo(stack, base_url, operator, incident, candidate, info))
+
+
+async def knowledge_demo(stack, base_url, operator, incident, candidate, info):
+    embedding = LocalEmbedding() if stack.configured.get("local_knowledge") else FakeEmbedding()
+    api = InvestigationApi(stack.url("incident"), stack.workflow["INCIDENT_INVESTIGATION_WORKER_TOKEN"])
+    try:
+        require(await ingest(api, embedding) == 1 and await ingest(api, embedding) == 0,
+                "Historical ingestion did not reconcile exactly one approved repair")
+        require(stack.db("SELECT extversion FROM pg_extension WHERE extname='vector'") == "0.8.2",
+                "The managed PostgreSQL did not load the pinned pgvector extension")
+        data_url = stack.url("bank") + "/admin/data"
+        parse(data_url, method="PUT", data={"mode": "evidence-intermediate"}, ca=stack.ca)
+        try:
+            failure = run_script(stack)
+            require(failure["status"] == "SCRIPT_FAILURE" and
+                    failure["scriptFailure"]["failureReason"] == "SELECTOR_MISMATCH",
+                    "The second run did not reproduce the separate synthetic failure")
+        finally:
+            parse(data_url, method="PUT", data={"mode": "default"}, ca=stack.ca)
+        row = wait_for("a distinct incident for knowledge retrieval", lambda: stack.db(f"""
+            SELECT i.incident_id,j.job_id FROM incident i JOIN diagnosis_job j USING(incident_id)
+            WHERE i.anchor_run_id='{uuid.UUID(failure['runId'])}' AND i.incident_id<>'{uuid.UUID(incident)}'
+              AND j.state='COMPLETED' AND j.notified_at IS NOT NULL
+            """), 45)
+        second, diagnosis = row.split("|")
+        investigation = parse(base_url + "admit/" + diagnosis, token=operator, method="POST")["job"]
+        investigated, repaired = {}, {}
+        await agent(stack, False, investigation, investigated, False, embedding)
+        findings = parse(base_url + investigation + "/status", token=operator)
+        require(findings["state"] == "COMPLETED" and findings["result"]["disposition"] == "FINDINGS",
+                "The second investigation did not submit evidence-grounded findings")
+        repair = parse(base_url + "java-repair/admit/" + investigation, token=operator, method="POST")["job"]
+        await agent(stack, True, repair, repaired, False, embedding)
+        patch = parse(base_url + "java-repair/" + repair + "/candidate", token=operator)
+        require(patch["incident"] == second and patch["evidence"] and candidate not in patch["evidence"],
+                "The second patch did not cite only current incident evidence")
+        info.update(investigationKnowledgeDiagnostic=investigated.get("knowledgeDiagnostic"),
+                    repairKnowledgeDiagnostic=repaired.get("knowledgeDiagnostic"),
+                    investigationMatches=investigated.get("historicalMatches", {}),
+                    repairMatches=repaired.get("historicalMatches", {}),
+                    retrievedCounts=[investigated["retrievedKnowledgeCount"], repaired["retrievedKnowledgeCount"]],
+                    modelCalls=investigated["modelCalls"] + repaired["modelCalls"], paidCalls=0, usageUsd="0",
+                    usageFullyReported=True)
+        info["reservedMicrodollars"] = int(stack.db("SELECT coalesce(sum(cost_micro),0) FROM investigation_turn "
+            f"WHERE job_id IN ('{uuid.UUID(investigation)}','{uuid.UUID(repair)}')"))
+        require(candidate in investigated.get("historicalMatches", {}) and
+                candidate in repaired.get("historicalMatches", {}),
+                "Both actual model requests must include the eligible prior repair")
+        info.update(model=embedding.model, revision=embedding.revision,
+                    historicalCandidate=candidate, incident=second, investigation=investigation, candidate=repair,
+                    investigationSimilarity=investigated["historicalMatches"][candidate],
+                    repairSimilarity=repaired["historicalMatches"][candidate])
+        if isinstance(embedding, LocalEmbedding):
+            info.update(embeddingColdSeconds=round(embedding.cold_seconds, 3),
+                        embeddingPeakRssMiB=round(embedding.peak_rss_bytes / 2**20, 1))
+    finally:
+        await api.close()
+        if isinstance(embedding, LocalEmbedding):
+            await embedding.close()
 
 
 def configuration(live):
@@ -470,6 +551,7 @@ def configuration(live):
 def main():
     parser = argparse.ArgumentParser(prog="./run.sh demo", description=__doc__)
     parser.add_argument("--live-ai", action="store_true")
+    parser.add_argument("--local-knowledge", action="store_true", help="Use the prepared local embedding model")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
     project = "ngwi-test-" + secrets.token_hex(5)
@@ -484,6 +566,7 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked = True
                 settings = configuration(args.live_ai)
+                settings["local_knowledge"] = args.local_knowledge
                 info.update(source=settings["source"], live=args.live_ai)
                 stack = DemoStack(state, project, settings)
             workflow(stack, report, args.live_ai, cleanup)

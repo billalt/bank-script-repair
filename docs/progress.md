@@ -23,14 +23,22 @@ The project is a local proof of concept for learning and demonstrating autonomou
 - **Component 11.3 · General Java repair — functional POC complete.** Live single-selector, multi-file, pagination and abstention cases passed. [Architecture](architecture.md#component-113--autonomous-java-code-repair)
 - **Component 12 · Automated patch validation — POC complete.** Three synthetic repairs passed the independent Java 21 and Mock Bank checks. The Incident Manager report records C13 eligibility. [Architecture](architecture.md#component-12--automated-patch-validation)
 - **Component 13 · Human review and Git publication — POC complete.** Review, revalidate, and approve pinned candidates. A separately enabled publisher can open a PR. [Architecture](architecture.md#component-13--human-review-and-git-publication)
+- **Component 15 · Historical repair knowledge — POC complete.** Committed repairs feed a scoped pgvector knowledge base for the investigation and coding agents. [Architecture](architecture.md#component-15--historical-repair-knowledge)
 - **Later work.** Dashboard.
 
 ## Unified local demonstration
 
 - `./run.sh` exposes the existing managed lifecycle and smoke tests. `./run.sh demo` starts an isolated synthetic stack and runs extraction, failure, evidence delivery, investigation, Java repair, validation, review, revalidation, synthetic approval and local Git publication.
-- Offline mode uses receipt-driven model fixtures and a file-backed fake GitHub adapter. The separately opted-in `--live-ai` mode keeps the durable model budget and still publishes only locally. C15 is skipped because this checkout has no RAG workflow.
+- Offline mode uses receipt-driven model fixtures, deterministic embeddings, and a file-backed fake GitHub adapter. The separately opted-in `--live-ai` mode keeps the durable model budget and still publishes only locally.
 - Run conditions, spending configuration and the JSON report location are documented in [Run the POC](../README.md#run-the-poc).
-- Two full offline runs completed in 94.6 and 90.6 seconds. Each run passed 19 stages, verified two accounts and ten transactions, passed all nine C12 checks on both validation runs, and published the exact approved patch to its disposable Git remote. Each used ten fixture model turns and zero paid calls. The focused suites passed 84 tests across local orchestration, Mock Bank layouts, validation and publication.
+- Before C15, two full offline runs completed in 94.6 and 90.6 seconds. Each run passed 19 stages, verified two accounts and ten transactions, passed all nine C12 checks on both validation runs, and published the exact approved patch to its disposable Git remote. Each used ten fixture model turns and zero paid calls. The focused suites passed 84 tests across local orchestration, Mock Bank layouts, validation and publication.
+
+## Component 15 · Historical repair knowledge
+
+- The approved selector repair was indexed once after C13 approval and retrieved by both agents for a distinct incident. The deterministic demo scored 0.5000 for investigation and 0.8485 for coding. The local model smoke scored 0.5825 and 0.8694 through PostgreSQL with the same fake LLM fixtures. Both agents still cited current evidence.
+- On Apple Silicon and Python 3.12, the pinned MiniLM model used 87 MiB of local model files, peaked at 487.5 MiB RSS, and took 6.331 seconds for cold initialization and its first embedding during the smoke. A standalone local probe scored a related selector pair 0.6905 and unrelated pagination text 0.1238. These results verify the plumbing and a semantic example. They do not measure real-model repair quality.
+- Database integration checks cover selector and pagination retrieval, idempotency, recovery, incompatible vectors, approval eligibility, supersession, and metadata and bank scope. The demo retains named volumes and generated local reports after cleanup. No paid LLM or embedding calls were made.
+- `./run.sh test`, `./run.sh knowledge test`, and both 20-stage demonstrations passed. The final deterministic run took 94.140 seconds. The local embedding run took 99.686 seconds. The affected Python and orchestration suites passed 52 AI platform, 26 orchestration, 48 Mock Bank layout and five publisher tests.
 
 ## Component 11.1 · Generalized evidence collection
 

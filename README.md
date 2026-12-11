@@ -24,9 +24,19 @@ The NGWI Simulator runs the versioned Java bank script in an isolated Docker wor
 ./run.sh demo
 ```
 
-The lifecycle and smoke-test commands use `dev.sh`. The demo owns a separate synthetic stack and can run without starting the managed stack. Run it from local `main` with the bank script, SDK, and Maven inputs matching that revision. The demo checks the original extraction, reproduces a selector failure, follows Kafka evidence through incident creation, runs both LangGraph agents, validates and revalidates the saved patch, and approves only its synthetic candidate before publishing it to a disposable local Git remote. It prints each stage, restores the demo bank layout, stops the services, and saves a JSON report under `.local/ngwi-test-*/demo-report.json`. Docker volumes and historical reports are retained. C15 is reported as skipped in this checkout.
+The lifecycle and smoke-test commands use `dev.sh`. The demo owns a separate synthetic stack and can run without starting the managed stack. Run it from local `main` with the bank script, SDK, and Maven inputs matching that revision. The demo checks the original extraction, reproduces a selector failure, follows Kafka evidence through incident creation, runs both LangGraph agents, validates and revalidates the saved patch, and approves only its synthetic candidate before publishing it to a disposable local Git remote. C15 indexes that approved repair and verifies that both agents see it as advisory context for a second incident while citing their own evidence. Each demo saves a JSON report under `.local/ngwi-test-*/demo-report.json`, restores the demo bank layout, and stops its services. Docker volumes and historical reports are retained.
 
 The default demo uses deterministic model responses and makes zero paid calls. To opt in to the configured OpenAI models, supply `OPENAI_API_KEY` privately and set `DEMO_AI_BUDGET_MICRO` to a cap in USD millionths, up to `1120000` ($1.12), then run `./run.sh demo --live-ai`. The demo prints the cap before starting. `AI_INVESTIGATION_MODEL` and `AI_JAVA_REPAIR_MODEL` default to GPT-6.2 Sol with low reasoning effort. The existing ten-call limit per job still applies. GitHub publication is simulated in both modes.
+
+### Historical repair knowledge
+
+```sh
+./run.sh knowledge prepare  # Download the pinned local model and optional CPU dependencies
+./run.sh knowledge smoke    # Run the full synthetic demo with local embeddings and fake LLMs
+./run.sh knowledge test     # Run focused integration checks on an isolated pgvector database
+```
+
+Default `./run.sh demo` uses deterministic embeddings and needs no model download. The local model runs offline after preparation. The `--live-ai` demonstration retains its original investigation and coding budget. C15 is exercised by the default demo and `knowledge smoke`. For an explicitly configured C11.2/C11.3 worker and Incident Manager, the one-shot `./run.sh knowledge index` reconciles committed approvals without using an LLM. See the [Incident Manager runbook](incident-manager/README.md#historical-repair-knowledge) for configuration.
 
 ## Component 2 · Mock Bank
 

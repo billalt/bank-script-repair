@@ -57,12 +57,23 @@ class DemoTest(unittest.TestCase):
         self.assertTrue(by_name["cleanup"]["servicesStopped"])
         self.assertEqual(0, report["paidCalls"])
 
-    def test_optional_c15_is_the_only_stage_allowed_to_skip_on_success(self):
+    def test_skipping_c15_fails_the_demo(self):
         with tempfile.TemporaryDirectory() as directory:
             report = demo.Report(Path(directory) / "report.json", "synthetic", False)
             for name in demo.STAGES:
                 if name.startswith("C15"):
                     report.skip(name, "Absent")
+                else:
+                    with report.stage(name):
+                        pass
+            self.assertTrue(report.finish())
+
+    def test_live_mode_does_not_require_extra_c15_model_turns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = demo.Report(Path(directory) / "report.json", "synthetic", True)
+            for name in demo.STAGES:
+                if name.startswith("C15"):
+                    report.skip(name, "Covered offline")
                 else:
                     with report.stage(name):
                         pass

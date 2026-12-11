@@ -571,6 +571,9 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                               input=sql.encode(), capture=True)
         if result != "ready":
             raise RuntimeError("Incident database does not have the expected local owner")
+        self.compose("exec", "-T", "postgres", "sh", "-ec",
+                     'exec psql -Xq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d incidents',
+                     input=b"CREATE EXTENSION IF NOT EXISTS vector;")
 
     def prepare_minio(self):
         policy = {"Version": "2012-10-17", "Statement": [
@@ -1003,7 +1006,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         env = self.incident_environment()
         # The activation CLI disables diagnosis, so omit features that depend on its application beans.
         env.update({f"INCIDENT_{feature}_ENABLED": "false" for feature in
-                    ("INVESTIGATION", "JAVA_REPAIR", "VALIDATION", "REVIEW")})
+                    ("INVESTIGATION", "JAVA_REPAIR", "VALIDATION", "REVIEW", "KNOWLEDGE")})
         self.cmd(activation + ["begin", bank, version, "0", change, revision, artifact], env=env, timeout=30)
         self.cmd(activation + ["confirm", bank, version, change, revision, artifact], env=env, timeout=30)
 

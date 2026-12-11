@@ -1,6 +1,10 @@
 services:
   postgres:
-    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    image: bank-script-repair-postgres:17-vector-0.8.2
+    pull_policy: build
+    build:
+      context: ./local
+      dockerfile: postgres.Dockerfile
     environment:
       POSTGRES_DB: snapshots
       POSTGRES_USER: ${SNAPSHOT_DB_USER:?Set SNAPSHOT_DB_USER}

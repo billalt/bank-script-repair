@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .provider import APPROVED_MODELS, OpenAIProvider, Reply, input_cap
 from .worker import ApiFailure, payload, strict_object
+from .knowledge import HISTORICAL_GUIDANCE, History, LocalEmbedding, ingest, pack_history
 
 
 class Strict(BaseModel):
@@ -227,7 +228,9 @@ class InvestigationApi:
                                       headers={"Authorization": "Bearer " + token, "Accept-Encoding": "identity"})
 
     async def call(self, action, claim=None, body=None):
-        if action not in {"claim", "reserve", "record", "advance", "stop"}:
+        knowledge = action in {"knowledge", "knowledge/pending"} or re.fullmatch(
+            r"knowledge/[0-9a-f-]{36}/store", action)
+        if not knowledge and action not in {"claim", "reserve", "record", "advance", "stop"}:
             raise ValueError("Unknown internal action")
         headers = {}
         route = "java-repair/claim" if self.repair and action == "claim" else action
@@ -244,7 +247,7 @@ class InvestigationApi:
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise ApiFailure(422)
                 data = bytearray()
-                limit = 8192
+                limit = 24576 if knowledge else 8192
                 if action == "claim":
                     limit = CLAIM_RESPONSE_BYTES * (2 if self.repair else 1)
                 async for chunk in response.aiter_raw(chunk_size=4096):
@@ -304,7 +307,7 @@ def evidence_overview(successful):
             "runSignals": runs[-3:], "comparisons": comparisons[-2:]}
 
 
-def prompt(turns, last_step=0, decision_schema=InvestigationDecision, correction=None):
+def prompt(turns, last_step=0, decision_schema=InvestigationDecision, correction=None, historical=None):
     view = []
     for turn in turns:
         item = {"step": turn["step"], "choice": turn["action"], "receipt": turn["receipt"]}
@@ -329,10 +332,11 @@ def prompt(turns, last_step=0, decision_schema=InvestigationDecision, correction
             "code": diagnostic, "remainingAttempts": correction["remainingAttempts"],
             "guidance": CORRECTION_GUIDANCE[diagnostic],
         }
+    fits = lambda value: input_cap(INSTRUCTIONS + " " + HISTORICAL_GUIDANCE, value, decision_schema) <= INPUT_CAP
     for index in range(len(view) + 1):
         content = payload(envelope)
         if input_cap(INSTRUCTIONS, content, decision_schema) <= INPUT_CAP:
-            return content
+            return pack_history(envelope, historical, fits)
         if index == len(view):
             break
         receipt = view[index]["receipt"]
@@ -377,7 +381,7 @@ def available_decision(turns):
     return EvidenceDecision
 
 
-def build_graph(api, provider, *, repair=False):
+def build_graph(api, provider, *, repair=False, history=None):
     if repair:
         from . import java_repair
     instructions = java_repair.INSTRUCTIONS if repair else INSTRUCTIONS
@@ -396,14 +400,16 @@ def build_graph(api, provider, *, repair=False):
         correction = state["correction"]
         if state["last_step"] >= MAX_TURNS or correction is not None and correction["remainingAttempts"] == 0:
             return await stop(state)
+        historical = await history.get(state["claim"]) if history is not None else None
         if repair:
             decision_schema = java_repair.RepairDecision
-            context = java_repair.prompt(state["claim"]["repair"], turns, state["last_step"], correction)
+            context = java_repair.prompt(state["claim"]["repair"], turns, state["last_step"], correction, historical)
         else:
             decision_schema = available_decision(turns)
-            context = prompt(turns, state["last_step"], decision_schema, correction)
+            context = prompt(turns, state["last_step"], decision_schema, correction, historical)
         if context is None:
             return await stop(state)
+        system = instructions + " " + HISTORICAL_GUIDANCE if '"untrustedHistoricalRepairs":' in context else instructions
         started = monotonic()
         try:
             ticket = await api.call("reserve", state["claim"])
@@ -416,7 +422,7 @@ def build_graph(api, provider, *, repair=False):
             raise ApiFailure(503)
         try:
             async with asyncio.timeout(45):
-                reply = await provider.complete(state["claim"]["model"], instructions, context,
+                reply = await provider.complete(state["claim"]["model"], system, context,
                                                 decision_schema, OUTPUT_CAP)
         except TimeoutError:
             reply = Reply("RETRYABLE", diagnostic="PROVIDER_TIMEOUT")
@@ -460,27 +466,42 @@ def build_graph(api, provider, *, repair=False):
     return graph.compile()
 
 
-async def investigate_once(api, provider, *, repair=False):
+async def investigate_once(api, provider, *, repair=False, embedding=None):
     claim = await api.call("claim")
     if claim is None:
         return None
     if claim["version"] != 1 or claim["model"] not in APPROVED_MODELS or bool(claim.get("repair")) != repair:
         raise ApiFailure(422)
+    history = History(api, embedding) if embedding else None
     with tracing_context(enabled=False):
-        return await build_graph(api, provider, repair=repair).ainvoke(
+        state = await build_graph(api, provider, repair=repair, history=history).ainvoke(
             {"claim": claim, "turns": claim["turns"], "next": "", "last_step": claim["lastStep"],
              "correction": claim.get("correction")},
             {"recursion_limit": 24})
+    if history is not None:
+        state["retrievedKnowledgeCount"] = history.match_count
+        if history.diagnostic is not None:
+            state["knowledgeDiagnostic"] = history.diagnostic
+    return state
 
 
 async def run_worker(*, repair=False):
     api = InvestigationApi(os.environ["INCIDENT_INVESTIGATION_URL"], os.environ["INCIDENT_INVESTIGATION_WORKER_TOKEN"],
                            repair=repair)
     provider = OpenAIProvider(reasoning_effort="low")
+    embedding = LocalEmbedding() if os.environ.get("INCIDENT_KNOWLEDGE_PROVIDER") == "local" else None
+    reconcile_at = 0.0
     try:
         while True:
             try:
-                result = await investigate_once(api, provider, repair=repair)
+                if embedding is not None and not repair and monotonic() >= reconcile_at:
+                    try:
+                        await ingest(api, embedding)
+                    except (ApiFailure, OSError, RuntimeError, ValueError, KeyError, TypeError):
+                        # The authoritative approval remains pending for the next healthy worker.
+                        pass
+                    reconcile_at = monotonic() + 30
+                result = await investigate_once(api, provider, repair=repair, embedding=embedding)
                 if result is None:
                     await asyncio.sleep(2)
             except ApiFailure as error:
@@ -490,6 +511,8 @@ async def run_worker(*, repair=False):
     finally:
         await api.close()
         await provider.close()
+        if embedding is not None:
+            await embedding.close()
 
 
 if __name__ == "__main__":

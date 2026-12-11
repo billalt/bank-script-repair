@@ -412,6 +412,35 @@ class InvestigationQueue {
         return job;
     }
 
+    Pin knowledgePin(UUID id, Lease lease) {
+        return owns(id, lease).pin();
+    }
+
+    String knowledgeQuery(UUID id, String operation, String category) {
+        var query = jdbc.sql("""
+                SELECT i.page_role, d.result->>'finding', d.failure_context->>'reason', p.result::text
+                FROM investigation_job j JOIN incident i USING (incident_id)
+                JOIN diagnosis_job d ON d.job_id=j.diagnosis_id
+                LEFT JOIN investigation_job p ON p.job_id=j.parent_investigation
+                WHERE j.job_id=:id
+                """).param("id", id).query((r,n) -> {
+                    var terms = new StringBuilder(operation + " " + category);
+                    for (int column = 1; column <= 3; column++) {
+                        var value = r.getString(column);
+                        if (value != null && value.matches("[A-Z_]{1,64}")) terms.append(' ').append(value);
+                    }
+                    if (r.getString(4) != null) {
+                        var findings = FailureEvent.JSON.readTree(r.getString(4));
+                        for (var hypothesis : findings.path("hypotheses")) {
+                            if (hypothesis.path("evidence").isArray() && !hypothesis.path("evidence").isEmpty())
+                                terms.append(' ').append(RepairKnowledge.safe(hypothesis.path("cause").asText()));
+                        }
+                    }
+                    return terms.toString().replace('_', ' ');
+                }).single();
+        return RepairKnowledge.bounded(query);
+    }
+
     private boolean pinMatches(Job job, Binding b) {
         var pin = job.pin();
         return pin.version() == VERSION && pin.incident().equals(b.incident()) && pin.epoch() == b.epoch()

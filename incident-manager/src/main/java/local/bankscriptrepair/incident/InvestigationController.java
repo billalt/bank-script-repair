@@ -8,6 +8,7 @@ import java.util.UUID;
 import java.util.concurrent.Semaphore;
 
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
@@ -32,6 +33,12 @@ class InvestigationController {
     private final byte[] worker;
     private final byte[] operator;
     private final Semaphore readers = new Semaphore(4);
+    private RepairKnowledge knowledge;
+
+    @Autowired(required = false)
+    void configureKnowledge(RepairKnowledge knowledge) {
+        this.knowledge = knowledge;
+    }
 
     InvestigationController(InvestigationQueue queue, InvestigationEvidence evidence,
                             @Value("${incident.investigation.worker-token:}") String worker,
@@ -93,6 +100,29 @@ class InvestigationController {
     @PostMapping("/{id}/reserve")
     ResponseEntity<Ticket> reserve(@PathVariable("id") UUID id, HttpServletRequest request) {
         return noStore(queue.reserve(id, lease(request)));
+    }
+
+    @PostMapping("/knowledge/pending")
+    ResponseEntity<?> pendingKnowledge(HttpServletRequest request) {
+        authorize(request, worker);
+        return noStore(knowledge().pending(body(request, RepairKnowledge.Model.class)));
+    }
+
+    @PostMapping("/knowledge/{id}/store")
+    ResponseEntity<?> storeKnowledge(@PathVariable("id") UUID id, HttpServletRequest request) {
+        authorize(request, worker);
+        return noStore(Map.of("stored", knowledge().store(id, body(request, RepairKnowledge.Store.class, 16384))));
+    }
+
+    @PostMapping("/{id}/knowledge")
+    ResponseEntity<?> knowledgeContext(@PathVariable("id") UUID id, HttpServletRequest request) {
+        var lease = lease(request);
+        return noStore(knowledge().context(id, lease, body(request, RepairKnowledge.Embedding.class, 16384)));
+    }
+
+    private RepairKnowledge knowledge() {
+        if (knowledge == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        return knowledge;
     }
 
     @PostMapping("/{id}/record")

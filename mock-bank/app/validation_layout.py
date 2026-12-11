@@ -12,6 +12,9 @@ def selector_layout(environment, destination="v1", multiple=False):
         markup, _, _ = original.get_source(environment, f"v1/{page}.html")
         if page == "login":
             markup = markup.replace('id="loginForm"', f'id="{REPLACEMENT_FORM}"')
+            if destination == "v2":
+                markup = markup.replace("</form>", "</form>{% if request.app.state.fixture_mode == 'evidence-intermediate' %}"
+                                        "<aside></aside>{% endif %}")
         if page == "accounts" and multiple:
             markup = markup.replace('id="accountsList"', 'id="validationAccounts"')
         overrides[f"{destination}/{page}.html"] = markup

@@ -239,6 +239,7 @@ def main():
 
     sql("CREATE DATABASE " + db, "postgres")
     try:
+        sql("CREATE EXTENSION IF NOT EXISTS vector")
         with tempfile.TemporaryDirectory(prefix="c13-demo-") as directory, ExitStack() as stack:
             root = Path(directory)
             manifests = root / "manifests"

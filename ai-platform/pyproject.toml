@@ -8,6 +8,17 @@ dependencies = ["langgraph>=1,<2", "langsmith>=0.16,<1", "openai>=2,<3", "pydant
 [project.scripts]
 repair-worker = "repair_worker.worker:main"
 
+[project.optional-dependencies]
+local-knowledge = ["sentence-transformers==5.1.2", "torch==2.8.0", "transformers==4.57.1", "huggingface-hub==0.36.0"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
