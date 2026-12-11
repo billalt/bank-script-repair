@@ -69,6 +69,7 @@ PORTS = {
 SECRETS = ("SNAPSHOT_DB_USER", "SNAPSHOT_DB_PASSWORD", "SNAPSHOT_MINIO_ROOT_USER",
            "SNAPSHOT_MINIO_ROOT_PASSWORD", "SNAPSHOT_S3_ACCESS_KEY", "SNAPSHOT_S3_SECRET_KEY",
            "SNAPSHOT_API_TOKEN", "NGWI_EVIDENCE_ALIAS_KEY", "MOCK_BANK_SESSION_SECRET")
+OPERATOR_TOKEN = "INCIDENT_INVESTIGATION_OPERATOR_TOKEN"
 LABEL = "local.ngwi.owner"
 SELECTORS = "loginForm,sign-in-form,accountsList,transactionsTable"
 NORMALIZATION_SELECTORS = (
@@ -299,8 +300,13 @@ class Stack:
             self.settings = read(self.config)
             if self.settings["project"] != self.project or self.settings["checkout"] != str(ROOT):
                 raise RuntimeError("State directory belongs to another project or checkout")
+            if OPERATOR_TOKEN not in self.settings:
+                self.settings[OPERATOR_TOKEN] = secrets.token_hex(32)
+                save(self.config, self.settings)
             if not all(re.fullmatch(r"[A-Za-z0-9_-]{6,128}", self.settings.get(key, "")) for key in SECRETS):
                 raise RuntimeError("Persisted credentials are incomplete or invalid")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{64,128}", self.settings.get(OPERATOR_TOKEN, "")):
+                raise RuntimeError("Persisted reporting operator credential is invalid")
             missing = [name for name in PORTS if name not in self.settings["ports"]]
             if create and missing:
                 self.ownership()
@@ -335,6 +341,7 @@ class Stack:
             self.settings = dict(project=self.project, checkout=str(ROOT), owner=secrets.token_hex(16), ports=ports)
             for key in SECRETS:
                 self.settings[key] = secrets.token_hex(32)
+            self.settings[OPERATOR_TOKEN] = secrets.token_hex(32)
             for key in ("SNAPSHOT_DB_USER", "SNAPSHOT_MINIO_ROOT_USER", "SNAPSHOT_S3_ACCESS_KEY"):
                 self.settings[key] = "ngwi" + secrets.token_hex(8)
             save(self.config, self.settings)
@@ -543,6 +550,8 @@ class Stack:
             "INCIDENT_DB_URL": f'jdbc:postgresql://127.0.0.1:{self.ports["postgres"]}/incidents',
             "INCIDENT_KAFKA_BOOTSTRAP": f'127.0.0.1:{self.ports["kafka"]}', "INCIDENT_KAFKA_ENABLED": "true",
             "INCIDENT_DIAGNOSIS_ENABLED": "true",
+            "INCIDENT_REPORTING_ENABLED": os.environ.get("INCIDENT_REPORTING_ENABLED", "true"),
+            OPERATOR_TOKEN: self.settings[OPERATOR_TOKEN],
             "INCIDENT_KAFKA_NORMALIZED_FAILURES": str(self.normalized_failures).lower(),
             "INCIDENT_ACTIVATION_FINGERPRINT_POLICY": "3" if self.classified_smoke else "2" if self.normalized_failures else "1",
             "INCIDENT_KAFKA_CLASSIFIED_FAILURES": str(self.classified_smoke).lower(),

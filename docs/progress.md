@@ -24,6 +24,7 @@ The project is a local proof of concept for learning and demonstrating autonomou
 - **Component 12 · Automated patch validation — POC complete.** Three synthetic repairs passed the independent Java 21 and Mock Bank checks. The Incident Manager report records C13 eligibility. [Architecture](architecture.md#component-12--automated-patch-validation)
 - **Component 13 · Human review and Git publication — POC complete.** Review, revalidate, and approve pinned candidates. A separately enabled publisher can open a PR. [Architecture](architecture.md#component-13--human-review-and-git-publication)
 - **Component 15 · Historical repair knowledge — POC complete.** Committed repairs feed a scoped pgvector knowledge base for the investigation and coding agents. [Architecture](architecture.md#component-15--historical-repair-knowledge)
+- **Component 16 · Incident and repair reporting — POC complete.** Authenticated read-only JSON, timeline, usage, and Markdown reports project authoritative workflow records without duplicating incident state. The offline demo verifies reports for a knowledge-informed, validated, revalidated, synthetically approved, simulated-published incident. [Architecture](architecture.md#component-16--incident-and-repair-reporting)
 - **Later work.** Dashboard.
 
 ## Unified local demonstration
@@ -39,6 +40,16 @@ The project is a local proof of concept for learning and demonstrating autonomou
 - On Apple Silicon and Python 3.12, the pinned MiniLM model used 87 MiB of local model files, peaked at 487.5 MiB RSS, and took 6.331 seconds for cold initialization and its first embedding during the smoke. A standalone local probe scored a related selector pair 0.6905 and unrelated pagination text 0.1238. These results verify the plumbing and a semantic example. They do not measure real-model repair quality.
 - Database integration checks cover selector and pagination retrieval, idempotency, recovery, incompatible vectors, approval eligibility, supersession, and metadata and bank scope. The demo retains named volumes and generated local reports after cleanup. No paid LLM or embedding calls were made.
 - `./run.sh test`, `./run.sh knowledge test`, and both 20-stage demonstrations passed. The final deterministic run took 94.140 seconds. The local embedding run took 99.686 seconds. The affected Python and orchestration suites passed 52 AI platform, 26 orchestration, 48 Mock Bank layout and five publisher tests.
+
+## Component 16 · Incident and repair reporting
+
+- Incident Manager exposes authenticated read-only paginated summaries, incident reports, timelines, aggregated usage, and Markdown downloads. Reports join authoritative incident, diagnosis, evidence, investigation, knowledge, candidate, validation, review, and publication records on demand; no new table or migration is required.
+- The managed run.sh lifecycle enables the endpoints with a distinct operator token persisted in the existing mode-0600 local state; the report CLI reads it without printing it. Existing local state receives the token on setup without deleting volumes or history.
+- Timeline events use persisted timestamps only. Missing incident creation, job completion, validation completion, and publication timestamps remain unavailable. Queue, processing, and human wait durations are null unless durable timestamp pairs exist. Usage reports count persisted dispatches and tokens, distinguish budget reservations from cost, and leave estimates and actual charges unavailable because provider provenance and pricing are not stored.
+- `./run.sh reporting test` runs focused CLI and managed PostgreSQL checks. The default demo's C16 stage obtains JSON, timeline, usage, and Markdown through the local API for its second incident. Exact full-demo results and duration are recorded in the execution report under ignored `.local` output.
+- Final focused Python CLI/demo/orchestration checks passed **13 tests**. The managed pgvector/PostgreSQL report integration passed its end-to-end JUnit test, including authorization, filter ordering, null-cost semantics, Markdown, and read-only assertions.
+- Final `./run.sh demo` passed 21/21 stages in 125.211 seconds with zero skipped stages and zero paid calls. C16 reported a persisted `NEEDS_REVIEW` incident with failure operation `LOGIN`, one evidence receipt, two investigation/coding retrieval matches, one Java candidate, two passed validation records, synthetic approval, and simulated publication. It counted ten fixture dispatches, displayed `$0.560000` reserved budget accounting, and left actual charges unavailable. JSON and a 5,086-byte Markdown report were generated from the running API.
+- Structured JSON supports the future React dashboard. Markdown is deterministic and does not invoke an LLM. Reports exclude prompts, raw HTML, credentials, lease keys, and patch contents; complete diff download remains with the existing review API.
 
 ## Component 11.1 · Generalized evidence collection
 

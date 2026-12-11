@@ -112,6 +112,33 @@ class ArtifactTest(unittest.TestCase):
 
 
 class LifecycleTest(unittest.TestCase):
+    def test_upgrades_existing_local_state_with_private_operator_token(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state=Path(temp); stack=Stack(state,"ngwi-dev-test")
+            settings={"project":stack.project,"checkout":str(dev.ROOT),"owner":"a"*32,
+                      "ports":{name:defaults[0] for name,defaults in dev.PORTS.items()}}
+            settings.update({key:"x"*64 for key in dev.SECRETS})
+            dev.save(stack.config,settings)
+            stack.ownership=Mock(return_value=settings["owner"])
+            self.assertTrue(stack.setup())
+            self.assertRegex(stack.settings[dev.OPERATOR_TOKEN],r"^[a-f0-9]{64}$")
+            self.assertEqual(0o600,stack.config.stat().st_mode&0o777)
+            environment=stack.incident_environment()
+            self.assertEqual("true",environment["INCIDENT_REPORTING_ENABLED"])
+            self.assertEqual(stack.settings[dev.OPERATOR_TOKEN],environment[dev.OPERATOR_TOKEN])
+
+    def test_incident_reporting_uses_managed_operator_credential(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stack = Stack(Path(temp), "ngwi-dev-test")
+            stack.settings = {dev.OPERATOR_TOKEN: "o" * 64}
+            stack.env = {"SNAPSHOT_DB_PASSWORD": "db", "SNAPSHOT_API_TOKEN": "snapshot"}
+            stack.ports = {"postgres": 15433, "kafka": 19092, "snapshot": 18082}
+            environment = stack.incident_environment()
+            self.assertEqual("true", environment["INCIDENT_REPORTING_ENABLED"])
+            self.assertEqual("o" * 64, environment[dev.OPERATOR_TOKEN])
+            self.assertEqual("http://127.0.0.1:18082/internal/v1/snapshots",
+                             environment["INCIDENT_DIAGNOSIS_SNAPSHOT_URL"])
+
     def test_does_not_signal_unowned_listener(self):
         with tempfile.TemporaryDirectory() as temp, socket.socket() as listener:
             stack = Stack(Path(temp), "ngwi-dev-test")

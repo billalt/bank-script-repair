@@ -61,7 +61,7 @@ class DemoTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             report = demo.Report(Path(directory) / "report.json", "synthetic", False)
             for name in demo.STAGES:
-                if name.startswith("C15"):
+                if name.startswith(("C15", "C16")):
                     report.skip(name, "Absent")
                 else:
                     with report.stage(name):
@@ -72,7 +72,7 @@ class DemoTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             report = demo.Report(Path(directory) / "report.json", "synthetic", True)
             for name in demo.STAGES:
-                if name.startswith("C15"):
+                if name.startswith(("C15", "C16")):
                     report.skip(name, "Covered offline")
                 else:
                     with report.stage(name):

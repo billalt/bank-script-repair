@@ -51,7 +51,7 @@ STAGES = (
     "investigation agent", "coding agent", "candidate persistence", "C12 validator images",
     "C12 independent validation", "C13 review and patch download", "C13 revalidation",
     "synthetic human approval", "local publication and fake pull request",
-    "C15 knowledge ingestion and retrieval", "cleanup",
+    "C15 knowledge ingestion and retrieval", "C16 incident reporting", "cleanup",
 )
 
 
@@ -106,7 +106,8 @@ class Report:
                             usageUsd=str(sum(Decimal(stage["usageUsd"] or 0) for stage in meters)),
                             usageFullyReported=all(stage["usageFullyReported"] for stage in meters))
         failed = any(stage["status"] != "PASS" and not (
-            self.results["mode"] == "live-ai" and stage["name"] == "C15 knowledge ingestion and retrieval"
+            self.results["mode"] == "live-ai" and stage["name"] in
+            {"C15 knowledge ingestion and retrieval", "C16 incident reporting"}
             and stage["status"] == "SKIPPED") for stage in stages)
         self.results["status"] = "FAIL" if failed else "PASS"
         save(self.path, self.results)
@@ -155,6 +156,7 @@ class DemoStack(Stack):
             "INCIDENT_REVIEW_PUBLISHER_TOKEN": secrets.token_hex(24),
             "INCIDENT_KNOWLEDGE_ENABLED": "true",
             "INCIDENT_KNOWLEDGE_FAKE": "true",
+            "INCIDENT_REPORTING_ENABLED": "true",
         }
         return [path]
 
@@ -466,9 +468,12 @@ def workflow(stack, report, live, cleanup):
             info.update(branch=branch, commit=commit, pullRequest=published["prUrl"], candidate=candidate)
     if live:
         report.skip("C15 knowledge ingestion and retrieval", "C15 runs in the offline demo and local model smoke modes")
+        report.skip("C16 incident reporting", "The full report gate is exercised by the default offline demo")
     else:
         with report.stage("C15 knowledge ingestion and retrieval") as info:
-            asyncio.run(knowledge_demo(stack, base_url, operator, incident, candidate, info))
+            c15 = asyncio.run(knowledge_demo(stack, base_url, operator, incident, candidate, info))
+        with report.stage("C16 incident reporting") as info:
+            c16_reporting_demo(stack, base_url, operator, images, c15, info)
 
 
 async def knowledge_demo(stack, base_url, operator, incident, candidate, info):
@@ -524,10 +529,95 @@ async def knowledge_demo(stack, base_url, operator, incident, candidate, info):
         if isinstance(embedding, LocalEmbedding):
             info.update(embeddingColdSeconds=round(embedding.cold_seconds, 3),
                         embeddingPeakRssMiB=round(embedding.peak_rss_bytes / 2**20, 1))
+        return {"incident": second, "investigation": investigation, "candidate": repair,
+                "historicalCandidate": candidate, "evidence": patch["evidence"]}
     finally:
         await api.close()
         if isinstance(embedding, LocalEmbedding):
             await embedding.close()
+
+
+def c16_reporting_demo(stack, investigation_base, operator, images, c15, info):
+    incident, candidate = c15["incident"], c15["candidate"]
+    submit = stack.url("incident") + f"/internal/v1/validation/{candidate}/submit"
+    parse(submit, token=operator, method="POST", data={"profile": "SELECTOR"})
+    with tempfile.TemporaryDirectory(prefix="c16-second-validation-", dir=stack.state) as folder:
+        initial = validate_job(stack, candidate, images, {})
+        reviewer_token = stack.workflow["INCIDENT_REVIEW_REVIEWERS"].split(":",1)[1]
+        reviewer = Client(stack.ports["incident"], reviewer_token)
+        detail = reviewer.call(candidate)
+        request = str(uuid.uuid4())
+        queued = reviewer.call(candidate + "/revalidate", method="POST", data={
+            "request": request, "run": initial["run"], "candidateHash": detail["candidateHash"]})
+        require(queued["state"] == "QUEUED", "C16 report candidate revalidation was not queued")
+        latest = validate_job(stack, candidate, images, {})
+        detail = reviewer.call(candidate)
+        require(latest["run"] == request and detail["previousValidations"] and
+                detail["previousValidations"][-1]["run"] == initial["run"],
+                "C16 report candidate did not retain its initial validation history")
+        approval = reviewer.call(candidate + "/decision", method="POST", data={
+            "candidateHash": detail["candidateHash"], "run": latest["run"], "decision": "APPROVE",
+            "comment": "Synthetic C16 report verification after independent validation"})
+        require(approval["reviewer"] == "synthetic-demo" and approval["publicationState"] == "QUEUED",
+                "C16 synthetic approval did not bind the candidate validation")
+        with tempfile.TemporaryDirectory(prefix="c16-publication-", dir=stack.state) as folder:
+            root=Path(folder); remote=root/"remote.git"
+            git(root,"clone","--bare","--no-local","--",str(ROOT),str(remote))
+            publisher=Client(stack.ports["incident"],stack.workflow["INCIDENT_REVIEW_PUBLISHER_TOKEN"])
+            published=publish_one(publisher,{"repo":ROOT,"manifests":stack.release,"repository":"bank-script-repair",
+                                             "remote":str(remote),"pulls":LocalPulls(root/"pulls.json")})
+            require(published is not None and published["publicationState"]=="PUBLISHED",
+                    "C16 candidate simulated publication failed")
+
+    report_base=stack.url("incident")+"/internal/v1/reports"
+    report_data=parse(report_base+"/incidents/"+incident,token=operator)
+    summaries=parse(report_base+"/incidents?bank=mock-bank&status=NEEDS_REVIEW&limit=10",token=operator)
+    timeline=parse(report_base+"/incidents/"+incident+"/timeline",token=operator)
+    usage=parse(report_base+"/usage?bank=mock-bank",token=operator)
+    markdown=http(report_base+"/incidents/"+incident+"/markdown",token=operator).decode("utf-8")
+    incident_data=report_data["incident"]
+    require(incident_data["id"]==incident and incident_data["evidence"],
+            "C16 report omitted persisted incident or failure evidence")
+    require(incident_data["failureOutcome"]=="FAILURE" and incident_data["failureOperation"],
+            "C16 report omitted the persisted failed operation: " + str(incident_data["failureObservation"]))
+    findings=report_data["diagnosis"]["investigations"]
+    root=next((job for job in findings if job.get("findings")),None)
+    require(root and root["findings"]["facts"] and root["findings"]["hypotheses"],
+            "C16 report omitted persisted investigation findings")
+    citation_ids={ref for fact in root["findings"]["facts"] for ref in fact["evidence"]}
+    require(citation_ids,"C16 findings did not preserve their current evidence references")
+    history=report_data["historicalKnowledge"]["matches"]
+    require(any(match["candidate"]==c15["historicalCandidate"] and match["eligible"] for match in history),
+            "C16 report omitted the eligible historical retrieval")
+    candidate=next((item for item in report_data["candidates"] if item["job"]==c15["candidate"]),None)
+    require(candidate and candidate["changedFiles"] and candidate["candidateDigest"],
+            "C16 report omitted the persisted Java candidate")
+    checks=[item for item in report_data["validations"] if item["candidate"]==c15["candidate"]]
+    require(len(checks)>=2 and all(item["status"]=="PASSED" for item in checks),
+            "C16 report omitted successful validation and revalidation results")
+    review=next((item for item in report_data["reviews"] if item["candidate"]==c15["candidate"]),None)
+    require(review and review["decision"]=="APPROVE" and review["publicationStatus"]=="PUBLISHED"
+            and review["publicationProvenance"]=="SIMULATED" and review["commit"]==published["commit"],
+            "C16 report omitted synthetic approval or simulated publication details")
+    ai=report_data["aiUsage"]
+    require(ai["dispatches"]>0 and ai["reservedMicrodollars"]>0 and ai["providerProvenance"]=="NOT_RECORDED"
+            and ai["estimatedInferenceCostUsd"] is None and ai["actualApiChargesUsd"] is None,
+            "C16 report misrepresented fixture model usage or provider charges")
+    require(timeline["events"] and summaries["items"] and "# Incident report" in markdown
+            and "Actual API charges: unavailable" in markdown,
+            "C16 JSON, timeline, summary or Markdown export was incomplete")
+    require("Authorization" not in json.dumps(report_data, default=str) and "rawHtml" not in json.dumps(report_data, default=str),
+            "C16 report exposed a secret or raw HTML field")
+    (stack.state/"incident-report.json").write_text(json.dumps(report_data,indent=2,sort_keys=True,default=str)+"\n")
+    (stack.state/"incident-report.md").write_text(markdown)
+    info.update(incident=incident,candidate=c15["candidate"],validation=latest["run"],
+                priorValidation=initial["run"],reviewer=review["reviewer"],publication=review["publicationStatus"],
+                publicationProvenance=review["publicationProvenance"],commit=review["commit"],
+                historicalCandidate=c15["historicalCandidate"],historicalMatches=len(history),
+                modelDispatches=ai["dispatches"],reservedMicrodollars=ai["reservedMicrodollars"],
+                actualApiChargesUsd=ai["actualApiChargesUsd"],summaryCount=summaries["total"],
+                timelineEvents=len(timeline["events"]),markdownBytes=len(markdown.encode()),
+                jsonReport=str(stack.state/"incident-report.json"),markdownReport=str(stack.state/"incident-report.md"))
 
 
 def configuration(live):

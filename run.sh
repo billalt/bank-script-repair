@@ -4,6 +4,13 @@ cd "$(dirname "$0")"
 case "${1:-help}" in
   up|down|restart|status|logs|test) exec ./dev.sh "$@" ;;
   demo) shift; exec uv run --project ai-platform --locked --no-dev python -B infrastructure/local/demo.py "$@" ;;
+  report) shift; exec python3 -B infrastructure/local/report.py "$@" ;;
+  reporting)
+    case "${2:-}" in
+      test) python3 -B infrastructure/local/test_report.py; exec python3 -B infrastructure/local/reporting_test.py ;;
+      *) echo "Usage: ./run.sh reporting test" >&2; exit 2 ;;
+    esac
+    ;;
   knowledge)
     case "${2:-}" in
       prepare|index) exec uv run --project ai-platform --locked --no-dev --extra local-knowledge python -B -m repair_worker.knowledge "$2" ;;
@@ -13,7 +20,7 @@ case "${1:-help}" in
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up|down|restart|status|logs [service]|test|demo [--live-ai]|knowledge prepare|smoke|index|test|help"
+    echo "Usage: ./run.sh up|down|restart|status|logs [service]|test|demo [--live-ai]|report <incident-uuid> [--markdown]|reporting test|knowledge prepare|smoke|index|test|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

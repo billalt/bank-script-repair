@@ -86,3 +86,43 @@ The Apache-2.0 local model is `sentence-transformers/all-MiniLM-L6-v2` at revisi
 `INCIDENT_KNOWLEDGE_TOP_K` accepts 1–5 and defaults to 3. `INCIDENT_KNOWLEDGE_MINIMUM_SIMILARITY` defaults to 0.35. `INCIDENT_KNOWLEDGE_CROSS_BANK` defaults to false and still requires the target bank and artifact in the existing synthetic scope. `INCIDENT_KNOWLEDGE_FAKE` permits the deterministic vector namespace in isolated tests. Real and fake model revisions never share a vector search.
 
 The worker routes under `/internal/v1/investigation` are `POST /knowledge/pending`, `POST /knowledge/{candidate}/store`, and `POST /{job}/knowledge`. The job route requires the active fenced investigation lease. Approval and the latest passed validation must continue to match the candidate hash, revision and activation. Retrieval fails closed if a binding changes. Use `./run.sh knowledge test` for the focused database verification.
+
+## Incident and repair reporting
+
+Set `INCIDENT_REPORTING_ENABLED=true` to expose the read-only report API. The API authenticates with `INCIDENT_INVESTIGATION_OPERATOR_TOKEN`, rejects a worker credential used in place of the operator credential, and sends `Cache-Control: no-store`. It adds no migration or reporting table. Reports are deterministic projections over persisted incident, evidence, diagnosis, investigation, historical retrieval, candidate, validation, review, and publication records.
+
+| Request | Response |
+| --- | --- |
+| `GET /internal/v1/reports/incidents?limit=20&offset=0&bank=...&status=...&from=...&to=...` | Stable, bounded summary page and total count. `limit` is 1–100; date range is start-inclusive/end-exclusive. |
+| `GET /internal/v1/reports/incidents/{uuid}` | Full structured lifecycle report. |
+| `GET /internal/v1/reports/incidents/{uuid}/timeline` | Chronologically sorted persisted events and available durations. |
+| `GET /internal/v1/reports/usage?bank=...&from=...&to=...` | Aggregated persisted dispatches, token availability, and reservation accounting by model and phase. |
+| `GET /internal/v1/reports/incidents/{uuid}/markdown` | Deterministic Markdown projection; no LLM invocation. |
+
+A detail response is structured for clients rather than shaped as a database dump:
+
+```json
+{
+  "incident": {
+    "id": "<uuid>", "bank": "mock-bank", "operation": "LOGIN",
+    "status": "NEEDS_REVIEW", "failureOutcome": "FAILURE",
+    "failureReason": null, "sourceRevision": "<pinned-revision>", "evidence": []
+  },
+  "diagnosis": { "investigations": [], "modelTurns": [], "toolCounts": {} },
+  "historicalKnowledge": { "status": "RETRIEVED", "matches": [] },
+  "candidates": [], "validations": [], "reviews": [], "timeline": { "events": [] },
+  "aiUsage": {
+    "providerProvenance": "NOT_RECORDED", "dispatches": 0,
+    "reservedBudgetUsd": "0", "estimatedInferenceCostUsd": null,
+    "actualApiChargesUsd": null
+  }
+}
+```
+
+Empty arrays and explicit nulls reflect the actual workflow state or unavailable persisted metadata; they are not filled with inferred values. The demo response includes persisted findings/evidence IDs, prior and current validation records, the synthetic review, and simulated publication details.
+
+Use `./run.sh report <incident-uuid>` to retrieve JSON, or add `--markdown` to export Markdown. The CLI reads the actual loopback port and separate operator token from the managed mode-0600 `.local/dev/environment.json`. Set `INCIDENT_REPORT_URL` only for an explicitly configured API; HTTP must be loopback and remote URLs must use HTTPS. `INCIDENT_INVESTIGATION_OPERATOR_TOKEN` may override the locally stored operator token. Older local state is upgraded by adding the token without deleting database volumes or workflow records. `./run.sh reporting test` runs the CLI tests and a managed PostgreSQL integration test.
+
+The report distinguishes supported findings from hypotheses, includes evidence identifiers and hashes rather than evidence content, and labels historical matches as advisory. Patch download remains in the existing review API. The timeline never infers absent timestamps: incident creation, complete processing, validation completion, publication time, queue wait, and human review wait may be unavailable. Usage counts durable dispatch rows once. Null token fields mean usage is incomplete or absent. `reservedBudgetUsd` reflects the durable reservation ledger only; actual charges and estimated inference cost are unavailable because provider provenance, pricing, and invoices are not stored. Fake LLM dispatches are not represented as paid provider charges. Publication is not deployment or proof of incident resolution.
+
+The default `./run.sh demo` fetches JSON, timeline, usage, and Markdown from the local Incident Manager after its synthetic second incident reaches approved simulated publication. This supports a future React dashboard through the JSON contract without coupling the dashboard to database schemas.
