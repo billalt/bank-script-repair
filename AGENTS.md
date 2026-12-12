@@ -12,6 +12,7 @@
 
 ## Engineering workflow
 
+- Perform ordinary development, debugging, builds, Docker operations, and testing autonomously without requesting intermediate engineering approval. Follow applicable sandbox permissions and stop only at an actual authorization boundary such as destructive changes, major scope or architecture changes, or unapproved provider spend.
 - Explore only files relevant to the current task. Reuse existing architecture and implementation patterns.
 - Write simple, maintainable code for the POC. Preserve existing safeguards and test coverage.
 - Complete approved work autonomously. Ask before a major architecture or scope change, a destructive action, or provider spend beyond the approved budget.

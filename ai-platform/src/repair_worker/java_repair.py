@@ -213,6 +213,4 @@ def prompt(repair, turns, last_step, correction, historical=None):
 
 
 if __name__ == "__main__":
-    if os.environ.get("AI_JAVA_REPAIR_OPENAI_ENABLED") != "true":
-        raise SystemExit("Java repair provider is disabled")
     asyncio.run(run_worker(repair=True))

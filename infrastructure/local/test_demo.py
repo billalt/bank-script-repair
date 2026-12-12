@@ -6,11 +6,230 @@ import unittest
 from unittest.mock import patch
 
 import demo
-from demo_models import InvestigationFixture
-from repair_worker.investigation import EvidenceDecision, parse_decision
+from demo_models import InvestigationFixture, RepairFixture
+from repair_worker.investigation import EvidenceDecision, InvestigationDecision, evidence_overview, parse_decision
+from repair_worker.java_repair import RepairDecision
+
+LOGIN_BLOCK = [
+    '            Locator form = reader.read(page.locator(V1Selectors.LOGIN_FORM), V1Selectors.LOGIN_FORM, Function.identity());',
+    '            if (!"post".equalsIgnoreCase(form.getAttribute("method"))',
+    '                    || !matchesTarget(form.getAttribute("action"), loginUrl, loginUrl)) {',
+    '                throw failure(FailureReason.SELECTOR_MISMATCH, V1Selectors.LOGIN_FORM, LOGIN_PATH);',
+    '            }',
+    '            Locator submit = reader.read(form.locator(V1Selectors.LOGIN_BUTTON), V1Selectors.LOGIN_BUTTON,',
+    '                    Function.identity());',
+    '            reader.fill(form.locator(V1Selectors.USERNAME), V1Selectors.USERNAME, config.username());',
+    '            reader.fill(form.locator(V1Selectors.PASSWORD), V1Selectors.PASSWORD, config.password());',
+]
 
 
 class DemoTest(unittest.TestCase):
+    def test_pinned_inventory_includes_test_updated_by_offline_selector_repair(self):
+        self.assertIn(
+            demo.SCRIPT + "/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1LoginIT.java",
+            demo.INVENTORY,
+        )
+
+    def test_offline_repair_updates_verified_affected_v2_test_expectation(self):
+        source = {"id": "f0", "path": "bank/MockBankV1Login.java", "sdk": False}
+        test = {"id": "f1", "path": "bank/MockBankV1LoginIT.java", "sdk": False}
+        snapshot = {"id": "r-e1", "status": "OK", "data": {"sanitizedHtml": '<form method="post" id="sign-in-form"></form>',
+            "selectorTokens": [{"tag": "form", "attribute": "id", "token": "sign-in-form",
+                                "provenance": "TRUSTED_LITERAL"}]}}
+        source_read = {"id": "r-e2", "status": "OK", "sourceRanges": [{"file": "f0", "first": 73, "last": 73}],
+                       "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}
+        history = [
+            {"step": 1, "choice": {"tool": "SNAPSHOT", "arguments": {}}, "receipt": snapshot},
+            {"step": 2, "choice": {"tool": "READ_SOURCE", "arguments": {}}, "receipt": source_read},
+        ]
+        context = {"untrustedEvidence": history, "stagedEdits": [],
+                   "evidenceOverview": {"sourceFiles": [source, test],
+                       "trustedSelectorTokens": [{"evidence": "r-e1", "token": "sign-in-form", "tag": "form",
+                                                   "attribute": "id", "provenance": "TRUSTED_LITERAL"}]}}
+        allowed = {"SNAPSHOT", "EDIT_SOURCE", "SEARCH_SOURCE", "READ_SOURCE", "SUBMIT_PATCH"}
+        def decision():
+            reply = asyncio.run(RepairFixture().complete("fake", "", json.dumps(context), RepairDecision, 1400))
+            self.assertEqual("SUCCESS", reply.outcome, reply.diagnostic)
+            value, error = parse_decision(reply.text, RepairDecision, allowed)
+            self.assertIsNone(error)
+            return value
+
+        reread = decision()
+        self.assertEqual("READ_SOURCE", reread["tool"])
+        self.assertEqual({"file": "f0", "first": 73, "last": 81}, reread["arguments"])
+        history.append({"step": 3, "choice": {"tool": "READ_SOURCE", "arguments": reread["arguments"]},
+                        "receipt": {"id": "r-e3", "status": "OK", "sourceRanges": [
+                            {"file": "f0", "first": 73, "last": 81}],
+                            "data": {"lines": LOGIN_BLOCK}}})
+        first = decision()
+        self.assertEqual("EDIT_SOURCE", first["tool"])
+        self.assertEqual(("f0", 73, 81), (first["arguments"]["file"], first["arguments"]["first"],
+                                           first["arguments"]["last"]))
+        edited = "\n".join(first["arguments"]["lines"])
+        self.assertIn('page.locator(V1Selectors.LOGIN_FORM + ", #sign-in-form")', edited)
+        self.assertIn('form.locator("button")', edited)
+        self.assertIn('form.locator("input").nth(0)', edited)
+        self.assertIn('form.locator("input").nth(1)', edited)
+        self.assertNotIn("ngwi-alias-", edited)
+        context["stagedEdits"] = [first["arguments"]]
+        history.append({"step": 4, "choice": {"tool": "EDIT_SOURCE", "arguments": first["arguments"]},
+                        "receipt": {"id": "r-e4", "status": "OK", "data": {}}})
+        context["stagedEdits"] = []  # Simulate a compacted prompt; successful tool history remains durable.
+        search = decision()
+        self.assertEqual("SEARCH_SOURCE", search["tool"])
+        history.append({"step": 5, "choice": {"tool": "SEARCH_SOURCE", "arguments": search["arguments"]},
+                        "receipt": {"id": "r-e5", "status": "OK", "data": {"hits": [
+                            {"file": "f1", "first": 93, "last": 93}]}}})
+        read = decision()
+        self.assertEqual("READ_SOURCE", read["tool"])
+        test_lines = [
+            "    void v2ReportsMissingV1LoginForm() throws Exception {", '        setLayout("v2");', "",
+            "        BankScriptException failure = assertThrows(BankScriptException.class,",
+            "                () -> login.login(config(DEMO_PASSWORD)));", "",
+            '        assertFailure(failure, FailureReason.SELECTOR_MISMATCH, "#loginForm");', "    }",
+        ]
+        history.append({"step": 6, "choice": {"tool": "READ_SOURCE", "arguments": read["arguments"]},
+                        "receipt": {"id": "r-e6", "status": "OK", "sourceRanges": [
+                            {"file": "f1", "first": 93, "last": 100}],
+                            "data": {"file": test, "lines": test_lines}}})
+        updated = decision()
+        self.assertEqual("EDIT_SOURCE", updated["tool"])
+        self.assertIn("v2SupportsVerifiedReplacementLoginForm", "\n".join(updated["arguments"]["lines"]))
+        self.assertIn("assertEquals", "\n".join(updated["arguments"]["lines"]))
+        context["stagedEdits"].append(updated["arguments"])
+        history.append({"step": 7, "choice": {"tool": "EDIT_SOURCE", "arguments": updated["arguments"]},
+                        "receipt": {"id": "r-e7", "status": "OK", "data": {}}})
+        final = decision()
+        self.assertEqual("SUBMIT_PATCH", final["tool"])
+        self.assertIn("r-e6", final["arguments"]["evidence"])
+
+    def test_offline_selector_repair_does_not_require_test_inventory_before_source_edit(self):
+        context = {"untrustedEvidence": [
+            {"step": 1, "choice": {"tool": "SNAPSHOT", "arguments": {}}, "receipt": {
+                "id": "r-e1", "status": "OK", "data": {"sanitizedHtml": '<form method="post" id="sign-in-form"></form>',
+                    "selectorTokens": [{"tag": "form", "attribute": "id", "token": "sign-in-form",
+                                        "provenance": "TRUSTED_LITERAL"}]}}},
+            {"step": 2, "choice": {"tool": "READ_SOURCE", "arguments": {}}, "receipt": {
+                "id": "r-e2", "status": "OK", "sourceRanges": [{"file": "f0", "first": 73, "last": 81}],
+                "data": {"lines": LOGIN_BLOCK}}}],
+            "stagedEdits": [], "evidenceOverview": {"sourceFiles": [], "trustedSelectorTokens": [
+                {"evidence": "r-e1", "tag": "form", "attribute": "id", "token": "sign-in-form",
+                 "provenance": "TRUSTED_LITERAL"}]}}
+        allowed = {"SNAPSHOT", "EDIT_SOURCE", "SEARCH_SOURCE", "READ_SOURCE", "SUBMIT_PATCH"}
+        reply = asyncio.run(RepairFixture().complete("fake", "", json.dumps(context), RepairDecision, 1400))
+        decision, error = parse_decision(reply.text, RepairDecision, allowed)
+        self.assertIsNone(error)
+        self.assertEqual("EDIT_SOURCE", decision["tool"])
+
+    def test_offline_investigation_reads_the_search_hit_after_bounded_source_window(self):
+        source = {"id": "f0", "path": "bank/MockBankV1Login.java", "sdk": False}
+        history = [
+            {"choice": {"tool": "INCIDENT"}, "receipt": {"id": "e1", "status": "OK", "data": {"sourceFiles": [source]}}},
+            {"choice": {"tool": "RUN_EVIDENCE"}, "receipt": {"id": "e2", "status": "OK", "data": {}}},
+            {"choice": {"tool": "READ_SOURCE"}, "receipt": {"id": "e3", "status": "OK",
+             "sourceRanges": [{"file": "f0", "first": 124, "last": 124}],
+             "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}},
+            {"choice": {"tool": "SEARCH_SOURCE"}, "receipt": {"id": "e4", "status": "OK",
+             "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}},
+        ]
+        context = {"untrustedToolHistory": history, "evidenceOverview": {"runSignals": [], "sourceFiles": [source],
+                                                                            "sourceHits": [{"file": "f0", "first": 124, "last": 124}]}}
+        reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps(context), EvidenceDecision, 1400))
+        self.assertEqual("SUCCESS", reply.outcome)
+        self.assertEqual(({"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 124, "last": 124}}, None),
+                         parse_decision(reply.text, EvidenceDecision))
+        history.extend([
+            {"choice": {"tool": "READ_SOURCE"}, "receipt": {"id": "e5", "status": "OK",
+             "sourceRanges": [{"file": "f0", "first": 124, "last": 124}],
+             "data": {"lines": ["page.locator(V1Selectors.LOGIN_FORM);"]}}},
+            {"choice": {"tool": "SNAPSHOT"}, "receipt": {"id": "e6", "status": "OK",
+             "data": {"sanitizedHtml": '<form method="post" id="sign-in-form"></form>', "selectorTokens": [
+                 {"tag": "form", "attribute": "id", "token": "sign-in-form", "provenance": "TRUSTED_LITERAL"}]}}},
+        ])
+        reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps(context), InvestigationDecision, 1400))
+        self.assertEqual("SUCCESS", reply.outcome, reply.diagnostic)
+        decision, diagnostic = parse_decision(reply.text, InvestigationDecision)
+        self.assertIsNone(diagnostic)
+        self.assertEqual("SUBMIT_FINDINGS", decision["tool"])
+
+    def test_evidence_overview_preserves_bounded_search_hit_metadata(self):
+        overview = evidence_overview([{"choice": {"tool": "SEARCH_SOURCE"}, "receipt": {
+            "id": "e4", "status": "OK", "data": {"hits": [{"file": "f0", "first": 124, "last": 124,
+                                                                  "excerpt": "untrusted source snippet"}]}}}])
+        self.assertEqual([{"file": "f0", "first": 124, "last": 124}], overview["sourceHits"])
+
+    def test_evidence_overview_preserves_only_receipt_bound_trusted_selector_literals(self):
+        overview = evidence_overview([{"choice": {"tool": "SNAPSHOT"}, "receipt": {
+            "id": "e9", "status": "OK", "data": {"selectorTokens": [
+                {"tag": "form", "attribute": "id", "token": "sign-in-form", "provenance": "TRUSTED_LITERAL"},
+                {"tag": "form", "attribute": "id", "token": "alias-1", "provenance": "SANITIZED_ALIAS"},
+                {"tag": "form", "attribute": "id", "token": "maybe-secret", "provenance": "UNKNOWN"},
+            ]}}}])
+        self.assertEqual([{"evidence": "e9", "tag": "form", "attribute": "id", "token": "sign-in-form",
+                           "provenance": "TRUSTED_LITERAL"}], overview["trustedSelectorTokens"])
+
+    def test_offline_finding_survives_snapshot_payload_compaction_using_bound_overview(self):
+        source_range = {"file": "f0", "first": 73, "last": 73}
+        snapshot_turn = {"choice": {"tool": "SNAPSHOT"}, "receipt": {"id": "e5", "status": "OK", "data": {
+            "sanitizedHtml": '<form method="post" id="sign-in-form"></form>', "selectorTokens": [
+                {"tag": "form", "attribute": "id", "token": "sign-in-form", "provenance": "TRUSTED_LITERAL"}]}}}
+        overview = evidence_overview([snapshot_turn])
+        snapshot_turn["receipt"]["data"] = {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}
+        history = [
+            {"choice": {"tool": "INCIDENT"}, "receipt": {"id": "e1", "status": "OK", "data": {}}},
+            {"choice": {"tool": "RUN_EVIDENCE"}, "receipt": {"id": "e2", "status": "OK", "data": {}}},
+            {"choice": {"tool": "SEARCH_SOURCE"}, "receipt": {"id": "e3", "status": "OK", "data": {
+                "hits": [{"file": "f0", "first": 73, "last": 73}]}}},
+            {"choice": {"tool": "READ_SOURCE"}, "receipt": {"id": "e4", "status": "OK",
+             "sourceRanges": [source_range], "data": {"lines": ["page.locator(V1Selectors.LOGIN_FORM);"]}}},
+            snapshot_turn,
+        ]
+        reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps({
+            "untrustedToolHistory": history, "evidenceOverview": overview}), InvestigationDecision, 1400))
+        self.assertEqual("SUCCESS", reply.outcome, reply.diagnostic)
+        decision, diagnostic = parse_decision(reply.text, InvestigationDecision)
+        self.assertIsNone(diagnostic)
+        self.assertEqual("SUBMIT_FINDINGS", decision["tool"])
+
+    def test_offline_investigation_reports_unsupported_scenario_with_persistable_code(self):
+        history = [
+            {"choice": {"tool": "INCIDENT"}, "receipt": {"id": "e1", "status": "OK", "data": {}}},
+            {"choice": {"tool": "RUN_EVIDENCE"}, "receipt": {"id": "e2", "status": "OK", "data": {}}},
+            {"choice": {"tool": "SEARCH_SOURCE"}, "receipt": {"id": "e3", "status": "OK", "data": {"hits": []}}},
+        ]
+        reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps({
+            "untrustedToolHistory": history, "evidenceOverview": {"runSignals": [], "sourceFiles": []}}), EvidenceDecision, 1400))
+        self.assertEqual(("PROVIDER_FAILED", "OFFLINE_SCENARIO_UNSUPPORTED"), (reply.outcome, reply.diagnostic))
+
+    def test_offline_investigation_inspects_relevant_pinned_source_after_empty_search(self):
+        source = {"id": "f0", "path": "bank/MockBankV1Login.java", "sdk": False}
+        history = [
+            {"choice": {"tool": "INCIDENT"}, "receipt": {"id": "e1", "status": "OK", "data": {"sourceFiles": [source]}}},
+            {"choice": {"tool": "RUN_EVIDENCE"}, "receipt": {"id": "e2", "status": "OK", "data": {}}},
+            {"choice": {"tool": "READ_SOURCE"}, "receipt": {"id": "e3", "status": "OK",
+             "sourceRanges": [{"file": "f0", "first": 1, "last": 20}], "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}},
+            {"choice": {"tool": "SEARCH_SOURCE"}, "receipt": {"id": "e4", "status": "OK", "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}},
+        ]
+        context = {"untrustedToolHistory": history, "evidenceOverview": {"runSignals": [], "sourceFiles": [source]}}
+        reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps(context), EvidenceDecision, 1400))
+        decision, diagnostic = parse_decision(reply.text, EvidenceDecision)
+        self.assertIsNone(diagnostic)
+        self.assertEqual({"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 1, "last": 20}}, decision)
+
+        source_range = {"file": "f0", "first": 1, "last": 1}
+        history.extend([
+            {"choice": {"tool": "READ_SOURCE"}, "receipt": {"id": "e5", "status": "OK",
+             "sourceRanges": [source_range], "data": {"lines": ["page.locator(V1Selectors.LOGIN_FORM);"]}}},
+            {"choice": {"tool": "SNAPSHOT"}, "receipt": {"id": "e6", "status": "OK",
+             "data": {"sanitizedHtml": '<form method="post" id="sign-in-form"></form>', "selectorTokens": [
+                 {"tag": "form", "attribute": "id", "token": "sign-in-form", "provenance": "TRUSTED_LITERAL"}]}}},
+        ])
+        reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps(context), InvestigationDecision, 1400))
+        self.assertEqual("SUCCESS", reply.outcome, reply.diagnostic)
+        decision, diagnostic = parse_decision(reply.text, InvestigationDecision)
+        self.assertIsNone(diagnostic)
+        self.assertEqual("SUBMIT_FINDINGS", decision["tool"])
+
     def test_offline_source_read_uses_verified_search_result_and_tool_schema(self):
         evidence = [{"choice": {"tool": tool}, "receipt": {"status": "OK", "data": {}}}
                     for tool in ("INCIDENT", "RUN_EVIDENCE", "SNAPSHOT", "SEARCH_SOURCE")]
@@ -20,6 +239,35 @@ class DemoTest(unittest.TestCase):
             "fake", "", json.dumps({"untrustedToolHistory": evidence}), EvidenceDecision, 1400))
         self.assertEqual(({"tool": "READ_SOURCE", "arguments": bounds}, None),
                          parse_decision(reply.text, EvidenceDecision))
+
+    def test_offline_investigation_submits_grounded_findings_only_for_verified_literal(self):
+        source_file = "f0"
+        source_range = {"file": source_file, "first": 73, "last": 73}
+        history = [
+            {"choice": {"tool": "INCIDENT"}, "receipt": {"id": "e1", "status": "OK", "data": {}}},
+            {"choice": {"tool": "RUN_EVIDENCE"}, "receipt": {"id": "e2", "status": "OK", "data": {}}},
+            {"choice": {"tool": "SEARCH_SOURCE"}, "receipt": {"id": "e3", "status": "OK",
+             "data": {"hits": [{"file": source_file, "first": 73, "last": 73}]}}},
+            {"choice": {"tool": "READ_SOURCE"}, "receipt": {"id": "e4", "status": "OK",
+             "sourceRanges": [source_range], "data": {"lines": ["page.locator(V1Selectors.LOGIN_FORM);"]}}},
+            {"choice": {"tool": "SNAPSHOT"}, "receipt": {"id": "e5", "status": "OK",
+             "data": {"sanitizedHtml": '<form method="post" id="sign-in-form"></form>', "selectorTokens": [
+                 {"tag": "form", "attribute": "id", "token": "sign-in-form", "provenance": "TRUSTED_LITERAL"}]}}},
+        ]
+        context = {"untrustedToolHistory": history, "evidenceOverview": {"runSignals": [], "sourceFiles": []}}
+        reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps(context), InvestigationDecision, 1400))
+        self.assertEqual("SUCCESS", reply.outcome, reply.diagnostic)
+        decision, diagnostic = parse_decision(reply.text, InvestigationDecision)
+        self.assertIsNotNone(decision, f"{diagnostic}: {reply.text}")
+        self.assertEqual("SUBMIT_FINDINGS", decision["tool"])
+        self.assertEqual("FINDINGS", decision["arguments"]["disposition"])
+        self.assertIn("e5", decision["arguments"]["facts"][0]["evidence"])
+
+        history[-1]["receipt"]["data"]["selectorTokens"][0]["provenance"] = "UNKNOWN"
+        reply = asyncio.run(InvestigationFixture().complete(
+            "fake", "", json.dumps(context), InvestigationDecision, 1400))
+        self.assertEqual("PROVIDER_FAILED", reply.outcome)
+        self.assertEqual("OFFLINE_SCENARIO_UNSUPPORTED", reply.diagnostic)
 
     def test_failure_skips_downstream_stages_and_restores_layout_before_shutdown(self):
         calls = []

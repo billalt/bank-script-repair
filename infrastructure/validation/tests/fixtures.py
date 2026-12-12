@@ -7,11 +7,45 @@ from worker import MODULE, digest, git
 
 PACKAGE = f"{MODULE}/src/main/java/local/bankscriptrepair/mockbank/v1/"
 LOGIN = PACKAGE + "MockBankV1Login.java"
+LOGIN_IT = f"{MODULE}/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1LoginIT.java"
 ACCOUNTS = PACKAGE + "MockBankV1AccountsExtractor.java"
 TRANSACTIONS = PACKAGE + "MockBankV1TransactionsExtractor.java"
 RUN = PACKAGE + "MockBankV1Script.java"
 
-LOGIN_EDIT = ("page.locator(V1Selectors.LOGIN_FORM)", 'page.locator(V1Selectors.LOGIN_FORM + ", #validationLogin")')
+LOGIN_EDIT = ('''            Locator form = reader.read(page.locator(V1Selectors.LOGIN_FORM), V1Selectors.LOGIN_FORM, Function.identity());
+            if (!"post".equalsIgnoreCase(form.getAttribute("method"))
+                    || !matchesTarget(form.getAttribute("action"), loginUrl, loginUrl)) {
+                throw failure(FailureReason.SELECTOR_MISMATCH, V1Selectors.LOGIN_FORM, LOGIN_PATH);
+            }
+            Locator submit = reader.read(form.locator(V1Selectors.LOGIN_BUTTON), V1Selectors.LOGIN_BUTTON,
+                    Function.identity());
+            reader.fill(form.locator(V1Selectors.USERNAME), V1Selectors.USERNAME, config.username());
+            reader.fill(form.locator(V1Selectors.PASSWORD), V1Selectors.PASSWORD, config.password());''',
+'''            Locator form = reader.read(page.locator(V1Selectors.LOGIN_FORM + ", #sign-in-form"), V1Selectors.LOGIN_FORM, Function.identity());
+            if (!"post".equalsIgnoreCase(form.getAttribute("method"))
+                    || !matchesTarget(form.getAttribute("action"), loginUrl, loginUrl)) {
+                throw failure(FailureReason.SELECTOR_MISMATCH, V1Selectors.LOGIN_FORM, LOGIN_PATH);
+            }
+            Locator submit = reader.read(form.locator("button"), V1Selectors.LOGIN_BUTTON,
+                    Function.identity());
+            reader.fill(form.locator("input").nth(0), V1Selectors.USERNAME, config.username());
+            reader.fill(form.locator("input").nth(1), V1Selectors.PASSWORD, config.password());''')
+LOGIN_TEST_EDIT = ('''    @Test
+    void v2ReportsMissingV1LoginForm() throws Exception {
+        setLayout("v2");
+
+        BankScriptException failure = assertThrows(BankScriptException.class,
+                () -> login.login(config(DEMO_PASSWORD)));
+
+        assertFailure(failure, FailureReason.SELECTOR_MISMATCH, "#loginForm");
+    }''', '''    @Test
+    void v2SupportsVerifiedReplacementLoginForm() throws Exception {
+        setLayout("v2");
+
+        try (AuthenticatedSession session = login.login(config(DEMO_PASSWORD))) {
+            assertEquals(baseUri.resolve("/accounts"), URI.create(session.page().url()));
+        }
+    }''')
 ACCOUNTS_EDIT = ("page.locator(V1Selectors.ACCOUNTS_LIST)", 'page.locator(V1Selectors.ACCOUNTS_LIST + ", #validationAccounts")')
 PAGE_EDIT = (
     "                return transactions;",
@@ -33,8 +67,8 @@ PAGE_EDIT = (
                 }""",
 )
 CASES = {
-    "selector": ("SELECTOR", {LOGIN: LOGIN_EDIT}),
-    "multi": ("MULTI_FILE", {LOGIN: LOGIN_EDIT, ACCOUNTS: ACCOUNTS_EDIT}),
+    "selector": ("SELECTOR", {LOGIN: LOGIN_EDIT, LOGIN_IT: LOGIN_TEST_EDIT}),
+    "multi": ("MULTI_FILE", {LOGIN: LOGIN_EDIT, LOGIN_IT: LOGIN_TEST_EDIT, ACCOUNTS: ACCOUNTS_EDIT}),
     "pagination": ("PAGINATION", {TRANSACTIONS: PAGE_EDIT}),
     "compile": ("SELECTOR", {LOGIN: (LOGIN_EDIT[0], "page.missingMethod()")}),
     "behavior": ("MULTI_FILE", {LOGIN: LOGIN_EDIT}),

@@ -76,7 +76,7 @@ class InvestigationEvidence {
                 case INCIDENT -> ok(id, incident(pin));
                 case RUN_EVIDENCE -> run(id, pin, action.args(Page.class).offset());
                 case OBSERVATIONS -> observations(id, pin);
-                case SNAPSHOT -> snapshot(id, pin, action.args(Snapshot.class), work.repair());
+                case SNAPSHOT -> snapshot(id, pin, action.args(Snapshot.class));
                 case COMPARE -> compare(id, pin);
                 case SEARCH_SOURCE -> search(id, pin, action.args(Search.class));
                 case READ_SOURCE, READ_SDK -> read(id, pin, action.args(Read.class), action.tool() == Tool.READ_SDK);
@@ -156,7 +156,7 @@ class InvestigationEvidence {
                 && observation.structuralSha256().equals(ref.structuralSha256());
     }
 
-    private Receipt snapshot(String id, Pin pin, Snapshot args, boolean repair) throws InterruptedException {
+    private Receipt snapshot(String id, Pin pin, Snapshot args) throws InterruptedException {
         var ref = resolve(pin, args.id());
         if (ref == null) return receipt(id, "MISSING", Map.of(), List.of());
         var view = snapshots.verifiedSnapshot(ref);
@@ -167,7 +167,7 @@ class InvestigationEvidence {
         var data = new java.util.LinkedHashMap<String, Object>(Map.of("observation", args.id(),
                 "contentSha256", ref.contentSha256(), "offset", args.offset(), "next", args.offset() + size,
                 "total", bytes.length, "sanitizedHtml", excerpt));
-        if (repair) data.put("selectorTokens", DomSanitizer.selectorTokens(excerpt, view.verifiedSelectorPolicy()));
+        data.put("selectorTokens", DomSanitizer.selectorTokens(excerpt, view.verifiedSelectorPolicy()));
         return ok(id, data);
     }
 

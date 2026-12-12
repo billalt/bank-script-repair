@@ -59,6 +59,9 @@ class FakeEmbedding:
         norm = math.sqrt(sum(value * value for value in values))
         return vector([value / norm for value in values] if norm else values)
 
+    async def close(self):
+        return None
+
 
 class LocalEmbedding:
     model = MODEL
@@ -210,7 +213,13 @@ def prepare():
 
 
 async def main_async(command):
-    provider = LocalEmbedding()
+    provider_name = os.environ.get("INCIDENT_KNOWLEDGE_PROVIDER", "local")
+    if provider_name == "fake":
+        provider = FakeEmbedding()
+    elif provider_name == "local":
+        provider = LocalEmbedding()
+    else:
+        raise RuntimeError("Knowledge embedding provider is unavailable")
     try:
         if command == "smoke":
             started = monotonic()
@@ -230,7 +239,24 @@ async def main_async(command):
             api = InvestigationApi(os.environ["INCIDENT_INVESTIGATION_URL"],
                                    os.environ["INCIDENT_INVESTIGATION_WORKER_TOKEN"])
             try:
-                print(f"Indexed {await ingest(api, provider)} approved repairs")
+                if command == "worker":
+                    last_failure_log = 0.0
+                    while True:
+                        try:
+                            count = await ingest(api, provider)
+                            last_failure_log = 0.0
+                            if count:
+                                print(f"Indexed {count} eligible approved repairs", flush=True)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            now = monotonic()
+                            if now - last_failure_log >= 30:
+                                print("Knowledge ingestion deferred; durable work will be retried", flush=True)
+                                last_failure_log = now
+                        await asyncio.sleep(5)
+                else:
+                    print(f"Indexed {await ingest(api, provider)} approved repairs")
             finally:
                 await api.close()
     finally:
@@ -239,7 +265,7 @@ async def main_async(command):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "smoke", "index", "serve"))
+    parser.add_argument("command", choices=("prepare", "smoke", "index", "worker", "serve"))
     command = parser.parse_args().command
     if command == "prepare":
         prepare()

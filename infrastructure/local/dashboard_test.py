@@ -38,6 +38,9 @@ class GatewayTest(unittest.TestCase):
             with self.opener.open(req,timeout=2) as r:return r.status,r.read(),r.headers
         except HTTPError as e:return e.code,e.read(),e.headers
     def test_routes_are_explicit_and_patch_is_allowlisted(self):
+        self.assertEqual(gateway.route("GET","/api/bank/layout"),(gateway.BANK,"/admin/layout",None,"operator"))
+        self.assertEqual(gateway.route("PUT","/api/bank/layout"),(gateway.BANK,"/admin/layout",None,"operator"))
+        self.assertIsNone(gateway.route("POST","/api/bank/layout"))
         self.assertIsNotNone(gateway.route("GET","/api/review/123e4567-e89b-12d3-a456-426614174000/patch"))
         self.assertEqual(gateway.route("GET","/api/review/123e4567-e89b-12d3-a456-426614174000/source","path=Example.java")[1],
                          "/internal/v1/review/123e4567-e89b-12d3-a456-426614174000/source?path=Example.java")
@@ -58,6 +61,7 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(self.request("/api/review/123e4567-e89b-12d3-a456-426614174000/source?path=Example.java")[0],503)
         self.assertEqual(self.backend_calls[-1][3],"text/plain")
         self.assertEqual(self.request("/api/runs","POST",{})[0],401) # reviewer cannot operate NGWI
+        self.assertEqual(self.request("/api/bank/layout")[0],401) # reviewer cannot change the synthetic bank
         self.assertEqual(self.request("/api/review/123e4567-e89b-12d3-a456-426614174000/decision","POST",{})[0],403)
         h={"Origin":self.base,"Sec-Fetch-Site":"same-origin","X-CSRF-Token":csrf,"Content-Type":"application/json"}
         self.assertNotEqual(self.request("/api/review/123e4567-e89b-12d3-a456-426614174000/decision","POST",{},h)[0],403)

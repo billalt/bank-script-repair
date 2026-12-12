@@ -106,12 +106,17 @@ class ApiConfiguration {
         SnapshotKafkaDelivery snapshotKafkaDelivery(Settings settings, ObjectProvider<RedisSnapshotSampler> redis,
                 @Value("${failure.release-catalog:}") String releases,
                 @Value("${ngwi.runtime.evidence.failure-classification:false}") boolean enabled,
-                @Value("${ngwi.runtime.evidence.run-timeline:false}") boolean timeline) {
+                @Value("${ngwi.runtime.evidence.run-timeline:false}") boolean timeline,
+                @Value("${ngwi.runtime.evidence.redis.warmup:false}") boolean warmup) {
             var evidence = settings.runtime().evidence();
             if (evidence.kafka() == null || evidence.sampler() != Sampler.REDIS) {
                 throw new IllegalArgumentException("Kafka snapshot delivery requires Kafka settings and Redis sampling");
             }
-            return new SnapshotKafkaDelivery(evidence.kafka(), redis.getObject(), evidence.policy().trustedSelectors(),
+            var sampler = redis.getObject();
+            if (warmup && !sampler.warmup()) {
+                throw new IllegalStateException("Redis evidence sampler did not become ready during bounded startup warm-up");
+            }
+            return new SnapshotKafkaDelivery(evidence.kafka(), sampler, evidence.policy().trustedSelectors(),
                     enabled ? ReleaseEvidence.load(releases) : null, timeline);
         }
 

@@ -42,6 +42,7 @@ LOGIN = SCRIPT + "/src/main/java/local/bankscriptrepair/mockbank/v1/MockBankV1Lo
 SOURCE_INPUTS = ("pom.xml", ".mvn", SCRIPT, "bank-scripts/bank-script-api", "hintsdk")
 INVENTORY = (
     LOGIN,
+    SCRIPT + "/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1LoginIT.java",
     SCRIPT + "/src/main/java/local/bankscriptrepair/mockbank/v1/MockBankV1Script.java",
     "bank-scripts/bank-script-api/src/main/java/local/bankscriptrepair/bankscript/api/BankScriptConfig.java",
 )
@@ -121,7 +122,6 @@ class DemoStack(Stack):
         super().__init__(state, project, isolated=True)
         self.classified_smoke = True
         self.run_evidence_smoke = True
-        self.trusted_selectors += ",validationLogin"
         self.configured = config
         self.workflow = {}
         self.release = self.state / "release-evidence"
@@ -371,7 +371,7 @@ def workflow(stack, report, live, cleanup):
                 continue
             number = reference["observation"]["observationNo"]
             raw = http(f"{endpoint}/{number}/html", token=token)
-            if b'<form id="validationLogin"' in raw:
+            if b'<form id="sign-in-form"' in raw:
                 require(not any(secret in raw for secret in (b"demo_user", b"demo_password")),
                         "The evidence contained a synthetic credential")
                 break
@@ -641,9 +641,9 @@ def c16_reporting_demo(stack, investigation_base, operator, images, c15, info, r
             and review["publicationProvenance"]=="SIMULATED" and review["commit"]==published["commit"],
             "C16 report omitted synthetic approval or simulated publication details")
     ai=report_data["aiUsage"]
-    require(ai["dispatches"]>0 and ai["reservedMicrodollars"]>0 and ai["providerProvenance"]=="NOT_RECORDED"
+    require(ai["dispatches"]>0 and ai["reservedMicrodollars"]==0 and ai["providerProvenance"]=="NOT_RECORDED"
             and ai["estimatedInferenceCostUsd"] is None and ai["actualApiChargesUsd"] is None,
-            "C16 report misrepresented fixture model usage or provider charges")
+            "C16 report misrepresented zero-cost fixture usage or provider charges")
     require(timeline["events"] and summaries["items"] and "# Incident report" in markdown
             and "Actual API charges: unavailable" in markdown,
             "C16 JSON, timeline, summary or Markdown export was incomplete")

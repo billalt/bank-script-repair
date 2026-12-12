@@ -2,7 +2,7 @@
 
 from jinja2 import ChoiceLoader, DictLoader
 
-REPLACEMENT_FORM = "validationLogin"
+REPLACEMENT_FORM = "sign-in-form"
 
 
 def selector_layout(environment, destination="v1", multiple=False):

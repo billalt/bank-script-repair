@@ -7,6 +7,8 @@ from decimal import Decimal
 import fcntl
 import hashlib
 import hmac
+import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -19,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tarfile
 import time
 import uuid
 from xml.etree import ElementTree
@@ -26,7 +29,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
-from artifact import atomic, digest, provision_release, publish, revision_path
+from artifact import atomic, digest, provision_release, publish, revision_path, verify
 
 ROOT = Path.cwd()
 LOCAL = ROOT / "infrastructure/local"
@@ -48,7 +51,7 @@ BUILD_GROUPS = {
 BUILD_PROFILES = {"worker-context": "docker-worker", "bank-script": "artifact-bundle"}
 APPS = ("snapshot-service", "ngwi-simulator", "incident-manager")
 SERVICES = ("redis", "postgres", "minio", "kafka")
-HOST_SERVICES = ("bank", "snapshot", "ngwi", "incident", "dashboard")
+HOST_SERVICES = ("bank", "snapshot", "ngwi", "incident", "investigation", "coding", "knowledge", "validation", "publisher", "dashboard")
 DATA_MOUNTS = {
     "redis": ("redis-sampling", "/data"),
     "postgres": ("snapshot-postgres", "/var/lib/postgresql/data"),
@@ -70,7 +73,9 @@ PORTS = {
 SECRETS = ("SNAPSHOT_DB_USER", "SNAPSHOT_DB_PASSWORD", "SNAPSHOT_MINIO_ROOT_USER",
            "SNAPSHOT_MINIO_ROOT_PASSWORD", "SNAPSHOT_S3_ACCESS_KEY", "SNAPSHOT_S3_SECRET_KEY",
            "SNAPSHOT_API_TOKEN", "NGWI_EVIDENCE_ALIAS_KEY", "MOCK_BANK_SESSION_SECRET",
-           "DASHBOARD_OPERATOR_PASSWORD", "DASHBOARD_REVIEWER_PASSWORD", "DASHBOARD_REVIEWER_TOKEN")
+           "DASHBOARD_OPERATOR_PASSWORD", "DASHBOARD_REVIEWER_PASSWORD", "DASHBOARD_REVIEWER_TOKEN",
+           "INVESTIGATION_WORKER_TOKEN", "INVESTIGATION_OPERATOR_TOKEN", "VALIDATION_WORKER_TOKEN",
+           "REVIEW_PUBLISHER_TOKEN")
 OPERATOR_TOKEN = "INCIDENT_INVESTIGATION_OPERATOR_TOKEN"
 LABEL = "local.ngwi.owner"
 SELECTORS = "loginForm,sign-in-form,accountsList,transactionsTable"
@@ -82,8 +87,22 @@ NORMALIZATION_SELECTORS = (
 BUCKET = "ngwi-snapshots"
 KAFKA_TOPICS = ("ngwi.snapshot.observed.v1", "ngwi.snapshot.observed.dlq.v1",
                 "ngwi.snapshot.stored.v1", "ngwi.snapshot.failure-stored.v1",
-                "ngwi.incident.diagnosis-requested.v1", "ngwi.incident.failure.dlq.v1", "ngwi.snapshot.failure-stored.v2")
+                "ngwi.incident.diagnosis-requested.v1", "ngwi.incident.failure.dlq.v1", "ngwi.snapshot.observed.v2",
+                "ngwi.snapshot.failure-stored.v2", "ngwi.snapshot.failure-stored.v3")
 KAFKA_INTERNAL = "127.0.0.1:19092"
+LOCAL_AI_RESERVATION_CAP = 1_120_000
+RELEASE_FAILURE_POLICIES = (
+    {"operation": "LOGIN", "reason": "SELECTOR_MISMATCH", "id": "login.selector-policy",
+     "category": "LAYOUT_CANDIDATE"},
+    {"operation": "GET_TRANSACTIONS", "reason": "SELECTOR_MISMATCH", "id": "transactions.selector-policy",
+     "category": "LAYOUT_CANDIDATE"},
+)
+REPAIR_INVENTORY = (
+    "bank-scripts/mock-bank-v1/src/main/java/local/bankscriptrepair/mockbank/v1/MockBankV1Login.java",
+    "bank-scripts/mock-bank-v1/src/main/java/local/bankscriptrepair/mockbank/v1/MockBankV1Script.java",
+    "bank-scripts/mock-bank-v1/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1LoginIT.java",
+    "bank-scripts/bank-script-api/src/main/java/local/bankscriptrepair/bankscript/api/BankScriptConfig.java",
+)
 
 
 def save(path, value):
@@ -92,6 +111,47 @@ def save(path, value):
 
 def read(path):
     return json.loads(path.read_text())
+
+
+def extract_trusted_archive(archive, destination):
+    """Extract a git archive with equivalent path/link checks on Python 3.11 and 3.12."""
+    root = Path(destination).resolve()
+    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+        members = bundle.getmembers()
+        for member in members:
+            target = (root / member.name).resolve()
+            if (target != root and root not in target.parents) or member.issym() or member.islnk():
+                raise RuntimeError("Pinned source archive contains an unsafe path or link")
+            if not (member.isfile() or member.isdir()):
+                raise RuntimeError("Pinned source archive contains an unsupported entry")
+        bundle.extractall(root, members=members)
+
+
+def parse_ipv4_route(value):
+    """Parse the abbreviated IPv4 network notation emitted by macOS netstat."""
+    address, slash, prefix = value.partition("/")
+    parts = address.split(".")
+    if not 1 <= len(parts) <= 4 or not all(part.isdecimal() and 0 <= int(part) <= 255 for part in parts):
+        return None
+    if slash:
+        if not prefix.isdecimal() or not 0 <= int(prefix) <= 32:
+            return None
+        bits = int(prefix)
+    else:
+        bits = min(32, len(parts) * 8)
+    expanded = ".".join([*parts, *(["0"] * (4 - len(parts)))])
+    return ipaddress.ip_network(f"{expanded}/{bits}", strict=False)
+
+
+def select_local_subnets(used, routes):
+    occupied = [ipaddress.ip_network(value, strict=False) for value in (*used, *routes)]
+    for second in range(240, 256):
+        for third in range(0, 256, 2):
+            pair = (ipaddress.ip_network(f"10.{second}.{third}.0/24"),
+                    ipaddress.ip_network(f"10.{second}.{third + 1}.0/24"))
+            if not any(candidate.overlaps(existing) for candidate in pair for existing in occupied):
+                return tuple(str(candidate) for candidate in pair)
+    raise RuntimeError("No non-overlapping local Docker subnets are available")
 
 
 def fingerprint(paths, extra=""):
@@ -189,10 +249,12 @@ class DockerNetworkPoolExhausted(OSError):
 
 
 class Stack:
-    def __init__(self, state, project, isolated=False):
+    def __init__(self, state, project, isolated=False, requested_mode=None):
         self.state = state
         self.project = project
         self.isolated = isolated
+        self.requested_mode = requested_mode
+        self.execution_mode = requested_mode or "offline"
         self.run_evidence_smoke = isolated and os.environ.get("DEV_RUN_EVIDENCE_SMOKE") == "true"
         self.classified_smoke = isolated and os.environ.get("DEV_CLASSIFIED_SMOKE") == "true"
         self.normalized_failures = isolated or os.environ.get("DEV_NORMALIZED_FAILURES") == "true"
@@ -272,13 +334,29 @@ class Stack:
         self.docker("network", "rm", identifier, private=True)
         return True
 
+    def remove_idle_test_project_network(self, name, owner):
+        result = self.docker("network", "inspect", name, capture=True, check=False, private=True)
+        if result is None:
+            return False
+        network, = json.loads(result)
+        labels = network.get("Labels") or {}
+        identifier = network.get("Id", "")
+        if (network.get("Name") != name or network.get("Driver") != "bridge"
+                or labels.get("com.docker.compose.project") != name.removesuffix("_default")
+                or labels.get("com.docker.compose.network") != "default"
+                or labels.get(LABEL) != owner or network.get("Containers")
+                or not re.fullmatch(r"[a-f0-9]{64}", identifier)):
+            return False
+        self.docker("network", "rm", identifier, private=True)
+        return True
+
     def reclaim_test_networks(self):
         reclaimed = 0
         for state in sorted(self.state.parent.glob("ngwi-test-*")):
             config = state / "environment.json"
-            if (state == self.state or state.is_symlink() or not re.fullmatch(r"ngwi-test-[a-f0-9]{10}", state.name)
-                    or config.is_symlink() or not config.is_file()
-                    or any((state / f"{service}.sock").exists() for service in HOST_SERVICES)):
+            if (state == self.state or state.is_symlink()
+                    or not re.fullmatch(r"ngwi-test-[a-z0-9][a-z0-9-]{0,28}", state.name)
+                    or config.is_symlink() or not config.is_file()):
                 continue
             try:
                 settings = read(config)
@@ -288,11 +366,18 @@ class Stack:
             if (settings.get("project") != state.name or settings.get("checkout") != str(ROOT)
                     or not re.fullmatch(r"[a-f0-9]{32}", owner)):
                 continue
+            # A stale socket pathname is not evidence of a live owner. Query
+            # each owner endpoint read-only and preserve any state with a
+            # responding managed process.
+            candidate = Stack(state, state.name, isolated=True)
+            if any(candidate.owner(service) is not None for service in HOST_SERVICES):
+                continue
             running = self.docker("ps", "-q", "--filter", f"label=com.docker.compose.project={state.name}", capture=True)
-            if not running and self.remove_idle_worker_network(state.name + "-worker", owner):
-                reclaimed += 1
-                if reclaimed == 2:
-                    break
+            if not running:
+                if self.remove_idle_worker_network(state.name + "-worker", owner):
+                    reclaimed += 1
+                if self.remove_idle_test_project_network(state.name + "_default", owner):
+                    reclaimed += 1
         return reclaimed
 
     def setup(self, create=False):
@@ -302,11 +387,20 @@ class Stack:
             self.settings = read(self.config)
             if self.settings["project"] != self.project or self.settings["checkout"] != str(ROOT):
                 raise RuntimeError("State directory belongs to another project or checkout")
+            stored_mode = self.settings.get("execution_mode", "offline")
+            if stored_mode not in ("offline", "live"):
+                raise RuntimeError("Persisted execution mode is invalid")
+            self.execution_mode = self.requested_mode or stored_mode
+            if self.execution_mode != stored_mode and any(self.service_locked(name) for name in HOST_SERVICES):
+                raise RuntimeError("Cannot change AI execution mode while managed services are running; shut down first")
+            if self.execution_mode != stored_mode:
+                self.settings["execution_mode"] = self.execution_mode
+                save(self.config, self.settings)
             if OPERATOR_TOKEN not in self.settings:
                 self.settings[OPERATOR_TOKEN] = secrets.token_hex(32)
                 save(self.config, self.settings)
             changed = False
-            for key in ("DASHBOARD_OPERATOR_PASSWORD", "DASHBOARD_REVIEWER_PASSWORD", "DASHBOARD_REVIEWER_TOKEN"):
+            for key in SECRETS:
                 if key not in self.settings:
                     self.settings[key] = secrets.token_urlsafe(24)
                     changed = True
@@ -347,7 +441,23 @@ class Stack:
                     listener = sockets.enter_context(socket.socket())
                     listener.bind(("127.0.0.1", 0 if self.isolated else next(iter(values), default)))
                     ports[name] = listener.getsockname()[1]
-            self.settings = dict(project=self.project, checkout=str(ROOT), owner=secrets.token_hex(16), ports=ports)
+            network_ids = self.docker("network", "ls", "-q", capture=True).splitlines()
+            used_subnets = []
+            if network_ids:
+                networks = json.loads(self.docker("network", "inspect", *network_ids,
+                                                  capture=True, private=True))
+                used_subnets = [config["Subnet"] for network in networks
+                                for config in (network.get("IPAM", {}).get("Config") or [])
+                                if config.get("Subnet")]
+            route_output = self.cmd(["netstat", "-rn", "-f", "inet"], capture=True, check=False) or ""
+            route_subnets = [route for line in route_output.splitlines()
+                             if line.split() and line.split()[0] != "default"
+                             for route in [parse_ipv4_route(line.split()[0])] if route is not None]
+            compose_subnet, worker_subnet = select_local_subnets(used_subnets, route_subnets)
+            self.execution_mode = self.requested_mode or "offline"
+            self.settings = dict(project=self.project, checkout=str(ROOT), owner=secrets.token_hex(16), ports=ports,
+                                 execution_mode=self.execution_mode, compose_subnet=compose_subnet,
+                                 worker_subnet=worker_subnet)
             for key in SECRETS:
                 self.settings[key] = secrets.token_hex(32)
             self.settings[OPERATOR_TOKEN] = secrets.token_hex(32)
@@ -368,8 +478,11 @@ class Stack:
                         SNAPSHOT_S3_ENDPOINT=self.url("minio"), SNAPSHOT_S3_BUCKET=BUCKET)
         self.ownership()
         labels = {"labels": {LABEL: self.settings["owner"]}}
+        compose_network = {**labels}
+        if self.settings.get("compose_subnet"):
+            compose_network["ipam"] = {"config": [{"subnet": self.settings["compose_subnet"]}]}
         overlay = {"services": dict.fromkeys(SERVICES, labels), "volumes": dict.fromkeys(VOLUMES, labels),
-                   "networks": {"default": labels}}
+                   "networks": {"default": compose_network}}
         if not self.overlay.exists() or read(self.overlay) != overlay:
             save(self.overlay, overlay)
         return True
@@ -482,7 +595,14 @@ class Stack:
             if len(ports) != len(expected) or actual != expected:
                 raise RuntimeError(f"{service} Compose ports differ from persisted loopback bindings")
         self.compose_credentials(services)
-        self.compose("up", "-d", "--wait", "--wait-timeout", "60", *SERVICES, timeout=240, input=b"")
+        try:
+            self.compose("up", "-d", "--wait", "--wait-timeout", "60", *SERVICES, timeout=240, input=b"")
+        except DockerNetworkPoolExhausted:
+            released = self.reclaim_test_networks()
+            if released == 0:
+                raise
+            print(f"Released {released} verified idle networks from prior local test projects", flush=True)
+            self.compose("up", "-d", "--wait", "--wait-timeout", "60", *SERVICES, timeout=240, input=b"")
         self.ownership()
         for service, mapping in PUBLISHED_PORTS.items():
             for inside, outside in mapping.items():
@@ -495,18 +615,20 @@ class Stack:
         wait_for("MinIO", lambda: http(self.url("minio") + "/minio/health/ready") == b"", 45)
         self.compose_credentials()
         if self.ownership() is None:
-            self.docker("network", "create", "--label", f'{LABEL}={self.settings["owner"]}', self.network,
-                        private=True)
+            arguments = ["network", "create", "--label", f'{LABEL}={self.settings["owner"]}']
+            if self.settings.get("worker_subnet"):
+                arguments.extend(("--subnet", self.settings["worker_subnet"]))
+            arguments.append(self.network)
+            self.docker(*arguments, private=True)
         self.prepare_minio()
         self.prepare_kafka()
         self.prepare_incident_database()
 
     def prepare_kafka(self):
         topics = KAFKA_TOPICS
-        if self.classified_smoke:
+        if self.classified_smoke or not self.isolated:
             topics += ("ngwi.snapshot.observed.v2", "ngwi.snapshot.failure-stored.v3")
-        if self.run_evidence_smoke:
-            topics += ("ngwi.run-evidence.observed.v1", "ngwi.run-evidence.stored.v1")
+        topics += ("ngwi.run-evidence.observed.v1", "ngwi.run-evidence.stored.v1")
         for topic in topics:
             self.compose("exec", "-T", "kafka", "/opt/kafka/bin/kafka-topics.sh",
                          "--bootstrap-server", KAFKA_INTERNAL, "--create", "--if-not-exists",
@@ -536,9 +658,29 @@ class Stack:
         return [path]
 
     def classification_environment(self):
-        if not self.classified_smoke:
-            return {}
-        return {"FAILURE_RELEASE_CATALOG": str(self.state / "release-evidence" / "release.tsv")}
+        if self.classified_smoke:
+            return {"FAILURE_RELEASE_CATALOG": str(self.state / "release-evidence" / "release.tsv")}
+        if not self.isolated:
+            return {"FAILURE_RELEASE_CATALOG": str(getattr(self, "manifests", self.state / "release-evidence") / "release.tsv")}
+        return {}
+
+    def prepare_managed_release(self):
+        if self.classified_smoke:
+            return self.prepare_classified_smoke_release()
+        release = self.state / "repair-release"
+        source_commit = self.cmd(["git", "rev-parse", "HEAD"], capture=True)
+        inventory = []
+        for path in REPAIR_INVENTORY:
+            file = ROOT / path
+            if file.is_symlink() or not file.is_file():
+                raise RuntimeError("Pinned repair source inventory is incomplete")
+            inventory.append({"path": path, "sha256": digest(file), "bytes": file.stat().st_size})
+        source = {"repository": "bank-script-repair", "commit": source_commit, "files": inventory}
+        catalog = provision_release(self.revision, release, self.revision.name, RELEASE_FAILURE_POLICIES, source=source,
+                                    repository=ROOT, retain_source=True)
+        self.source_commit = source_commit
+        self.manifests = release
+        return [catalog]
 
     def prepare_classified_smoke_release(self):
         if not self.classified_smoke:
@@ -555,16 +697,52 @@ class Stack:
 
     def incident_environment(self):
         password = hmac.new(self.env["SNAPSHOT_DB_PASSWORD"].encode(), b"ngwi-local-incident-db-v1", "sha256").hexdigest()
+        artifact_revision = getattr(getattr(self, "revision", None), "name", "")
+        settings = getattr(self, "settings", {})
+        configured_manifest = getattr(self, "manifests", self.state / "release-evidence")
+        mode = getattr(self, "execution_mode", "offline")
+        configured_budget = os.environ.get("LOCAL_AI_BUDGET_MICRO")
+        if mode == "live":
+            key = os.environ.get("OPENAI_API_KEY", "")
+            if not key or not key.isascii() or not key.isprintable() or any(char.isspace() for char in key):
+                raise RuntimeError("--live-ai requires a privately supplied valid OPENAI_API_KEY")
+            if configured_budget is None or not configured_budget.isdecimal() or not 1 <= int(configured_budget) <= LOCAL_AI_RESERVATION_CAP:
+                raise RuntimeError(f"--live-ai requires LOCAL_AI_BUDGET_MICRO from 1 to {LOCAL_AI_RESERVATION_CAP}")
+            reservation = int(configured_budget)
+        else:
+            reservation = LOCAL_AI_RESERVATION_CAP
+        if mode == "live" and os.environ.get("AI_INVESTIGATION_MODEL", "gpt-6.2-sol") not in ("gpt-6.2-sol", "gpt-5.4-mini"):
+            raise RuntimeError("Configured live investigation model is not approved")
         return {
             "INCIDENT_DB_USER": "ngwi_incident", "INCIDENT_DB_PASSWORD": password,
             "INCIDENT_DB_URL": f'jdbc:postgresql://127.0.0.1:{self.ports["postgres"]}/incidents',
             "INCIDENT_KAFKA_BOOTSTRAP": f'127.0.0.1:{self.ports["kafka"]}', "INCIDENT_KAFKA_ENABLED": "true",
+            "FAILURE_SOURCE_MANIFESTS": str(configured_manifest),
             "INCIDENT_DIAGNOSIS_ENABLED": "true",
+            "INCIDENT_WORKFLOW_AUTOMATIC": "true",
+            "INCIDENT_INVESTIGATION_ENABLED": "true",
+            "INCIDENT_INVESTIGATION_SYNTHETIC_SCOPE": f"mock-bank:{artifact_revision}",
+            "INCIDENT_INVESTIGATION_BLOBS": str(configured_manifest / "blobs"),
+            "INCIDENT_INVESTIGATION_WORKER_TOKEN": settings.get("INVESTIGATION_WORKER_TOKEN", "x" * 48),
+            "INCIDENT_INVESTIGATION_OPERATOR_TOKEN": settings.get("INVESTIGATION_OPERATOR_TOKEN", "y" * 48),
+            "INCIDENT_INVESTIGATION_DAILY_MICRO": str(reservation),
+            "INCIDENT_INVESTIGATION_REQUESTS_PER_MINUTE": "60",
+            "INCIDENT_AI_OFFLINE_MODE": str(mode == "offline").lower(),
+            "AI_INVESTIGATION_MODEL": os.environ.get("AI_INVESTIGATION_MODEL", "gpt-6.2-sol"),
+            "AI_JAVA_REPAIR_MODEL": os.environ.get("AI_JAVA_REPAIR_MODEL", "gpt-6.2-sol"),
+            "INCIDENT_JAVA_REPAIR_ENABLED": "true",
+            "INCIDENT_VALIDATION_ENABLED": "true",
+            "INCIDENT_VALIDATION_WORKER_TOKEN": settings.get("VALIDATION_WORKER_TOKEN", "z" * 48),
+            "INCIDENT_REVIEW_ENABLED": "true",
+            "INCIDENT_REVIEW_REVIEWERS": "local-reviewer:" + settings.get("DASHBOARD_REVIEWER_TOKEN", "r" * 48),
+            "INCIDENT_REVIEW_PUBLISHER_TOKEN": settings.get("REVIEW_PUBLISHER_TOKEN", "p" * 48),
+            "INCIDENT_KNOWLEDGE_ENABLED": "true",
+            "INCIDENT_KNOWLEDGE_FAKE": str(mode == "offline").lower(),
             "INCIDENT_REPORTING_ENABLED": os.environ.get("INCIDENT_REPORTING_ENABLED", "true"),
             OPERATOR_TOKEN: self.settings[OPERATOR_TOKEN],
             "INCIDENT_KAFKA_NORMALIZED_FAILURES": str(self.normalized_failures).lower(),
-            "INCIDENT_ACTIVATION_FINGERPRINT_POLICY": "3" if self.classified_smoke else "2" if self.normalized_failures else "1",
-            "INCIDENT_KAFKA_CLASSIFIED_FAILURES": str(self.classified_smoke).lower(),
+            "INCIDENT_ACTIVATION_FINGERPRINT_POLICY": "3" if self.classified_smoke or not self.isolated else "2" if self.normalized_failures else "1",
+            "INCIDENT_KAFKA_CLASSIFIED_FAILURES": str(self.classified_smoke or not self.isolated).lower(),
             "INCIDENT_DIAGNOSIS_SNAPSHOT_URL": self.url("snapshot") + "/internal/v1/snapshots",
             "INCIDENT_DIAGNOSIS_READ_TOKEN": self.evidence_read_token(),
             **self.normalization_environment(),
@@ -807,7 +985,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
     def owner(self, name):
         try:
             return self.socket_request(name, "status")
-        except (FileNotFoundError, ConnectionRefusedError):
+        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, TimeoutError, OSError):
             return None
 
     def service_locked(self, name):
@@ -828,7 +1006,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
 
     def stop_service(self, name):
         if not self.service_locked(name):
-            self.check_port(name)
+            if name in self.ports:
+                self.check_port(name)
             return
         spec = self.state / (name + ".launch")
         if not spec.exists():
@@ -845,6 +1024,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             wait_for(f"{name} shutdown", lambda: not self.service_locked(name), 23)
 
     def ready(self, name):
+        if name in ("investigation", "coding", "knowledge", "validation", "publisher"):
+            return True
         if name == "bank":
             return json.loads(http(self.url(name) + "/admin/layout", ca=self.ca))["version"] in ("v1", "v2")
         if name == "snapshot":
@@ -887,6 +1068,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             "DASHBOARD_OPERATOR_PASSWORD": self.settings["DASHBOARD_OPERATOR_PASSWORD"],
             "DASHBOARD_REVIEWER_PASSWORD": self.settings["DASHBOARD_REVIEWER_PASSWORD"],
             "DASHBOARD_EVIDENCE_TOKEN": self.evidence_read_token(),
+            "DASHBOARD_EXECUTION_MODE": self.execution_mode,
+            "DASHBOARD_MANAGED_STATE": str(self.state),
         }
 
     def start(self, name, command, environment, inputs, cwd=ROOT):
@@ -899,10 +1082,12 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             if spec["fingerprint"] == previous["fingerprint"] and poll(
                 lambda: self.owner(name) == previous["identity"] and self.ready(name), 5
             ):
-                print(f"{name} already ready at {self.url(name)}", flush=True)
+                location = self.url(name) if name in self.ports else "managed process"
+                print(f"{name} already ready at {location}", flush=True)
                 return
             self.stop_service(name)
-        self.check_port(name)
+        if name in self.ports:
+            self.check_port(name)
         spec["identity"] = secrets.token_hex(24)
         save(spec_path, spec)
         log = self.state / (name + ".log")
@@ -920,7 +1105,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         except RuntimeError as error:
             process.poll()
             raise RuntimeError(f"{error}. See {log}") from error
-        print(f"{name} ready at {self.url(name)}", flush=True)
+        location = self.url(name) if name in self.ports else "managed process"
+        print(f"{name} ready at {location}", flush=True)
 
     def simulator_config(self):
         values = {
@@ -947,11 +1133,16 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             "ngwi.runtime.evidence.redis.port": self.ports["redis"],
             "ngwi.runtime.evidence.redis.command-timeout": "150ms",
             "ngwi.runtime.evidence.redis.namespace": self.project,
-            "ngwi.runtime.evidence.delivery": "storage",
+            "ngwi.runtime.evidence.delivery": "kafka",
             "ngwi.runtime.evidence.storage.directory": self.state / "spool",
             "ngwi.runtime.evidence.storage.endpoint": self.url("snapshot") + "/internal/v1/snapshots",
             "ngwi.runtime.evidence.storage.token": "${SNAPSHOT_API_TOKEN}",
         }
+        if not self.classified_smoke:
+            values.update({
+                "ngwi.runtime.evidence.kafka.bootstrap-servers": f'127.0.0.1:{self.ports["kafka"]}',
+                "ngwi.runtime.evidence.kafka.receipt-group": self.project,
+            })
         if self.classified_smoke:
             values.update({
                 "ngwi.runtime.evidence.delivery": "kafka",
@@ -959,6 +1150,9 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                 "ngwi.runtime.evidence.kafka.bootstrap-servers": f'127.0.0.1:{self.ports["kafka"]}',
                 "ngwi.runtime.evidence.kafka.receipt-group": self.project,
             })
+        if not self.isolated:
+            values["ngwi.runtime.evidence.failure-classification"] = "true"
+            values["ngwi.runtime.evidence.redis.warmup"] = "true"
         path = self.state / "ngwi.properties"
         data = "".join(f"{key}={value}\n" for key, value in values.items()).encode()
         if not path.exists() or path.read_bytes() != data:
@@ -968,13 +1162,14 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
     def up(self, rebuild=False):
         self.prerequisites()
         self.setup(create=True)
+        self.preflight_mode()
         self.certificates()
         print("Starting Redis, PostgreSQL, MinIO and Kafka", flush=True)
         self.infrastructure()
         self.build(rebuild)
         self.dashboard_build()
         policy_inputs = self.prepare_normalization_policies()
-        release_inputs = self.prepare_classified_smoke_release()
+        release_inputs = self.prepare_classified_smoke_release() if self.isolated else self.prepare_managed_release()
         self.start("bank", [self.venv / "bin/python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
                             "--port", self.ports["bank"], "--ssl-certfile", self.cert / "server.crt",
                             "--ssl-keyfile", self.cert / "server.key", "--no-proxy-headers"],
@@ -988,8 +1183,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                             SNAPSHOT_KAFKA_NORMALIZED_FAILURES=str(self.normalized_failures).lower(),
                             SNAPSHOT_EVIDENCE_READ_TOKEN=self.evidence_read_token(),
                             SNAPSHOT_KAFKA_BOOTSTRAP=f'127.0.0.1:{self.ports["kafka"]}')
-        snapshot_env.update(SNAPSHOT_KAFKA_RUN_EVIDENCE=str(self.run_evidence_smoke).lower(),
-                            SNAPSHOT_KAFKA_CLASSIFIED_FAILURES=str(self.classified_smoke).lower(),
+        snapshot_env.update(SNAPSHOT_KAFKA_RUN_EVIDENCE="true",
+                            SNAPSHOT_KAFKA_CLASSIFIED_FAILURES=str(self.classified_smoke or not self.isolated).lower(),
                             **self.normalization_environment(), **self.classification_environment())
         self.start("snapshot", ["java", "-jar", self.app_jars["snapshot-service"],
                                 f'--server.port={self.ports["snapshot"]}'],
@@ -1000,14 +1195,157 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                    {"NGWI_BANK_USERNAME": "demo_user", "NGWI_BANK_PASSWORD": "demo_password",
                     "NGWI_EVIDENCE_ALIAS_KEY": self.env["NGWI_EVIDENCE_ALIAS_KEY"],
                     "SNAPSHOT_API_TOKEN": self.env["SNAPSHOT_API_TOKEN"],
-                    "NGWI_EVIDENCE_RUN_TIMELINE": str(self.run_evidence_smoke).lower(),
+                    "NGWI_EVIDENCE_RUN_TIMELINE": "true",
                     **self.classification_environment()},
                    [self.app_jars["ngwi-simulator"], config, WORKER / "seccomp.json", *release_inputs])
         self.start("incident", ["java", "-jar", self.app_jars["incident-manager"],
                                 f'--server.port={self.ports["incident"]}'],
                    self.incident_environment(), [self.app_jars["incident-manager"], *policy_inputs, *release_inputs])
+        if not self.isolated:
+            self.activate_managed_script()
+            bank_image, java_image = self.validation_images()
+            publisher_remote = self.publisher_remote()
+            manifest = self.manifests
+            base_environment = {
+            "AI_EXECUTION_MODE": self.execution_mode,
+            "INCIDENT_INVESTIGATION_URL": self.url("incident"),
+            "INCIDENT_INVESTIGATION_WORKER_TOKEN": self.settings["INVESTIGATION_WORKER_TOKEN"],
+            "INCIDENT_KNOWLEDGE_PROVIDER": "fake" if self.execution_mode == "offline" else "disabled",
+            "PYTHONPATH": str(LOCAL),
+            }
+            if self.execution_mode == "live":
+                base_environment.update(AI_INVESTIGATION_OPENAI_ENABLED="true", OPENAI_API_KEY=os.environ["OPENAI_API_KEY"])
+                embedding_dir = os.environ.get("INCIDENT_EMBEDDING_DIR")
+                if embedding_dir:
+                    path = Path(embedding_dir).expanduser().resolve(strict=True)
+                    if not path.is_dir() or not (path / "config.json").is_file():
+                        raise RuntimeError("Configured local embedding model is not prepared")
+                    base_environment.update(INCIDENT_KNOWLEDGE_PROVIDER="local", INCIDENT_EMBEDDING_DIR=str(path))
+            ai_inputs = [ROOT / "ai-platform/pyproject.toml", ROOT / "ai-platform/uv.lock",
+                     *sorted((ROOT / "ai-platform/src/repair_worker").glob("*.py")), LOCAL / "demo_models.py"]
+            python = ROOT / "ai-platform/.venv/bin/python"
+            common = [python, "-B", "-m"]
+            self.start("investigation", common + ["repair_worker.investigation"], base_environment, ai_inputs)
+            coding_environment = {**base_environment}
+            self.start("coding", common + ["repair_worker.java_repair"], coding_environment,
+                       ai_inputs + [ROOT / "ai-platform/src/repair_worker/java_repair.py"])
+            if base_environment["INCIDENT_KNOWLEDGE_PROVIDER"] in ("fake", "local"):
+                self.start("knowledge", common + ["repair_worker.knowledge", "worker"], base_environment, ai_inputs)
+            validation_command = [python, "-B", ROOT / "infrastructure/validation/worker.py", "--repo", ROOT, "--manifests", manifest,
+                              "--repository", "bank-script-repair", "--port", self.ports["incident"],
+                              "--bank-image", bank_image, "--java-image", java_image]
+            self.start("validation", validation_command,
+                   {"INCIDENT_VALIDATION_WORKER_TOKEN": self.settings["VALIDATION_WORKER_TOKEN"]},
+                   [ROOT / "infrastructure/validation/worker.py", *sorted((ROOT / "infrastructure/validation").glob("*.py")),
+                    *release_inputs])
+            publisher_command = [ROOT / "ai-platform/.venv/bin/python", "-B", ROOT / "infrastructure/review/publisher.py", "--repo", ROOT,
+                             "--manifests", manifest, "--repository", "bank-script-repair", "--port",
+                             self.ports["incident"], "--local-remote", publisher_remote, "--fake-pr-store",
+                             self.state / "fake-pulls.json"]
+            self.start("publisher", publisher_command,
+                   {"INCIDENT_REVIEW_PUBLISHER_TOKEN": self.settings["REVIEW_PUBLISHER_TOKEN"]},
+                       [ROOT / "infrastructure/review/publisher.py", ROOT / "infrastructure/review/review.py", *release_inputs])
         self.start("dashboard", [sys.executable, "-B", ROOT / "dashboard/gateway.py"],
                    self.dashboard_environment(), [ROOT / "dashboard/gateway.py", *sorted((ROOT / "dashboard/dist").rglob("*"))])
+        print(f"Execution mode: {self.execution_mode} (Git publication simulated)", flush=True)
+
+    def preflight_mode(self):
+        if self.execution_mode not in ("offline", "live"):
+            raise RuntimeError("Unknown execution mode")
+        if self.execution_mode == "live":
+            key = os.environ.get("OPENAI_API_KEY", "")
+            budget = os.environ.get("LOCAL_AI_BUDGET_MICRO", "")
+            if not key or not key.isascii() or not key.isprintable() or any(char.isspace() for char in key):
+                raise RuntimeError("--live-ai requires a privately supplied valid OPENAI_API_KEY")
+            if not budget.isdecimal() or not 1 <= int(budget) <= LOCAL_AI_RESERVATION_CAP:
+                raise RuntimeError(f"--live-ai requires LOCAL_AI_BUDGET_MICRO from 1 to {LOCAL_AI_RESERVATION_CAP}")
+            models = (os.environ.get("AI_INVESTIGATION_MODEL", "gpt-6.2-sol"),
+                      os.environ.get("AI_JAVA_REPAIR_MODEL", "gpt-6.2-sol"))
+            rates = {"gpt-6.2-sol": 56000, "gpt-5.4-mini": 24000}
+            if any(model not in rates for model in models):
+                raise RuntimeError("Configured live model is not approved")
+            if int(budget) < max(rates[model] for model in models):
+                raise RuntimeError("LOCAL_AI_BUDGET_MICRO is below the configured model's minimum reservation")
+            print(f"Live OpenAI mode selected; durable reservation cap: {os.environ['LOCAL_AI_BUDGET_MICRO']} microdollars",
+                  flush=True)
+
+    def incident_db(self, query):
+        return self.compose("exec", "-T", "postgres", "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
+                            "-U", self.env["SNAPSHOT_DB_USER"], "-d", "incidents", "-c", query,
+                            capture=True, timeout=15)
+
+    def activate_managed_script(self):
+        scripts = json.loads(http(self.url("ngwi") + "/api/v1/scripts"))
+        matches = [script for script in scripts if script.get("bankId") == "mock-bank"
+                   and script.get("scriptVersion") == "v1" and script.get("isDefault")]
+        if len(matches) != 1:
+            raise RuntimeError("Expected exactly one registered synthetic Mock Bank V1 artifact")
+        script, = matches
+        bank, version = script["bankId"], script["scriptVersion"]
+        revision, artifact = script["artifactRevision"], script["artifactDigest"]
+        if revision != self.revision.name or artifact != verify(self.revision):
+            raise RuntimeError("Effective synthetic script identity differs from the verified artifact")
+        row = self.incident_db("SELECT state||'|'||epoch||'|'||coalesce(pending_change::text,'')||'|'||"
+                               "coalesce((SELECT artifact_digest||'|'||artifact_revision FROM script_activation a "
+                               "WHERE a.bank_id=r.bank_id AND a.script_version=r.script_version AND a.epoch=r.epoch),'') "
+                               "FROM script_registration r WHERE bank_id='mock-bank' AND script_version='v1'")
+        if row:
+            fields = row.split("|")
+            if fields[0] == "ACTIVE" and len(fields) == 5 and fields[3] == artifact and fields[4] == revision:
+                print("Synthetic mock-bank/v1 activation already matches; no new epoch", flush=True)
+                return
+            if fields[0] == "TRANSITIONING":
+                raise RuntimeError("Synthetic script activation is incomplete; resolve the pending ledger transition manually")
+            if fields[0] == "ACTIVE" or int(fields[1]) != 0:
+                raise RuntimeError("Synthetic artifact differs from its activation ledger; explicit artifact change handling is required")
+        change = str(uuid.uuid4())
+        activation = ["java", "-jar", self.app_jars["incident-manager"], "activation"]
+        env = self.incident_environment()
+        for feature in ("INVESTIGATION", "JAVA_REPAIR", "VALIDATION", "REVIEW", "KNOWLEDGE"):
+            env[f"INCIDENT_{feature}_ENABLED"] = "false"
+        env["INCIDENT_WORKFLOW_AUTOMATIC"] = "false"
+        self.cmd(activation + ["begin", bank, version, "0", change, revision, artifact], env=env, timeout=30)
+        self.cmd(activation + ["confirm", bank, version, change, revision, artifact], env=env, timeout=30)
+        print("Activated verified synthetic mock-bank/v1 artifact", flush=True)
+
+    def validation_images(self):
+        from pathlib import Path as _Path
+        sys.path.insert(0, str(ROOT / "infrastructure/validation"))
+        try:
+            from worker import POMS, TREE
+        finally:
+            sys.path.pop(0)
+        groups = read(self.cache_path)["groups"]
+        base = f"ngwi-local-worker-base:{self.project}-{groups['worker-context']['output'][:24]}"
+        bank_tag, java_tag = f"c12-bank:{self.project}", f"c12-java:{self.project}"
+        archive = subprocess.run(["git", "-C", str(ROOT), "archive", self.source_commit, "--",
+                                  "mock-bank/app", "mock-bank/pyproject.toml", "mock-bank/uv.lock"],
+                                 capture_output=True, timeout=30, check=True).stdout
+        with tempfile.TemporaryDirectory(prefix="managed-bank-image-", dir=self.state) as folder:
+            context = Path(folder)
+            extract_trusted_archive(archive, context)
+            for relative in ("mock-bank/app/main.py", "mock-bank/app/validation_layout.py",
+                             "infrastructure/validation/bank.py"):
+                target = context / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((ROOT / relative).read_bytes())
+            self.docker("build", "-f", ROOT / "infrastructure/validation/MockBank.Dockerfile", "-t", bank_tag,
+                        context, timeout=300)
+        archive = subprocess.run(["git", "-C", str(ROOT), "archive", self.source_commit, "--", *POMS, *TREE,
+                                  "infrastructure/validation/Java.Dockerfile"],
+                                 capture_output=True, timeout=30, check=True).stdout
+        self.docker("build", "-f", "infrastructure/validation/Java.Dockerfile", "--build-arg", f"WORKER_IMAGE={base}",
+                    "-t", java_tag, "-", input=archive, timeout=400)
+        return bank_tag, java_tag
+
+    def publisher_remote(self):
+        remote = self.state / "publisher-remote.git"
+        if not remote.exists():
+            self.cmd(["git", "clone", "--bare", "--no-local", ROOT, remote], timeout=60)
+        result = self.cmd(["git", "-C", remote, "rev-parse", "refs/heads/main"], capture=True)
+        if result != self.source_commit:
+            raise RuntimeError("Local simulated publisher main differs from the pinned source revision")
+        return remote
 
     def down(self):
         if self.setup():
@@ -1028,13 +1366,16 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             print("Local environment has not been provisioned")
             return
         print(self.compose("ps", "-a", *SERVICES, capture=True), flush=True)
+        if self.setup():
+            print(f"Execution mode: {self.execution_mode}", flush=True)
         for name in HOST_SERVICES:
             owned = self.service_locked(name)
             try:
                 ready = owned and self.owner(name) == read(self.state / (name + ".launch"))["identity"] and self.ready(name)
             except (OSError, HTTPError):
                 ready = False
-            print(f"{name}: " + (f"ready at {self.url(name)}" if ready else ("unready" if owned else "stopped")))
+            location = self.url(name) if name in self.ports else "managed process"
+            print(f"{name}: " + (f"ready at {location}" if ready else ("unready" if owned else "stopped")))
 
     def logs(self, service):
         if service in SERVICES:
@@ -1055,6 +1396,13 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                         settings = read(self.config)
                         for key in (*SECRETS, OPERATOR_TOKEN):
                             output = output.replace(settings[key], "[redacted]")
+                        launch = self.state / (name + ".launch")
+                        if launch.is_file():
+                            for secret in read(launch).get("environment", {}).values():
+                                if isinstance(secret, str) and len(secret) >= 12:
+                                    output = output.replace(secret, "[redacted]")
+                    if os.environ.get("OPENAI_API_KEY"):
+                        output = output.replace(os.environ["OPENAI_API_KEY"], "[redacted]")
                     print("\n".join(output.replace("demo_password", "[redacted]").splitlines()[-100:]))
 
     def activate_synthetic_script(self, installed):
@@ -1350,9 +1698,11 @@ def main():
     parser.add_argument("command", choices=("up", "down", "restart", "status", "logs", "test"))
     parser.add_argument("service", choices=("setup", *SERVICES, *HOST_SERVICES), nargs="?")
     parser.add_argument("--rebuild", action="store_true")
+    parser.add_argument("--live-ai", action="store_true", help="Explicitly enable bounded OpenAI worker execution")
     args = parser.parse_args()
-    if args.service and args.command != "logs" or args.rebuild and args.command != "up":
-        parser.error("A service is valid for logs and --rebuild is valid for up")
+    if (args.service and args.command != "logs" or args.rebuild and args.command != "up"
+            or args.live_ai and args.command != "up"):
+        parser.error("A service is valid for logs; --rebuild and --live-ai are valid only for up")
     os.umask(0o077)
     base = Path(os.environ.get("DEV_STATE_DIR", ROOT / ".local/dev")).resolve()
     local_state = (ROOT / ".local").resolve()
@@ -1363,7 +1713,7 @@ def main():
     if testing:
         project = "ngwi-test-" + secrets.token_hex(5)
         base = base.parent / project
-    stack = Stack(base, project, testing)
+    stack = Stack(base, project, testing, "live" if args.live_ai else None)
     # Maven's target directories are shared between profiles in one checkout.
     lock_dir = ROOT / ".local"
     lock_dir.mkdir(mode=0o700, exist_ok=True)

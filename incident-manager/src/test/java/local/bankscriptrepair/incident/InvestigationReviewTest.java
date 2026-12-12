@@ -48,6 +48,8 @@ class InvestigationReviewTest {
     @Test void reservesTheSolCacheWriteCeiling() {
         assertEquals(24_000, reservationMicro("gpt-5.4-mini"));
         assertEquals(56_000, reservationMicro("gpt-6.2-sol"));
+        assertEquals(0, reservationMicro("gpt-6.2-sol", true));
+        assertEquals(56_000, reservationMicro("gpt-6.2-sol", false));
     }
 
     private static Diagnostic rejected(List<Turn> history, Disposition disposition, int step) {

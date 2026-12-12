@@ -74,3 +74,15 @@ class WorkerTest(unittest.TestCase):
                 tx[0]["amount"] += 1
             with self.assertRaisesRegex(Invalid, category):
                 check_records((0, candidate_value), expected)
+
+    def test_selector_oracle_matches_the_real_mock_bank_v2_login_form(self):
+        from fixtures import LOGIN_EDIT
+        layout = (ROOT / "mock-bank/app/validation_layout.py").read_text()
+        template = (ROOT / "mock-bank/app/templates/v2/login.html").read_text()
+        self.assertIn('REPLACEMENT_FORM = "sign-in-form"', layout)
+        self.assertIn('<form id="sign-in-form"', template)
+        self.assertIn(", #sign-in-form", LOGIN_EDIT[1])
+
+    def test_nonroot_validation_image_makes_private_context_code_readable(self):
+        dockerfile = (ROOT / "infrastructure/validation/MockBank.Dockerfile").read_text()
+        self.assertLess(dockerfile.index("RUN chmod -R a+rX /bank"), dockerfile.index("USER 65534:65534"))

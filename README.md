@@ -322,6 +322,22 @@ The developer workflow targets ARM64 Docker Desktop. Each project builds its ini
 
 For full regression coverage, enable the storage tests and worker-to-storage case using the [snapshot service test guide](snapshot-service/README.md#focused-acceptance) and supply the [Redis acceptance settings](infrastructure/README.md#redis-sampling) to Maven.
 
+## Interactive local workflow
+
+`./run.sh up` starts the complete local stack and returns once its services and durable workers are ready. It enables Kafka-backed ordered evidence, activates only the verified synthetic `mock-bank/v1` artifact idempotently, and continuously runs the existing investigation, Java repair, C12 validation, C15 knowledge reconciliation, and simulated C13 publisher workers. Startup does not run the script, change Mock Bank layout, execute the automated demo, approve a candidate, or activate a repair.
+
+The default is deterministic **offline** mode with zero paid LLM or embedding calls and no durable inference reservations for fake dispatches. The dashboard operator can run the registered script against V1, switch the synthetic layout to V2, and run it again. Persisted failure evidence then flows through incident creation and the workers until a validated candidate appears for an explicit reviewer decision. The offline model fixture supports the documented login-selector scenario, including the verified form children, and reports bounded unsupported outcomes for other conditions instead of fabricating patches.
+
+```sh
+./run.sh up
+./run.sh dashboard credentials
+./run.sh status
+./run.sh logs knowledge
+./run.sh down
+```
+
+Open the dashboard URL printed by startup (default `http://127.0.0.1:18084`). For a paid, explicit OpenAI mode, privately configure `OPENAI_API_KEY` and a bounded `LOCAL_AI_BUDGET_MICRO`, then run `LOCAL_AI_BUDGET_MICRO=1120000 ./run.sh up --live-ai`. Live mode preserves the existing provider, default GPT-6.2 Sol low-reasoning configuration, and durable spend controls; it never falls back to fake mode. Git publication remains local and simulated in both modes. See the [interactive runbook](docs/local-interactive-runbook.md) for layout switching, review, operation and limitations.
+
 ## Component 8 · Kafka delivery
 
 NGWI supports opt-in Kafka delivery with a bounded, failure-first disk spool. Snapshot Service advances input offsets after durable storage or an acknowledged dead-letter event. Its transactional outbox publishes stored receipts and metadata-only failure events. NGWI uses matching storage receipts to finalize Redis cooldowns. The operator redrive command replays validated observations whose original records remain in Kafka retention. [Kafka setup and operations](snapshot-service/README.md#kafka-intake-and-outbox)

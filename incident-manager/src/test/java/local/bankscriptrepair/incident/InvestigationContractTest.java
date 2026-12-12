@@ -10,6 +10,15 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.springframework.web.server.ResponseStatusException;
 
 class InvestigationContractTest {
+    @Test void acceptsTheOfflineFixtureUnsupportedDiagnosticAsAProviderFailure() {
+        var decision = assertDoesNotThrow(() -> FailureEvent.JSON.readValue("""
+                {"ticket":"00000000-0000-0000-0000-000000000001","outcome":"PROVIDER_FAILED",
+                 "action":null,"inputUsed":0,"outputUsed":0,"diagnostic":"OFFLINE_SCENARIO_UNSUPPORTED"}
+                """, Decision.class));
+        assertEquals(ModelOutcome.PROVIDER_FAILED, decision.outcome());
+        assertEquals(Diagnostic.OFFLINE_SCENARIO_UNSUPPORTED, decision.diagnostic());
+    }
+
     @Test void rejectsPathsUrlsUnknownFieldsAndCredentialLiterals() {
         for (var args : List.of("""
                 {"file":"../../Bank.java","first":1,"last":1}

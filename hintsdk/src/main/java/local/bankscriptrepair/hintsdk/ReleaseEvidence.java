@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.HexFormat;
 import java.util.Map;
 
@@ -81,9 +82,22 @@ public final class ReleaseEvidence {
     }
 
     public FailureContext classify(String digest, BankOperation operation, FailureReason reason, String step) {
-        if (step == null) return null;
+        if (step == null || step.equals(policyStep(operation, reason))) {
+            List<FailureContext> matches = steps.entrySet().stream()
+                    .filter(entry -> entry.getKey().digest().equals(digest))
+                    .map(Map.Entry::getValue)
+                    .filter(context -> context.operation() == operation && context.reason() == reason).toList();
+            var categories = matches.stream().map(FailureContext::category).distinct().toList();
+            if (categories.size() != 1) return null;
+            return new FailureContext(operation, reason, policyStep(operation, reason), categories.getFirst());
+        }
         var context = steps.get(new Step(digest, step));
         return context != null && context.operation() == operation && context.reason() == reason ? context : null;
+    }
+
+    private static String policyStep(BankOperation operation, FailureReason reason) {
+        return "policy." + operation.name().toLowerCase().replace('_', '-') + "."
+                + reason.name().toLowerCase().replace('_', '-');
     }
 
     public boolean trusts(String digest, FailureContext context) {

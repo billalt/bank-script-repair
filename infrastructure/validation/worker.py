@@ -312,7 +312,7 @@ def validate(candidate, profile, options, progress=None):
                                  "-Dtest=MockBankV1MainTest,MockBankV1TransactionsExtractorTest,MockBankV1AccountsExtractorTest",
                                  "-Dsurefire.failIfNoSpecifiedTests=false",
                                  "-Dit.test=MockBankV1LoginIT#extractsAllTenTransactionsFromBothAccountsInPageOrder"
-                                 "+invalidCredentialsReportAuthenticationFailureWithoutSecrets+v2ReportsMissingV1LoginForm",
+                                 "+invalidCredentialsReportAuthenticationFailureWithoutSecrets+v2SupportsVerifiedReplacementLoginForm",
                                  "-Dfailsafe.failIfNoSpecifiedTests=false", "verify"):
                 raise Invalid("TESTS_FAILED")
             passed_stage()

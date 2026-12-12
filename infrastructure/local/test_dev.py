@@ -1,9 +1,11 @@
 """Focused tests for local automation that need neither Docker nor Maven."""
 import hashlib
+import io
 import json
 from pathlib import Path
 import socket
 import tempfile
+import tarfile
 import unittest
 from zipfile import ZipFile
 from unittest.mock import Mock, patch
@@ -112,6 +114,67 @@ class ArtifactTest(unittest.TestCase):
 
 
 class LifecycleTest(unittest.TestCase):
+    def test_pinned_archive_extraction_is_safe_and_python_311_compatible(self):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as bundle:
+            member = tarfile.TarInfo("mock-bank/app/main.py")
+            payload = b"synthetic"
+            member.size = len(payload)
+            bundle.addfile(member, io.BytesIO(payload))
+        with tempfile.TemporaryDirectory() as temp:
+            dev.extract_trusted_archive(archive.getvalue(), temp)
+            self.assertEqual(b"synthetic", (Path(temp) / "mock-bank/app/main.py").read_bytes())
+
+        unsafe = io.BytesIO()
+        with tarfile.open(fileobj=unsafe, mode="w") as bundle:
+            member = tarfile.TarInfo("../escape")
+            payload = b"unsafe"
+            member.size = len(payload)
+            bundle.addfile(member, io.BytesIO(payload))
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(RuntimeError, "unsafe path"):
+                dev.extract_trusted_archive(unsafe.getvalue(), temp)
+
+    def test_normal_managed_runtime_uses_kafka_ordered_evidence_and_worker_features(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stack = Stack(Path(temp), "ngwi-dev-test")
+            stack.ports = {name: default for name, (default, _) in dev.PORTS.items()}
+            stack.socket = "/fixture/docker.sock"
+            stack.image_id = "sha256:" + "a" * 64
+            stack.settings = {key: "t" * 48 for key in dev.SECRETS}
+            stack.settings[dev.OPERATOR_TOKEN] = "o" * 64
+            stack.env = {"SNAPSHOT_DB_PASSWORD": "db", "SNAPSHOT_API_TOKEN": "snapshot"}
+            stack.revision = Path(temp) / ("a" * 64)
+            stack.manifests = Path(temp) / "release"
+            stack.simulator_config()
+            config = (Path(temp) / "ngwi.properties").read_text()
+            self.assertIn("ngwi.runtime.evidence.delivery=kafka", config)
+            self.assertIn("ngwi.runtime.evidence.kafka.bootstrap-servers=", config)
+            self.assertIn("ngwi.runtime.evidence.redis.warmup=true", config)
+            env = stack.incident_environment()
+            for feature in ("INCIDENT_INVESTIGATION_ENABLED", "INCIDENT_JAVA_REPAIR_ENABLED",
+                            "INCIDENT_VALIDATION_ENABLED", "INCIDENT_REVIEW_ENABLED", "INCIDENT_KNOWLEDGE_ENABLED",
+                            "INCIDENT_WORKFLOW_AUTOMATIC"):
+                self.assertEqual("true", env[feature])
+
+    def test_managed_repair_inventory_includes_the_related_login_integration_test(self):
+        path = "bank-scripts/mock-bank-v1/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1LoginIT.java"
+        self.assertIn(path, dev.REPAIR_INVENTORY)
+        self.assertTrue((dev.ROOT / path).is_file())
+
+    def test_live_mode_budget_preflight_is_bounded_without_provider_calls(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stack = Stack(Path(temp), "ngwi-dev-test", requested_mode="live")
+            with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test-not-real", "LOCAL_AI_BUDGET_MICRO": "56000",
+                                           "AI_INVESTIGATION_MODEL": "gpt-6.2-sol", "AI_JAVA_REPAIR_MODEL": "gpt-6.2-sol"}, clear=True):
+                stack.preflight_mode()
+            with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test-not-real", "LOCAL_AI_BUDGET_MICRO": "55999"}, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "minimum reservation"):
+                    stack.preflight_mode()
+            with patch.dict("os.environ", {}, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "OPENAI_API_KEY"):
+                    stack.preflight_mode()
+
     def test_upgrades_existing_local_state_with_private_operator_token(self):
         with tempfile.TemporaryDirectory() as temp:
             state=Path(temp); stack=Stack(state,"ngwi-dev-test")
@@ -414,9 +477,11 @@ class RestartTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
             stack = Stack(state, "ngwi-dev-test")
-            stack.ports = {"bank": 18081, "snapshot": 18082, "ngwi": 18080, "redis": 16380, "kafka": 19092,
-                           "incident": 18083, "postgres": 15433}
+            stack.isolated = True
+            stack.ports = {name: default for name, (default, _) in dev.PORTS.items()}
             stack.env = {key: "fixture" for key in dev.SECRETS}
+            stack.settings = {key: "r" * 48 for key in dev.SECRETS}
+            stack.settings[dev.OPERATOR_TOKEN] = "o" * 64
             stack.image_id = "sha256:" + "2" * 64
             stack.socket = "/fixture/docker.sock"
             stack.venv = state / "venv"
@@ -434,6 +499,7 @@ class RestartTest(unittest.TestCase):
                 return Mock()
 
             stack.prerequisites = stack.setup = stack.certificates = stack.infrastructure = stack.build = Mock()
+            stack.dashboard_build = Mock()
             stack.check_port = Mock()
             stack.ready = Mock(return_value=True)
             stack.service_locked = Mock(side_effect=lambda name: name in active)
@@ -466,6 +532,12 @@ class RestartTest(unittest.TestCase):
 
 
 class SmokeNetworkTest(unittest.TestCase):
+    def test_local_subnet_selection_skips_existing_networks_and_host_routes(self):
+        self.assertEqual(("10.240.2.0/24", "10.240.3.0/24"),
+                         dev.select_local_subnets(["10.240.0.0/24"], ["10.240.1.0/24"]))
+        self.assertEqual("10.0.0.0/24", str(dev.parse_ipv4_route("10/24")))
+        self.assertIsNone(dev.parse_ipv4_route("default"))
+
     def test_reclaims_only_owned_idle_worker_bridges_by_id(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -474,7 +546,7 @@ class SmokeNetworkTest(unittest.TestCase):
             projects = ["ngwi-dev", *(f"ngwi-test-{number:010x}" for number in range(1, 6))]
             for project in projects:
                 state = root / project
-                state.mkdir()
+                state.mkdir(mode=0o700)
                 dev.save(state / "environment.json",
                          {"checkout": str(dev.ROOT), "owner": owner, "project": project})
 
@@ -493,6 +565,73 @@ class SmokeNetworkTest(unittest.TestCase):
             self.assertEqual(2, stack.reclaim_test_networks())
             removals = [call.args for call in stack.docker.call_args_list if call.args[:2] == ("network", "rm")]
             self.assertEqual([("network", "rm", "4" * 64), ("network", "rm", "5" * 64)], removals)
+
+    def test_reclaims_only_verified_idle_test_compose_networks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project = "ngwi-test-gate2-a1b2c3"
+            stack = Stack(root / "ngwi-current", "ngwi-current", isolated=True)
+            state = root / project
+            state.mkdir(mode=0o700)
+            owner = "b" * 32
+            dev.save(state / "environment.json", {"checkout": str(dev.ROOT), "owner": owner, "project": project})
+
+            def docker(*args, **options):
+                if args[0] == "ps": return ""
+                if args[1:3] == ("inspect", project + "-worker"): return None
+                if args[1:3] == ("inspect", project + "_default"):
+                    return json.dumps([{"Name": project + "_default", "Id": "c" * 64, "Driver": "bridge",
+                                        "Labels": {"com.docker.compose.project": project,
+                                                    "com.docker.compose.network": "default", dev.LABEL: owner},
+                                        "Containers": {}}])
+                return None
+
+            stack.docker = Mock(side_effect=docker)
+            self.assertEqual(1, stack.reclaim_test_networks())
+            removals = [call.args for call in stack.docker.call_args_list if call.args[:2] == ("network", "rm")]
+            self.assertEqual([("network", "rm", "c" * 64)], removals)
+
+    def test_stale_owner_socket_path_does_not_block_verified_idle_network_cleanup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project = "ngwi-test-aaaaaaaaaa"
+            stack = Stack(root / "ngwi-current", "ngwi-current", isolated=True)
+            state = root / project
+            state.mkdir(mode=0o700)
+            owner = "b" * 32
+            dev.save(state / "environment.json", {"checkout": str(dev.ROOT), "owner": owner, "project": project})
+            (state / "investigation.sock").touch()
+
+            def docker(*args, **options):
+                if args[0] == "ps": return ""
+                if args[1:3] == ("inspect", project + "-worker"): return None
+                if args[1:3] == ("inspect", project + "_default"):
+                    return json.dumps([{"Name": project + "_default", "Id": "c" * 64, "Driver": "bridge",
+                                        "Labels": {"com.docker.compose.project": project,
+                                                    "com.docker.compose.network": "default", dev.LABEL: owner},
+                                        "Containers": {}}])
+                return None
+
+            stack.docker = Mock(side_effect=docker)
+            with patch.object(Stack, "owner", return_value=None) as owner_query:
+                self.assertEqual(1, stack.reclaim_test_networks())
+            owner_query.assert_any_call("investigation")
+            removals = [call.args for call in stack.docker.call_args_list if call.args[:2] == ("network", "rm")]
+            self.assertEqual([("network", "rm", "c" * 64)], removals)
+
+    def test_live_owner_socket_preserves_test_network(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project = "ngwi-test-aaaaaaaaaa"
+            stack = Stack(root / "ngwi-current", "ngwi-current", isolated=True)
+            state = root / project
+            state.mkdir(mode=0o700)
+            owner = "b" * 32
+            dev.save(state / "environment.json", {"checkout": str(dev.ROOT), "owner": owner, "project": project})
+            stack.docker = Mock(return_value="")
+            with patch.object(Stack, "owner", side_effect=lambda service: "active-owner" if service == "coding" else None):
+                self.assertEqual(0, stack.reclaim_test_networks())
+            stack.docker.assert_not_called()
 
     def test_isolated_shutdown_releases_bridges_without_removing_volumes(self):
         with tempfile.TemporaryDirectory() as temp:

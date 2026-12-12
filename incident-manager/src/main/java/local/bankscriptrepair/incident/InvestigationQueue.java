@@ -28,6 +28,7 @@ class InvestigationQueue {
     private final boolean repairEnabled;
     private final long daily;
     private final int rpm;
+    private final boolean offline;
 
     record Admission(UUID diagnosis, UUID job, int version) {}
     record Status(String state, String reason, JsonNode result, List<Turn> turns, String diagnostic) {}
@@ -43,7 +44,8 @@ class InvestigationQueue {
                        @Value("${incident.java-repair.model:gpt-6.2-sol}") String repairModel,
                        @Value("${incident.java-repair.enabled:false}") boolean repairEnabled,
                        @Value("${incident.investigation.daily-micro:0}") long daily,
-                       @Value("${incident.investigation.requests-per-minute:8}") int rpm) {
+                       @Value("${incident.investigation.requests-per-minute:8}") int rpm,
+                       @Value("${incident.investigation.offline:false}") boolean offline) {
         require(List.of("gpt-5.4-mini", "gpt-6.2-sol").contains(model) && daily >= 0 && rpm >= 1 && rpm <= 60);
         this.jdbc = jdbc;
         this.ledger = ledger;
@@ -54,6 +56,7 @@ class InvestigationQueue {
         this.repairEnabled = repairEnabled;
         this.daily = daily;
         this.rpm = rpm;
+        this.offline = offline;
     }
 
     @Transactional
@@ -169,7 +172,7 @@ class InvestigationQueue {
         var correction = correction(id, step - 1);
         if (correction != null && correction.remainingAttempts() == 0) throw limited();
         lockQuota();
-        int cost = reservationMicro(job.model());
+        int cost = reservationMicro(job.model(), offline);
         boolean allowed = jdbc.sql("""
                 SELECT coalesce(sum(cost_micro),0)+:cost<=:daily
                   AND count(*) FILTER(WHERE sent_at>clock_timestamp()-interval '1 minute')<:rpm

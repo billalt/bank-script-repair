@@ -7,6 +7,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
@@ -18,6 +19,8 @@ DIST = ROOT / "dist"
 INCIDENT = os.environ.get("DASHBOARD_INCIDENT_URL", "http://127.0.0.1:18083").rstrip("/")
 NGWI = os.environ.get("DASHBOARD_NGWI_URL", "http://127.0.0.1:18080").rstrip("/")
 SNAPSHOT = os.environ.get("DASHBOARD_SNAPSHOT_URL", "http://127.0.0.1:18082").rstrip("/")
+BANK = os.environ.get("DASHBOARD_BANK_URL", "http://127.0.0.1:18081").rstrip("/")
+BANK_CA = os.environ.get("DASHBOARD_BANK_CA")
 OPERATOR = os.environ.get("DASHBOARD_OPERATOR_TOKEN", "")
 REVIEWER = os.environ.get("DASHBOARD_REVIEWER_TOKEN", "")
 EVIDENCE = os.environ.get("DASHBOARD_EVIDENCE_TOKEN", "")
@@ -25,6 +28,31 @@ USERS = {"operator": (os.environ.get("DASHBOARD_OPERATOR_PASSWORD", ""), "operat
          "reviewer": (os.environ.get("DASHBOARD_REVIEWER_PASSWORD", ""), "reviewer")}
 SESSIONS = {}
 MAX_BODY = 65536
+
+def managed_process(name):
+    """Confirm a local owner socket without exposing launch credentials or control commands."""
+    state = os.environ.get("DASHBOARD_MANAGED_STATE", "")
+    if not state or name not in ("investigation", "coding", "validation", "publisher"):
+        return None
+    root = Path(state)
+    try:
+        if root.is_symlink() or not root.is_dir() or root.stat().st_uid != os.getuid() or stat.S_IMODE(root.stat().st_mode) != 0o700:
+            return False
+        launch = root / (name + ".launch")
+        endpoint = root / (name + ".sock")
+        if launch.is_symlink() or endpoint.is_symlink() or stat.S_IMODE(launch.stat().st_mode) != 0o600:
+            return False
+        identity = json.loads(launch.read_text()).get("identity", "")
+        if not re.fullmatch(r"[a-f0-9]{48}", identity):
+            return False
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(.5)
+            client.connect(str(endpoint))
+            client.sendall(b"status\n")
+            response = client.recv(64).decode("ascii", errors="ignore").strip()
+        return secrets.compare_digest(response, identity)
+    except (OSError, ValueError, TypeError):
+        return False
 
 def backend(method, base, path, token, body=None, accept="application/json", ca=None, timeout=8):
     data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
@@ -47,6 +75,8 @@ def route(method, path, query=""):
     """Fixed route map; no caller-controlled upstream URL or arbitrary proxy."""
     if method == "GET" and path == "/api/scripts": return NGWI, "/api/v1/scripts", None, "operator"
     if method == "POST" and path == "/api/runs": return NGWI, "/api/v1/runs", None, "operator"
+    if method == "GET" and path == "/api/bank/layout": return BANK, "/admin/layout", None, "operator"
+    if method == "PUT" and path == "/api/bank/layout": return BANK, "/admin/layout", None, "operator"
     fixed = {
         ("GET", "/api/reports/incidents"): (INCIDENT, "/internal/v1/reports/incidents", OPERATOR, "reports"),
         ("GET", "/api/reports/usage"): (INCIDENT, "/internal/v1/reports/usage", OPERATOR, "reports"),
@@ -106,6 +136,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_origin(): return self.output(403,b'{"error":"origin_rejected"}')
         if path == "/api/session" and self.command == "GET":
             session=self.session(); return self.output(200,json.dumps({"authenticated":bool(session),"role":session["role"] if session else None,"csrf":session["csrf"] if session else None}).encode())
+        if path == "/api/runtime" and self.command == "GET":
+            if not self.session(): return self.output(401,b'{"error":"unauthorized"}')
+            return self.output(200,json.dumps({"executionMode":os.environ.get("DASHBOARD_EXECUTION_MODE","unknown"),
+                                               "publication":"simulated"}).encode())
         if path == "/api/health" and self.command == "GET":
             if not self.session(): return self.output(401,b'{"error":"unauthorized"}')
             probes={"Dashboard gateway":{"status":"UP","kind":"process"}}
@@ -133,8 +167,11 @@ class Handler(BaseHTTPRequestHandler):
                     with socket.create_connection(("127.0.0.1",int(port)),timeout=.4):reachable=True
                 except (OSError,ValueError,TypeError):reachable=False
                 probes[name]={"status":"REACHABLE" if reachable else "UNAVAILABLE","kind":"TCP reachability only; readiness not verified"}
-            for name in ("Investigation worker","Validation worker","Git publisher"):
-                probes[name]={"status":"UNKNOWN","kind":"Not exposed as managed processes"}
+            for label,service in (("Investigation worker","investigation"),("Coding worker","coding"),
+                                  ("Validation worker","validation"),("Git publisher","publisher")):
+                live=managed_process(service)
+                probes[label]={"status":"UNKNOWN" if live is None else "UP" if live else "UNAVAILABLE",
+                               "kind":"managed process owner"}
             return self.output(200,json.dumps(probes).encode())
         if path == "/api/overview" and self.command == "GET":
             session=self.session()
@@ -204,7 +241,8 @@ class Handler(BaseHTTPRequestHandler):
                       "text/plain" if path.endswith("/source") else
                       "application/octet-stream" if path.endswith("/patch") else "application/json")
             timeout=60 if self.command=="POST" and path=="/api/runs" else 8
-            status,data,content=backend(self.command,base,target+query,token,body,accept,timeout=timeout)
+            status,data,content=backend(self.command,base,target+query,token,body,accept,
+                                        ca=BANK_CA if base == BANK else None,timeout=timeout)
             if status>=400:
                 code={400:"invalid_request",401:"backend_authorization_failed",403:"forbidden",404:"not_found",
                       409:"stale_state",422:"invalid_request",429:"rate_limited"}.get(status,"service_unavailable" if status>=500 else "request_rejected")

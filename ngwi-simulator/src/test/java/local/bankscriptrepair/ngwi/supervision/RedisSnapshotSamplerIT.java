@@ -82,6 +82,18 @@ class RedisSnapshotSamplerIT {
         }
     }
 
+    @Test void boundedStartupWarmupMakesFirstRealEvidenceReservationsAvailable() {
+        try (var cold = sampler(Integer.getInteger("ngwi.redis.it.port"), INTERVAL)) {
+            assertTrue(cold.warmup());
+            for (var operation : local.bankscriptrepair.ngwi.worker.protocol.SnapshotEvidence.OPERATIONS) {
+                var key = new SnapshotSampler.Key("bank-" + UUID.randomUUID(), "v1", "b".repeat(64), operation);
+                var reservation = cold.reserve(key, budget());
+                assertTrue(reservation.isPresent(), "first post-startup reservation for " + operation);
+                reservation.orElseThrow().close();
+            }
+        }
+    }
+
     @Test void startsCooldownOnlyAtDeliveryAndDoesNotExtendItOnRepeat() {
         String redisKey = track(LOGIN);
         try (var reservation = first.reserve(LOGIN, budget()).orElseThrow()) {

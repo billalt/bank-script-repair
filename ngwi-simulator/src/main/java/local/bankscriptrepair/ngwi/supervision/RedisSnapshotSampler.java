@@ -17,6 +17,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents.Stored;
+import local.bankscriptrepair.ngwi.worker.protocol.SnapshotEvidence;
 
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.SocketOptions;
@@ -110,6 +111,24 @@ public final class RedisSnapshotSampler implements SnapshotSampler, AutoCloseabl
         factory = new LettuceConnectionFactory(new RedisStandaloneConfiguration(settings.host(), settings.port()), client);
         factory.afterPropertiesSet();
         redis = new StringRedisTemplate(factory);
+    }
+
+    /** Establish the lazy Redis connection before the first bounded evidence reservation. */
+    public boolean warmup() {
+        for (var operation : SnapshotEvidence.OPERATIONS) {
+            boolean ready = false;
+            for (int attempt = 0; attempt < 4 && !ready; attempt++) {
+                var key = new Key("ngwi-startup-warmup-" + UUID.randomUUID(), "v1", "a".repeat(64), operation);
+                var budget = new Budget(Deadline.after(Duration.ofSeconds(1)), Duration.ofMillis(1), Duration.ZERO);
+                var reservation = reserve(key, budget);
+                if (reservation.isPresent()) {
+                    reservation.orElseThrow().close();
+                    ready = true;
+                }
+            }
+            if (!ready) return false;
+        }
+        return true;
     }
 
     @Override public Optional<Reservation> reserve(Key key, Budget budget) {
