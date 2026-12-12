@@ -63,8 +63,14 @@ class ArtifactTest(unittest.TestCase):
             return Mock(stdout=outputs[args[5] if args[4]=="cat-file" else args[4]])
 
         with patch.object(artifact.subprocess, "run", side_effect=git_result):
+            self.assertIsNone(artifact.existing_release_source(self.bundle, destination, value, steps))
             catalog = artifact.provision_release(self.bundle, destination, value, steps, source, self.root)
             before = catalog.read_bytes()
+            reused = artifact.existing_release_source(self.bundle, destination, value, steps)
+            self.assertEqual(source, reused)
+            self.assertEqual(catalog, artifact.provision_release(
+                self.bundle, destination, value, steps, reused, self.root, retain_source=True))
+            self.assertEqual(before, catalog.read_bytes())
             self.assertIn(("source\t" + value + "\tbank-source\t" + "a"*40).encode(), before)
             self.assertEqual(catalog, artifact.provision_release(self.bundle, destination, value, steps, source, self.root))
             self.assertEqual(catalog, artifact.provision_release(

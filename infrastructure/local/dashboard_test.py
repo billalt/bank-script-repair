@@ -46,6 +46,9 @@ class GatewayTest(unittest.TestCase):
                          "/internal/v1/review/123e4567-e89b-12d3-a456-426614174000/source?path=Example.java")
         self.assertEqual(gateway.route("GET","/api/reports/incidents/123e4567-e89b-12d3-a456-426614174000/timeline")[1],
                          "/internal/v1/reports/incidents/123e4567-e89b-12d3-a456-426614174000/timeline")
+        self.assertEqual(gateway.route("POST","/api/investigations/123e4567-e89b-12d3-a456-426614174000/retry"),
+                         (gateway.INCIDENT,"/internal/v1/investigation/retry/123e4567-e89b-12d3-a456-426614174000",
+                          gateway.OPERATOR,"operator"))
         for action in ("revalidate","decision","revision","publication/retry"):
             target=gateway.route("POST",f"/api/review/123e4567-e89b-12d3-a456-426614174000/{action}")
             self.assertEqual(target,(gateway.INCIDENT,f"/internal/v1/review/123e4567-e89b-12d3-a456-426614174000/{action}",
@@ -87,6 +90,25 @@ class GatewayTest(unittest.TestCase):
         call=self.backend_calls[-1]
         self.assertIsNone(call[2]) # NGWI does not use a bearer token; dashboard operator auth stays at the gateway.
         self.assertEqual(call[4],60)
+    def test_investigation_retry_is_an_operator_only_backend_action(self):
+        _,body,_=self.request("/api/login","POST",{"username":"operator","password":"op-secret-test"})
+        csrf=json.loads(body)["csrf"]
+        path="/api/investigations/123e4567-e89b-12d3-a456-426614174000/retry"
+        headers={"Origin":self.base,"Sec-Fetch-Site":"same-origin","X-CSRF-Token":csrf,"Content-Type":"application/json"}
+        self.assertEqual(self.request(path,"POST",{"requestId":"223e4567-e89b-12d3-a456-426614174000"},headers)[0],503)
+        self.assertEqual(self.backend_calls[-1][1],"/internal/v1/investigation/retry/123e4567-e89b-12d3-a456-426614174000")
+        self.assertEqual(self.backend_calls[-1][2],"operator-backend-secret")
+        self.assertEqual(self.backend_calls[-1][3],"application/json")
+        reviewer=build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        with reviewer.open(Request(self.base+"/api/login",data=b'{"username":"reviewer","password":"review-secret-test"}',
+                                   method="POST",headers={"Origin":self.base,"Sec-Fetch-Site":"same-origin",
+                                                          "Content-Type":"application/json"}),timeout=2) as response:
+            reviewer_csrf=json.loads(response.read())["csrf"]
+        req=Request(self.base+path,data=b'{"requestId":"223e4567-e89b-12d3-a456-426614174000"}',method="POST",
+                    headers={"Origin":self.base,"Sec-Fetch-Site":"same-origin","X-CSRF-Token":reviewer_csrf,
+                             "Content-Type":"application/json"})
+        with self.assertRaises(HTTPError) as denied: reviewer.open(req,timeout=2)
+        self.assertEqual(denied.exception.code,401)
     def test_wrong_origin_and_unknown_api_are_rejected(self):
         self.assertEqual(self.request("/api/health")[0],401)
         self.request("/api/login","POST",{"username":"operator","password":"op-secret-test"})

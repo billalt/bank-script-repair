@@ -299,6 +299,69 @@ def provision_release(bundle, destination, declared_digest, steps, source=None, 
     return catalog
 
 
+def existing_release_source(bundle, destination, declared_digest, steps):
+    """Return the verified immutable source attestation already published for this artifact.
+
+    A rebuild can change the checkout commit while leaving the exact bank artifact
+    unchanged. In that case the original attestation remains authoritative and must
+    be reused, rather than rebound to the newer commit.
+    """
+    value = verify(bundle)
+    if value != declared_digest:
+        raise ValueError("Release metadata does not match the bundle")
+    destination = Path(destination)
+    if destination.is_symlink():
+        raise ValueError("Release directory must be controlled by the publisher")
+    catalog = destination / "release.tsv"
+    if not os.path.lexists(catalog):
+        return None
+    if catalog.is_symlink() or not catalog.is_file() or catalog.stat().st_size > 16 * 1024**2:
+        raise ValueError("Release catalog exceeds its limit")
+    try:
+        rows = catalog.read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError) as error:
+        raise ValueError("Published release metadata is invalid") from error
+    prior = [row for row in rows if len(row.split("\t")) > 1 and row.split("\t")[1] == value]
+    if not prior:
+        return None
+    source_rows = [row.split("\t") for row in prior if row.startswith("source\t")]
+    if len(source_rows) != 1:
+        raise ValueError("Published release source attestation is incomplete")
+    source_row = source_rows[0]
+    if len(source_row) != 5 or source_row[0] != "source":
+        raise ValueError("Published release source attestation is invalid")
+    expected_steps = sorted("\t".join(("step", value, *(step[key] for key in
+                                ("operation", "reason", "id", "category")))) for step in steps)
+    prior_steps = sorted(row for row in prior if row.startswith("step\t"))
+    if prior_steps != expected_steps or len(prior) != len(expected_steps) + 1:
+        raise ValueError("Published release metadata is immutable")
+    manifest_hash = source_row[4]
+    if not re.fullmatch(r"[a-f0-9]{64}", manifest_hash):
+        raise ValueError("Published source manifest reference is invalid")
+    manifest_path = destination / f"{manifest_hash}.tsv"
+    if manifest_path.is_symlink() or not manifest_path.is_file() or manifest_path.stat().st_size > 8192:
+        raise ValueError("Published source manifest is missing or invalid")
+    manifest = manifest_path.read_bytes()
+    if hashlib.sha256(manifest).hexdigest() != manifest_hash:
+        raise ValueError("Published source manifest hash does not match")
+    try:
+        manifest_rows = [line.split("\t") for line in manifest.decode("ascii").splitlines()]
+    except UnicodeError as error:
+        raise ValueError("Published source manifest is invalid") from error
+    header = ["source-v1", value, source_row[2], source_row[3]]
+    if not manifest_rows or manifest_rows[0] != header:
+        raise ValueError("Published source manifest does not match its attestation")
+    files = []
+    for row in manifest_rows[1:]:
+        if len(row) != 3:
+            raise ValueError("Published source manifest is invalid")
+        path, sha, size = row
+        if not size.isdecimal():
+            raise ValueError("Published source manifest is invalid")
+        files.append({"path": path, "sha256": sha, "bytes": int(size)})
+    return {"repository": source_row[2], "commit": source_row[3], "files": files}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["prepare", "verify", "publish", "attest"])

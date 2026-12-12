@@ -61,6 +61,8 @@ The stack keeps PostgreSQL, Kafka, Redis and MinIO volumes when stopped. Shutdow
 
 The manager automatically submits only eligible diagnosis, repair, and validation jobs to the existing durable queues. A human still chooses approval or rejection. If the registered script artifact changes, startup refuses to create a new activation epoch automatically; resolve the exact artifact change through the existing Activation Ledger procedure first.
 
+For an investigation that ended `EXPIRED`, sign in as **operator**, open the same incident, select **Investigation**, then choose **Retry investigation**. The dashboard submits an idempotent request to Incident Manager; the old attempt remains in history and the new attempt is processed by the normal workers against the same authorized evidence pin. A stale activation or closed incident is rejected. A new validated candidate appears in the review queue and still requires an explicit reviewer decision.
+
 ## Current limits
 
 - Offline model fixtures support the synthetic login selector scenario only. Unsupported cases remain visible as failed/abstained work.

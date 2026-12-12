@@ -49,6 +49,8 @@ PostgreSQL holds one job and one current fence per owned digest. Kafka replay ca
 
 Inspect `diagnosis_job.state`, `available_at`, `lease_until`, `retry_count`, `baseline_state`, and `result->>'finding'` to distinguish backlog, missing evidence, integrity problems, denied access, and exhaustion. Findings move open incidents to `NEEDS_REVIEW`. A missing pinned object requires evidence recovery or operator review. Jobs keep the same pin across retries. Keep observation metadata and object storage available for the supported diagnosis window. Capacity tuning, production alerting, and coordinated archival remain readiness work.
 
+An authorized operator may retry a terminal `EXPIRED` top-level investigation through `POST /internal/v1/investigation/retry/{job}` with `{"requestId":"<uuid>"}`. The API creates a new `investigation_job` linked through `retry_of`, preserving the expired job and copying its original verified pin. It rechecks incident eligibility and activation, uses a durable request ID for idempotency, and rejects a second successor or any concurrent active attempt. The regular worker queue and budget accounting process the attempt. Completed, stale, abstained, or otherwise terminal non-expired jobs are not retryable.
+
 ## Acceptance tests
 
 Use a disposable database named `incident_gate2_it` with the `vector` extension installed and an isolated Kafka broker. Set `INCIDENT_IT=true`, the service database and Kafka settings, and `INCIDENT_IT_ADMIN_URL` to the same PostgreSQL server's maintenance database. The test role must be able to create fixture roles and interrupt and restore connections to the disposable database. The suite truncates its incident tables and changes retention offsets on its fixed incident topic fixtures.

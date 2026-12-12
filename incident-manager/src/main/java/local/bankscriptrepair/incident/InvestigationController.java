@@ -28,6 +28,7 @@ import static local.bankscriptrepair.incident.InvestigationContract.*;
 @RequestMapping("/internal/v1/investigation")
 @ConditionalOnProperty(name = "incident.investigation.enabled", havingValue = "true")
 class InvestigationController {
+    record Retry(UUID requestId) {}
     private final InvestigationQueue queue;
     private final InvestigationEvidence evidence;
     private final byte[] worker;
@@ -54,6 +55,13 @@ class InvestigationController {
     ResponseEntity<InvestigationQueue.Admission> admit(@PathVariable("diagnosis") UUID diagnosis, HttpServletRequest request) {
         authorize(request, operator);
         return noStore(queue.admit(diagnosis));
+    }
+
+    @PostMapping("/retry/{job}")
+    ResponseEntity<InvestigationQueue.Admission> retry(@PathVariable("job") UUID job, HttpServletRequest request) {
+        authorize(request, operator);
+        var retry = body(request, Retry.class);
+        return noStore(queue.retry(job, retry.requestId()));
     }
 
     @GetMapping("/{id}/status")

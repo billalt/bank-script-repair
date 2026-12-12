@@ -328,6 +328,8 @@ For full regression coverage, enable the storage tests and worker-to-storage cas
 
 The default is deterministic **offline** mode with zero paid LLM or embedding calls and no durable inference reservations for fake dispatches. The dashboard operator can run the registered script against V1, switch the synthetic layout to V2, and run it again. Persisted failure evidence then flows through incident creation and the workers until a validated candidate appears for an explicit reviewer decision. The offline model fixture supports the documented login-selector scenario, including the verified form children, and reports bounded unsupported outcomes for other conditions instead of fabricating patches.
 
+If an investigation reaches `EXPIRED`, an operator can retry that attempt from the incident's **Investigation** tab. Incident Manager preserves the original history, verifies the same incident evidence and activation, and queues a new idempotent attempt. Validated candidates remain in the reviewer queue and are never approved automatically.
+
 ```sh
 ./run.sh up
 ./run.sh dashboard credentials

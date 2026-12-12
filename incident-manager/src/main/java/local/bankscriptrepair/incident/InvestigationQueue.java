@@ -74,7 +74,7 @@ class InvestigationQueue {
         var pin = new Pin(VERSION, binding.incident(), binding.epoch(), anchor, baseline,
                 evidence.trustedContext(binding.artifact(), binding.context()), source);
         lockQuota();
-        var existing = jdbc.sql("SELECT job_id FROM investigation_job WHERE incident_id=:incident AND parent_investigation IS NULL")
+        var existing = jdbc.sql("SELECT job_id FROM investigation_job WHERE incident_id=:incident AND parent_investigation IS NULL AND manual_parent IS NULL AND retry_of IS NULL")
                 .param("incident", binding.incident()).query(UUID.class).optional();
         if (existing.isPresent()) {
             var prior = job(existing.orElseThrow(), false);
@@ -82,6 +82,47 @@ class InvestigationQueue {
             return new Admission(diagnosis, prior.id(), VERSION);
         }
         return enqueue(binding, pin, model, null);
+    }
+
+    @Transactional
+    public Admission retry(UUID expiredId, UUID requestId) {
+        if (requestId == null) throw RepairQueue.invalid();
+        var expired = job(expiredId, true);
+        if (expired.parent() != null || !"EXPIRED".equals(expired.state())) throw RepairQueue.conflict();
+        var binding = binding(expired.diagnosis());
+        if (!active(binding) || !pinMatches(expired, binding)) throw RepairQueue.conflict();
+
+        lockQuota();
+        var repeated = jdbc.sql("""
+                SELECT retry_of,job_id FROM investigation_job WHERE retry_request_id=:request
+                """).param("request", requestId).query((row,n) -> new UUID[]{
+                row.getObject(1, UUID.class), row.getObject(2, UUID.class)}).optional();
+        if (repeated.isPresent()) {
+            var value = repeated.orElseThrow();
+            if (!expiredId.equals(value[0])) throw RepairQueue.conflict();
+            return new Admission(expired.diagnosis(), value[1], VERSION);
+        }
+        var priorRetry = jdbc.sql("SELECT job_id FROM investigation_job WHERE retry_of=:job")
+                .param("job", expiredId).query(UUID.class).optional();
+        if (priorRetry.isPresent()) throw RepairQueue.conflict();
+        boolean activeAttempt = jdbc.sql("""
+                SELECT EXISTS(SELECT 1 FROM investigation_job WHERE incident_id=:incident
+                    AND parent_investigation IS NULL AND manual_parent IS NULL
+                    AND state IN ('QUEUED','RUNNING') AND deadline>clock_timestamp())
+                """).param("incident", binding.incident()).query(Boolean.class).single();
+        if (activeAttempt) throw RepairQueue.conflict();
+        boolean room = jdbc.sql("""
+                SELECT count(*)<64 AND count(*) FILTER (WHERE pin->'anchor'->'run'->>'bankId'=:bank)<8
+                FROM investigation_job WHERE state IN ('QUEUED','RUNNING') AND deadline>clock_timestamp()
+                """).param("bank", binding.bank()).query(Boolean.class).single();
+        if (!room) throw limited();
+        UUID retry = jdbc.sql("""
+                INSERT INTO investigation_job(incident_id,diagnosis_id,pin,model,retry_of,retry_request_id)
+                VALUES (:incident,:diagnosis,CAST(:pin AS jsonb),:model,:prior,:request) RETURNING job_id
+                """).param("incident", binding.incident()).param("diagnosis", expired.diagnosis())
+                .param("pin", json(expired.pin())).param("model", model).param("prior", expiredId)
+                .param("request", requestId).query(UUID.class).single();
+        return new Admission(expired.diagnosis(), retry, VERSION);
     }
 
     @Transactional

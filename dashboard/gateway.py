@@ -84,6 +84,7 @@ def route(method, path, query=""):
     }
     if (method, path) in fixed: return fixed[(method, path)]
     patterns = [
+        ("POST", r"/api/investigations/([0-9a-fA-F-]{36})/retry", INCIDENT, "/internal/v1/investigation/retry/{0}", OPERATOR, "operator"),
         ("GET", r"/api/reports/incidents/([0-9a-fA-F-]{36})(/timeline|/markdown)?", INCIDENT, "/internal/v1/reports/incidents/{0}{1}", OPERATOR, "reports"),
         ("GET", r"/api/review/([0-9a-fA-F-]{36})(/patch|/source)?", INCIDENT, "/internal/v1/review/{0}{1}", REVIEWER, "reviewer"),
         ("POST", r"/api/review/([0-9a-fA-F-]{36})/(revalidate|decision|revision|publication/retry)", INCIDENT, "/internal/v1/review/{0}/{1}", REVIEWER, "reviewer"),

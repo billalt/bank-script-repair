@@ -783,6 +783,45 @@ class IncidentIT {
         }
     }
 
+    @Test @EnabledIfEnvironmentVariable(named="COMPONENT11_PYTHON", matches=".+")
+    void expiredInvestigationRetryCreatesIdempotentAttemptWithSameEvidenceAndZeroOfflineReservation(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        try (var snapshot=repairSnapshots(); var app=investigationApp(root,snapshot,280000,false,true)) {
+            activate("bank",0,"r1",A);
+            db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
+            assertEquals(IncidentIntake.Result.ACCEPTED,accept(snapshot.failureEvent(snapshot.failureHtml)));
+            UUID diagnosis=db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
+            await(()->"COMPLETED".equals(diagnosisValue(diagnosis,"state")));
+            String base=repairUrl(app).replace("/repair/","/investigation/");
+            var originalResponse=investigationRequest(base,"admit/"+diagnosis,INVESTIGATION_OPERATOR,null,null);
+            assertEquals(200,originalResponse.statusCode(),originalResponse.body());
+            UUID original=FailureEvent.JSON.readValue(originalResponse.body(),InvestigationQueue.Admission.class).job();
+            db.sql("UPDATE investigation_job SET state='EXPIRED',fence=5 WHERE job_id=:id").param("id",original).update();
+
+            UUID request=UUID.randomUUID();
+            var body=new InvestigationController.Retry(request);
+            assertEquals(401,investigationRequest(base,"retry/"+original,INVESTIGATOR,null,body).statusCode());
+            var retried=investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,body);
+            assertEquals(200,retried.statusCode(),retried.body());
+            var repeated=investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,body);
+            assertEquals(retried.body(),repeated.body());
+            UUID attempt=FailureEvent.JSON.readValue(retried.body(),InvestigationQueue.Admission.class).job();
+            assertNotEquals(original,attempt);
+            assertEquals(409,investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
+                    new InvestigationController.Retry(UUID.randomUUID())).statusCode());
+            assertEquals("EXPIRED",db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",original).query(String.class).single());
+            assertEquals("QUEUED",db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",attempt).query(String.class).single());
+            assertEquals("true",db.sql("SELECT old.pin=new.pin FROM investigation_job old JOIN investigation_job new ON new.retry_of=old.job_id WHERE old.job_id=:id")
+                    .param("id",original).query(String.class).single());
+
+            var claim=claimInvestigation(base);
+            assertEquals(attempt,claim.job());
+            var reserve=investigationRequest(base,attempt+"/reserve",INVESTIGATOR,claim.lease(),null);
+            assertEquals(200,reserve.statusCode(),reserve.body());
+            assertEquals(0,db.sql("SELECT cost_micro FROM investigation_turn WHERE job_id=:id").param("id",attempt).query(Integer.class).single());
+        }
+    }
+
     @Test void investigationCannotSpendPastBudgetOrReuseEvidenceAfterIncidentCloses(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
         try (var snapshot = repairSnapshots(); var app = investigationApp(root, snapshot, 24000)) {
@@ -1204,6 +1243,19 @@ class IncidentIT {
 
     private ConfigurableApplicationContext investigationApp(java.nio.file.Path root, EvidenceFixture snapshot, int budget,
                                                              Map<String, String> sources, boolean javaRepair) throws Exception {
+        return investigationApp(root,snapshot,budget,sources,javaRepair,false);
+    }
+
+    private ConfigurableApplicationContext investigationApp(java.nio.file.Path root, EvidenceFixture snapshot, int budget,
+                                                             boolean javaRepair, boolean offline) throws Exception {
+        return investigationApp(root,snapshot,budget,
+                Map.of("src/main/java/Bank.java", "class Bank {\n    String form = \"#previous-form\";\n}\n",
+                        "bank-script-api/src/main/java/BankScript.java", "interface BankScript { void run(); }\n"),
+                javaRepair,offline);
+    }
+
+    private ConfigurableApplicationContext investigationApp(java.nio.file.Path root, EvidenceFixture snapshot, int budget,
+                                                             Map<String, String> sources, boolean javaRepair, boolean offline) throws Exception {
         var blobs = java.nio.file.Files.createDirectory(root.resolve("blobs"));
         String commit = "c".repeat(40);
         String rows = "source-v1\t" + A + "\tbank-source\t" + commit + "\n";
@@ -1226,6 +1278,7 @@ class IncidentIT {
                         "--incident.investigation.operator-token=" + INVESTIGATION_OPERATOR,
                         "--incident.investigation.synthetic-scope=bank:" + A, "--incident.investigation.blobs=" + blobs,
                         "--incident.investigation.daily-micro=" + budget, "--incident.investigation.requests-per-minute=20",
+                        "--incident.investigation.offline=" + offline,
                         "--failure.release-catalog=" + catalog, "--failure.source-manifests=" + root);
     }
 

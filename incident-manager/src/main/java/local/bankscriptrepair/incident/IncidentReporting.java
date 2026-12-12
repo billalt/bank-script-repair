@@ -80,12 +80,13 @@ class IncidentReporting {
         incident.put("evidence", evidences);
 
         var investigations = jdbc.sql("""
-                SELECT job_id,model,state,result::text,reason,created_at,parent_investigation,manual_parent
+                SELECT job_id,model,state,result::text,reason,created_at,parent_investigation,manual_parent,retry_of
                 FROM investigation_job WHERE incident_id=:id ORDER BY created_at,job_id
                 """).param("id",id).query((r,n) -> {
             var row = obj("job",r.getObject(1,UUID.class),"model",r.getString(2),"state",r.getString(3),
                     "reason",r.getString(5),"createdAt",r.getObject(6,OffsetDateTime.class),
-                    "parentInvestigation",r.getObject(7,UUID.class),"supersedesCandidate",r.getObject(8,UUID.class));
+                    "parentInvestigation",r.getObject(7,UUID.class),"supersedesCandidate",r.getObject(8,UUID.class),
+                    "retryOf",r.getObject(9,UUID.class));
             if (r.getString(4) != null && r.getObject(7) == null) row.put("findings", findings(json(r.getString(4))));
             return row;
         }).list();

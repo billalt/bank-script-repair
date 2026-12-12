@@ -29,7 +29,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
-from artifact import atomic, digest, provision_release, publish, revision_path, verify
+from artifact import atomic, digest, existing_release_source, provision_release, publish, revision_path, verify
 
 ROOT = Path.cwd()
 LOCAL = ROOT / "infrastructure/local"
@@ -668,17 +668,19 @@ class Stack:
         if self.classified_smoke:
             return self.prepare_classified_smoke_release()
         release = self.state / "repair-release"
-        source_commit = self.cmd(["git", "rev-parse", "HEAD"], capture=True)
-        inventory = []
-        for path in REPAIR_INVENTORY:
-            file = ROOT / path
-            if file.is_symlink() or not file.is_file():
-                raise RuntimeError("Pinned repair source inventory is incomplete")
-            inventory.append({"path": path, "sha256": digest(file), "bytes": file.stat().st_size})
-        source = {"repository": "bank-script-repair", "commit": source_commit, "files": inventory}
+        source = existing_release_source(self.revision, release, self.revision.name, RELEASE_FAILURE_POLICIES)
+        if source is None:
+            source_commit = self.cmd(["git", "rev-parse", "HEAD"], capture=True)
+            inventory = []
+            for path in REPAIR_INVENTORY:
+                file = ROOT / path
+                if file.is_symlink() or not file.is_file():
+                    raise RuntimeError("Pinned repair source inventory is incomplete")
+                inventory.append({"path": path, "sha256": digest(file), "bytes": file.stat().st_size})
+            source = {"repository": "bank-script-repair", "commit": source_commit, "files": inventory}
         catalog = provision_release(self.revision, release, self.revision.name, RELEASE_FAILURE_POLICIES, source=source,
                                     repository=ROOT, retain_source=True)
-        self.source_commit = source_commit
+        self.source_commit = source["commit"]
         self.manifests = release
         return [catalog]
 
