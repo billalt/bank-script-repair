@@ -1,11 +1,13 @@
 import json
 import math
+import os
+from pathlib import Path
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
-from repair_worker import investigation, java_repair
-from repair_worker.knowledge import (DIMENSIONS, FakeEmbedding, HISTORICAL_GUIDANCE, History, ingest,
+from repair_worker import investigation, java_repair, knowledge
+from repair_worker.knowledge import (DIMENSIONS, REVISION, FakeEmbedding, HISTORICAL_GUIDANCE, History, ingest,
                                      pack_history, vector)
 from repair_worker.provider import input_cap
 from repair_worker.worker import ApiFailure
@@ -18,6 +20,15 @@ MATCH = {"id": HISTORY_ID, "similarity": 0.8, "bank": "mock-bank", "operation": 
 
 
 class EmbeddingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_configured_model_directory_is_used_without_appending_revision(self):
+        configured = Path(".local/embedding-models") / REVISION
+        with patch.dict(os.environ, {"INCIDENT_EMBEDDING_DIR": str(configured)}):
+            self.assertEqual(configured.resolve(), knowledge.model_path())
+
+    async def test_default_model_directory_contains_the_pinned_revision(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual((Path(".local/embedding-models") / REVISION).resolve(), knowledge.model_path())
+
     async def test_fake_is_deterministic_and_distinguishes_selector_and_pagination(self):
         provider = FakeEmbedding()
         query = await provider.encode("login form selector changed")

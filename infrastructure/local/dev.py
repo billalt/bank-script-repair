@@ -113,6 +113,15 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def resolve_embedding_model_dir(value):
+    """Resolve INCIDENT_EMBEDDING_DIR as the prepared model directory itself."""
+    path = Path(value).expanduser().resolve(strict=True)
+    if (not path.is_dir() or not (path / "config.json").is_file()
+            or not (path / "model.safetensors").is_file()):
+        raise RuntimeError("Configured local embedding model is not prepared")
+    return path
+
+
 def extract_trusted_archive(archive, destination):
     """Extract a git archive with equivalent path/link checks on Python 3.11 and 3.12."""
     root = Path(destination).resolve()
@@ -751,6 +760,22 @@ class Stack:
             **self.classification_environment(),
         }
 
+    def ai_worker_environment(self):
+        environment = {
+            "AI_EXECUTION_MODE": self.execution_mode,
+            "INCIDENT_INVESTIGATION_URL": self.url("incident"),
+            "INCIDENT_INVESTIGATION_WORKER_TOKEN": self.settings["INVESTIGATION_WORKER_TOKEN"],
+            "INCIDENT_KNOWLEDGE_PROVIDER": "fake" if self.execution_mode == "offline" else "disabled",
+            "PYTHONPATH": str(LOCAL),
+        }
+        if self.execution_mode == "live":
+            environment.update(AI_INVESTIGATION_OPENAI_ENABLED="true", OPENAI_API_KEY=os.environ["OPENAI_API_KEY"])
+            embedding_dir = os.environ.get("INCIDENT_EMBEDDING_DIR")
+            if embedding_dir:
+                path = resolve_embedding_model_dir(embedding_dir)
+                environment.update(INCIDENT_KNOWLEDGE_PROVIDER="local", INCIDENT_EMBEDDING_DIR=str(path))
+        return environment
+
     def prepare_incident_database(self):
         password = self.incident_environment()["INCIDENT_DB_PASSWORD"]
         # Send the derived local credential over stdin and preserve any existing database.
@@ -1208,21 +1233,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             bank_image, java_image = self.validation_images()
             publisher_remote = self.publisher_remote()
             manifest = self.manifests
-            base_environment = {
-            "AI_EXECUTION_MODE": self.execution_mode,
-            "INCIDENT_INVESTIGATION_URL": self.url("incident"),
-            "INCIDENT_INVESTIGATION_WORKER_TOKEN": self.settings["INVESTIGATION_WORKER_TOKEN"],
-            "INCIDENT_KNOWLEDGE_PROVIDER": "fake" if self.execution_mode == "offline" else "disabled",
-            "PYTHONPATH": str(LOCAL),
-            }
-            if self.execution_mode == "live":
-                base_environment.update(AI_INVESTIGATION_OPENAI_ENABLED="true", OPENAI_API_KEY=os.environ["OPENAI_API_KEY"])
-                embedding_dir = os.environ.get("INCIDENT_EMBEDDING_DIR")
-                if embedding_dir:
-                    path = Path(embedding_dir).expanduser().resolve(strict=True)
-                    if not path.is_dir() or not (path / "config.json").is_file():
-                        raise RuntimeError("Configured local embedding model is not prepared")
-                    base_environment.update(INCIDENT_KNOWLEDGE_PROVIDER="local", INCIDENT_EMBEDDING_DIR=str(path))
+            base_environment = self.ai_worker_environment()
             ai_inputs = [ROOT / "ai-platform/pyproject.toml", ROOT / "ai-platform/uv.lock",
                      *sorted((ROOT / "ai-platform/src/repair_worker").glob("*.py")), LOCAL / "demo_models.py"]
             python = ROOT / "ai-platform/.venv/bin/python"

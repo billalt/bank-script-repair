@@ -184,7 +184,13 @@ def pack_history(envelope, matches, fits):
 
 
 def model_path():
-    return Path(os.getenv("INCIDENT_EMBEDDING_DIR", ".local/embedding-models")).resolve() / REVISION
+    # INCIDENT_EMBEDDING_DIR names the prepared, pinned model directory itself.
+    # Keeping this contract aligned with managed preflight avoids accepting a
+    # directory that the worker later resolves differently.
+    configured = os.getenv("INCIDENT_EMBEDDING_DIR")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return (Path(".local/embedding-models") / REVISION).resolve()
 
 
 def serve():

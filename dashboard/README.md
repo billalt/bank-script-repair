@@ -30,6 +30,29 @@ The gateway binds only to IPv4 loopback and accepts only the configured loopback
 
 The standard managed stack enables Kafka-backed runtime evidence, script activation, investigation, coding, validation, review, reporting, historical knowledge, and local simulated publication. Dedicated persistent workers consume existing durable jobs, including C15 knowledge reconciliation after eligible approval. Default offline mode uses deterministic providers and fake embeddings; fake dispatches do not reserve inference spend. `./run.sh up --live-ai` explicitly selects the existing OpenAI provider and requires a private key and bounded spend configuration before services start. It never silently falls back. Both modes use fake GitHub publication, and a human reviewer must still approve candidates.
 
+### Isolated interactive OpenAI test
+
+For an interactive live test that preserves the default offline stack and its incident history, use a separate Compose project, state directory, and loopback ports. Enter the key privately in zsh; never put it in a command argument or checked-in file:
+
+```zsh
+read -s "OPENAI_API_KEY?OpenAI API key: "
+export OPENAI_API_KEY
+export AI_INVESTIGATION_MODEL=gpt-6.2-sol AI_JAVA_REPAIR_MODEL=gpt-6.2-sol
+export LOCAL_AI_BUDGET_MICRO=1120000
+export DEV_PROJECT=ngwi-live-c17 DEV_STATE_DIR="$PWD/.local/ngwi-live-c17"
+export DEV_BANK_PORT=18181 DEV_SNAPSHOT_PORT=18182 DEV_NGWI_PORT=18180
+export DEV_REDIS_PORT=16381 NGWI_REDIS_PORT=16381 SNAPSHOT_DB_PORT=15434
+export SNAPSHOT_MINIO_PORT=29002 SNAPSHOT_MINIO_CONSOLE_PORT=29003 SNAPSHOT_KAFKA_PORT=19093
+export DEV_INCIDENT_PORT=18183 DEV_DASHBOARD_PORT=18184
+export INCIDENT_EMBEDDING_DIR="$PWD/.local/embedding-models/8b3219a92973c328a8e22fadcfa821b5dc75636a"
+
+./run.sh up --live-ai
+./run.sh status
+./run.sh dashboard credentials
+```
+
+`INCIDENT_EMBEDDING_DIR` names the pinned model directory itself (the directory containing `config.json` and `model.safetensors`), not its parent cache. The local MiniLM provider is used by investigation, coding, and knowledge workers; it runs locally on CPU and makes no embedding API calls. The default interactive test cap is $1.12 of durable reservations, not a prediction of provider charges. The dashboard is at `http://127.0.0.1:18184`. Run V1, switch the synthetic Mock Bank to V2 from the authorized dashboard control, then run again. Review and approve explicitly as a reviewer; publication remains simulated. Stop only this environment with `./run.sh down` while the same exports remain set. To return to the ordinary offline environment, open a separate shell without these overrides.
+
 ## Development
 
 ```sh

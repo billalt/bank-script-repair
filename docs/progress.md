@@ -27,6 +27,13 @@ The project is a local proof of concept for learning and demonstrating autonomou
 - **Component 16 · Incident and repair reporting — POC complete.** Authenticated read-only JSON, timeline, usage, and Markdown reports project authoritative workflow records without duplicating incident state. The offline demo verifies reports for a knowledge-informed, validated, revalidated, synthetically approved, simulated-published incident. [Architecture](architecture.md#component-16--incident-and-repair-reporting)
 - **Component 17 · Professional React dashboard — local POC complete; interactive managed runtime integration verified for the supported synthetic login repair.** Ordinary startup now integrates Kafka-backed failure intake, safe synthetic activation, persistent C11–C13 workers, the C15 ingestion worker, explicit offline/live modes, and the dashboard layout control. The complete repair-to-review path was exercised through the normal managed stack. See limitations below. [Architecture](architecture.md#c17-interactive-managed-runtime-follow-up)
 
+### C17 live embedding path correction · 2026-12-12
+
+- Standardized `INCIDENT_EMBEDDING_DIR` to mean the exact prepared MiniLM revision directory. Managed live startup validates `config.json` and `model.safetensors` there; `repair_worker.knowledge.model_path()` now resolves that same directory directly. When unset, the pinned default remains `.local/embedding-models/<revision>`.
+- Investigation, coding, and knowledge workers already inherit one shared environment, so the same local provider and model path reach all three without changing deterministic offline fake embeddings or their provenance. Added path-contract regression tests and documented isolated live startup.
+- The existing cached model is compatible with Python 3.12 and arm64 and produces 384-dimensional vectors. CPU execution is used because MPS is unavailable. Live preflight was verified with test-only credentials and no provider request. Paid inference remains unexecuted.
+- Verification: 3 focused managed-startup tests and all 12 knowledge-worker tests passed. The real local-model smoke loaded the pinned model, emitted a normalized 384-dimensional vector (norm 1.00000004), and reported 6.358-second cold start with 510,689,280-byte peak RSS. `git diff --check` and `sh -n run.sh` passed. The existing `run.sh up --live-ai` path remains the integrated entry point; no full demo or service restart was needed.
+
 ## Unified local demonstration
 
 - `./run.sh` exposes the existing managed lifecycle and smoke tests. `./run.sh demo` starts an isolated synthetic stack and runs extraction, failure, evidence delivery, investigation, Java repair, validation, review, revalidation, synthetic approval and local Git publication.
@@ -357,3 +364,7 @@ The managed C17 follow-up adds an operator-only retry for terminal expired top-l
 ## Next step
 
 Component 11 Gate 3 met the existing thresholds on both synthetic sets after the quality follow-up. Production rollout requires broader quality and capacity testing and verified provenance and provider controls. [Component 11 quality follow-up](architecture.md#component-11-gate-3-quality-follow-up) · [Component 10 readiness verification](architecture.md#gate-3-readiness-verification)
+
+### C18 additional requirement (not started)
+
+Add stable, human-readable operational identifiers for incidents, investigation attempts, candidates, validation runs, and publication records where useful for operator workflows. Preserve existing UUIDs as canonical identifiers and API/database references; human-readable identifiers are supplemental labels and must not replace or weaken UUID-based identity, authorization, idempotency, or provenance bindings.

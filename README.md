@@ -51,6 +51,8 @@ Reporting is an authenticated, read-only projection in Incident Manager. The man
 
 Default `./run.sh demo` uses deterministic embeddings and needs no model download. The local model runs offline after preparation. The `--live-ai` demonstration retains its original investigation and coding budget. C15 is exercised by the default demo and `knowledge smoke`. For an explicitly configured C11.2/C11.3 worker and Incident Manager, the one-shot `./run.sh knowledge index` reconciles committed approvals without using an LLM. See the [Incident Manager runbook](incident-manager/README.md#historical-repair-knowledge) for configuration.
 
+For an isolated interactive live OpenAI run, use the exact model-directory and private key setup in the [dashboard runbook](dashboard/README.md#isolated-interactive-openai-test). `INCIDENT_EMBEDDING_DIR` must point directly to the pinned model revision directory; the default offline mode continues to use deterministic fake embeddings.
+
 ## Component 2 · Mock Bank
 
 Mock Bank is a standalone FastAPI service managed with uv on Python 3.12. It provides a local website for exercising login, account extraction, transaction extraction, and selector changes against synthetic data. The service uses Jinja2 for both layouts and signed, one-hour cookies for authenticated routes. Frozen account and transaction fixtures use `Decimal` for USD amounts. The standalone Java bank script uses the service over HTTP. Mock Bank owns the website, session validation, and synthetic data.

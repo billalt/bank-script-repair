@@ -120,6 +120,44 @@ class ArtifactTest(unittest.TestCase):
 
 
 class LifecycleTest(unittest.TestCase):
+    def test_embedding_directory_is_the_prepared_model_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            model = Path(temp) / "pinned-revision"
+            model.mkdir()
+            (model / "config.json").write_text("{}")
+            (model / "model.safetensors").write_bytes(b"fixture")
+            self.assertEqual(model.resolve(), dev.resolve_embedding_model_dir(str(model)))
+            (model / "model.safetensors").unlink()
+            with self.assertRaisesRegex(RuntimeError, "not prepared"):
+                dev.resolve_embedding_model_dir(str(model))
+
+    def test_live_ai_workers_share_the_explicit_local_embedding_configuration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            model = Path(temp) / "pinned-revision"
+            model.mkdir()
+            (model / "config.json").write_text("{}")
+            (model / "model.safetensors").write_bytes(b"fixture")
+            stack = Stack(Path(temp) / "state", "ngwi-test", requested_mode="live")
+            stack.settings = {"INVESTIGATION_WORKER_TOKEN": "t" * 48}
+            stack.ports = {"incident": 18083}
+            values = {"OPENAI_API_KEY": "sk-test-not-real", "INCIDENT_EMBEDDING_DIR": str(model)}
+            with patch.dict("os.environ", values, clear=True):
+                environment = stack.ai_worker_environment()
+            self.assertEqual("local", environment["INCIDENT_KNOWLEDGE_PROVIDER"])
+            self.assertEqual(str(model.resolve()), environment["INCIDENT_EMBEDDING_DIR"])
+            self.assertEqual("true", environment["AI_INVESTIGATION_OPENAI_ENABLED"])
+
+    def test_offline_workers_keep_fake_embeddings_even_with_local_path_configured(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stack = Stack(Path(temp), "ngwi-test")
+            stack.settings = {"INVESTIGATION_WORKER_TOKEN": "t" * 48}
+            stack.ports = {"incident": 18083}
+            with patch.dict("os.environ", {"INCIDENT_EMBEDDING_DIR": "/unused/model"}, clear=True):
+                environment = stack.ai_worker_environment()
+            self.assertEqual("fake", environment["INCIDENT_KNOWLEDGE_PROVIDER"])
+            self.assertNotIn("INCIDENT_EMBEDDING_DIR", environment)
+            self.assertNotIn("OPENAI_API_KEY", environment)
+
     def test_pinned_archive_extraction_is_safe_and_python_311_compatible(self):
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w") as bundle:
