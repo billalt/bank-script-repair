@@ -77,6 +77,12 @@ class PatchReview {
         return candidate;
     }
 
+    String pinnedSource(UUID job, String path) {
+        var candidate = repairs.candidate(job);
+        if (candidate.files().stream().noneMatch(file -> file.path().equals(path))) throw RepairQueue.conflict();
+        return repairs.pinnedSource(candidate.investigation(), path);
+    }
+
     @Transactional
     public PatchValidation.Status revalidate(UUID job, Repeat repeat) {
         if (repeat.request() == null || repeat.run() == null || repeat.request().equals(repeat.run()))

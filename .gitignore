@@ -22,6 +22,10 @@ __pycache__/
 .mypy_cache/
 .coverage
 node_modules/
+dashboard/dist/
+dashboard/playwright-report/
+dashboard/test-results/
+dashboard/*.tsbuildinfo
 dist/
 build/
 

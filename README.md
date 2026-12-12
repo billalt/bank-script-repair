@@ -22,6 +22,8 @@ The NGWI Simulator runs the versioned Java bank script in an isolated Docker wor
 ./run.sh test
 ./run.sh down
 ./run.sh demo
+./run.sh dashboard up
+./run.sh dashboard credentials
 ./run.sh report <incident-uuid>
 ./run.sh report <incident-uuid> --markdown
 ./run.sh reporting test
@@ -29,7 +31,11 @@ The NGWI Simulator runs the versioned Java bank script in an isolated Docker wor
 
 The lifecycle and smoke-test commands use `dev.sh`. The demo owns a separate synthetic stack and can run without starting the managed stack. Run it from local `main` with the bank script, SDK, and Maven inputs matching that revision. The demo checks the original extraction, reproduces a selector failure, follows Kafka evidence through incident creation, runs both LangGraph agents, validates and revalidates the saved patch, and approves only its synthetic candidate before publishing it to a disposable local Git remote. C15 indexes that approved repair and verifies that both agents see it as advisory context for a second incident while citing their own evidence. Each demo saves a JSON report under `.local/ngwi-test-*/demo-report.json`, restores the demo bank layout, and stops its services. Docker volumes and historical reports are retained.
 
-The default demo uses deterministic model responses and makes zero paid calls. It exercises C16 by obtaining JSON, timeline, usage, and Markdown from the running Incident Manager using persisted workflow rows. The JSON and Markdown reports are stored in each ignored `.local/ngwi-test-*/` run directory. To opt in to the configured OpenAI models, supply `OPENAI_API_KEY` privately and set `DEMO_AI_BUDGET_MICRO` to a cap in USD millionths, up to `1120000` ($1.12), then run `./run.sh demo --live-ai`. The demo prints the cap before starting. `AI_INVESTIGATION_MODEL` and `AI_JAVA_REPAIR_MODEL` default to GPT-6.2 Sol with low reasoning effort. The existing ten-call limit per job still applies. GitHub publication is simulated in both modes.
+The default demo uses deterministic model responses and makes zero paid calls. It exercises C16 by obtaining JSON, timeline, usage, and Markdown from the running Incident Manager using persisted workflow rows, then verifies C17 in a real Playwright browser against the same records. It reviews and approves the synthetic candidate, verifies simulated publication, and downloads the actual incident report. JSON, Markdown and browser screenshots are stored in each ignored `.local/ngwi-test-*/` directory. To opt in to the configured OpenAI models, supply `OPENAI_API_KEY` privately and set `DEMO_AI_BUDGET_MICRO` to a cap in USD millionths, up to `1120000` ($1.12), then run `./run.sh demo --live-ai`. The demo prints the cap before starting. `AI_INVESTIGATION_MODEL` and `AI_JAVA_REPAIR_MODEL` default to GPT-6.2 Sol with low reasoning effort. The existing ten-call limit per job still applies. GitHub publication is simulated in both modes.
+
+### React dashboard
+
+`./run.sh dashboard up` starts the managed applications and the loopback dashboard gateway, then prints its URL. Retrieve local sign-in passwords explicitly with `./run.sh dashboard credentials`; the backend tokens remain private to the gateway. `./run.sh dashboard test` runs focused frontend/gateway checks and a production build. The full `./run.sh demo` includes actual browser verification of persisted incidents and review actions. The polished incident detail uses tabs, structured findings, grouped historical retrieval, and unified/side-by-side Java diffs. See the [dashboard runbook](dashboard/README.md) for pages, role permissions, security boundaries, and local screenshots.
 
 ### Incident and repair reports
 

@@ -27,7 +27,7 @@ from dev import ROOT, Stack, DockerNetworkPoolExhausted, http, poll, read, save,
 sys.path[:0] = [str(ROOT / "infrastructure" / part) for part in ("review", "validation")]
 sys.path.append(str(ROOT / "ai-platform/tests"))
 from investigation_comparison import usage_usd
-from publisher import LocalPulls, git, publish_one
+from publisher import LocalPulls, PublishError, git, publish_one
 from review import Client
 from worker import POMS, TREE, expected_snapshot, request as validation_request, validate
 
@@ -51,7 +51,8 @@ STAGES = (
     "investigation agent", "coding agent", "candidate persistence", "C12 validator images",
     "C12 independent validation", "C13 review and patch download", "C13 revalidation",
     "synthetic human approval", "local publication and fake pull request",
-    "C15 knowledge ingestion and retrieval", "C16 incident reporting", "cleanup",
+    "C15 knowledge ingestion and retrieval", "C16 incident reporting", "C17 dashboard browser",
+    "C17 operator script browser", "C17 published report browser", "C17 backend review action verification", "cleanup",
 )
 
 
@@ -128,6 +129,12 @@ class DemoStack(Stack):
     def start(self, name, command, environment, inputs, cwd=ROOT):
         if name == "bank":
             environment = {**environment, "MOCK_BANK_DEMO_SELECTOR_LAYOUT": "true"}
+        if name == "dashboard":
+            environment = {**environment,
+                "DASHBOARD_OPERATOR_TOKEN": self.workflow["INCIDENT_INVESTIGATION_OPERATOR_TOKEN"],
+                "DASHBOARD_REVIEWER_TOKEN": self.workflow["INCIDENT_REVIEW_REVIEWERS"].split(":", 1)[1],
+                "DASHBOARD_EVIDENCE_TOKEN": self.evidence_read_token(),
+            }
         super().start(name, command, environment, inputs, cwd)
 
     def prepare_classified_smoke_release(self):
@@ -423,7 +430,9 @@ def workflow(stack, report, live, cleanup):
         binding = {"run": original_validation["run"], "candidateHash": detail["candidateHash"]}
         request = str(uuid.uuid4())
         pending = reviewer.call(candidate + "/revalidate", method="POST", data={**binding, "request": request})
-        require(pending["state"] == "QUEUED", "Revalidation did not enqueue a fresh run")
+        duplicate = reviewer.call(candidate + "/revalidate", method="POST", data={**binding, "request": request})
+        require(pending["state"] == "QUEUED" and duplicate["run"] == request,
+                "Revalidation was not queued idempotently for its original request identifier")
         latest = validate_job(stack, candidate, images, info)
         detail = reviewer.call(candidate)
         require(latest["run"] == request and detail["previousValidations"][0]["run"] == original_validation["run"]
@@ -445,11 +454,25 @@ def workflow(stack, report, live, cleanup):
             remote = root / "remote.git"
             git(root, "clone", "--bare", "--no-local", "--", str(ROOT), str(remote))
             publisher = Client(stack.ports["incident"], stack.workflow["INCIDENT_REVIEW_PUBLISHER_TOKEN"])
+            class FailFirstPull(LocalPulls):
+                failed = False
+                def open(self, branch, commit, marker, title, body):
+                    if not self.failed:
+                        self.failed = True
+                        raise PublishError("GITHUB_FAILED")
+                    return super().open(branch, commit, marker, title, body)
+            pulls = FailFirstPull(root / "pulls.json")
+            failed_publication = publish_one(publisher, {"repo": ROOT, "manifests": stack.release,
+                                                         "repository": "bank-script-repair", "remote": str(remote),
+                                                         "pulls": pulls})
+            require(failed_publication is not None and failed_publication["publicationState"] == "FAILED",
+                    "The controlled fake publication failure was not persisted")
+            run_dashboard_browser(stack, "publication-retry", candidate, incident, detail["candidateHash"])
             published = publish_one(publisher, {"repo": ROOT, "manifests": stack.release,
                                                 "repository": "bank-script-repair", "remote": str(remote),
-                                                "pulls": LocalPulls(root / "pulls.json")})
+                                                "pulls": pulls})
             require(published is not None and published["publicationState"] == "PUBLISHED",
-                    "The local Git publication did not complete")
+                    "The retried local Git publication did not complete")
             commit, branch = published["commit"], published["branch"]
             require(git(remote, "rev-parse", branch).decode().strip() == commit
                     and git(remote, "rev-parse", commit + "^").decode().strip() == stack.configured["source"]
@@ -473,7 +496,7 @@ def workflow(stack, report, live, cleanup):
         with report.stage("C15 knowledge ingestion and retrieval") as info:
             c15 = asyncio.run(knowledge_demo(stack, base_url, operator, incident, candidate, info))
         with report.stage("C16 incident reporting") as info:
-            c16_reporting_demo(stack, base_url, operator, images, c15, info)
+            c16_reporting_demo(stack, base_url, operator, images, c15, info, report)
 
 
 async def knowledge_demo(stack, base_url, operator, incident, candidate, info):
@@ -537,7 +560,7 @@ async def knowledge_demo(stack, base_url, operator, incident, candidate, info):
             await embedding.close()
 
 
-def c16_reporting_demo(stack, investigation_base, operator, images, c15, info):
+def c16_reporting_demo(stack, investigation_base, operator, images, c15, info, report):
     incident, candidate = c15["incident"], c15["candidate"]
     submit = stack.url("incident") + f"/internal/v1/validation/{candidate}/submit"
     parse(submit, token=operator, method="POST", data={"profile": "SELECTOR"})
@@ -555,10 +578,28 @@ def c16_reporting_demo(stack, investigation_base, operator, images, c15, info):
         require(latest["run"] == request and detail["previousValidations"] and
                 detail["previousValidations"][-1]["run"] == initial["run"],
                 "C16 report candidate did not retain its initial validation history")
-        approval = reviewer.call(candidate + "/decision", method="POST", data={
-            "candidateHash": detail["candidateHash"], "run": latest["run"], "decision": "APPROVE",
-            "comment": "Synthetic C16 report verification after independent validation"})
-        require(approval["reviewer"] == "synthetic-demo" and approval["publicationState"] == "QUEUED",
+        with report.stage("C17 operator script browser") as execution:
+            # The dashboard execution check exercises the registered original script's
+            # successful path. Restore the failure layout immediately afterward so the
+            # remaining report continues to describe the captured incident accurately.
+            layout(stack, "v1")
+            try:
+                run_dashboard_browser(stack, "operator-run", candidate, incident, detail["candidateHash"])
+            finally:
+                layout(stack, "v2")
+            execution.update(incident=incident, candidate=candidate, result="SUCCESS",
+                             accounts=2, transactions=10, testedLayout="v1",
+                             incidentLayoutRestored="v2", originalScriptPreserved=True)
+        with report.stage("C17 dashboard browser") as browser:
+            run_dashboard_browser(stack, "review", candidate, incident, detail["candidateHash"])
+            approval = reviewer.call(candidate)
+            require(approval["review"] and approval["review"]["decision"] == "APPROVE"
+                    and approval["review"]["run"] == latest["run"],
+                    "Dashboard approval was not persisted against the validated candidate")
+            browser.update(candidate=candidate, candidateHash=detail["candidateHash"],
+                           approvedRun=approval["review"]["run"], patchDownload="passed",
+                           screenshot=str(stack.state/"dashboard"/"review-candidate.png"))
+        require(approval["review"]["reviewer"] == "synthetic-demo" and approval["review"]["publicationState"] == "QUEUED",
                 "C16 synthetic approval did not bind the candidate validation")
         with tempfile.TemporaryDirectory(prefix="c16-publication-", dir=stack.state) as folder:
             root=Path(folder); remote=root/"remote.git"
@@ -589,8 +630,8 @@ def c16_reporting_demo(stack, investigation_base, operator, images, c15, info):
     history=report_data["historicalKnowledge"]["matches"]
     require(any(match["candidate"]==c15["historicalCandidate"] and match["eligible"] for match in history),
             "C16 report omitted the eligible historical retrieval")
-    candidate=next((item for item in report_data["candidates"] if item["job"]==c15["candidate"]),None)
-    require(candidate and candidate["changedFiles"] and candidate["candidateDigest"],
+    candidate_record=next((item for item in report_data["candidates"] if item["job"]==c15["candidate"]),None)
+    require(candidate_record and candidate_record["changedFiles"] and candidate_record["candidateDigest"],
             "C16 report omitted the persisted Java candidate")
     checks=[item for item in report_data["validations"] if item["candidate"]==c15["candidate"]]
     require(len(checks)>=2 and all(item["status"]=="PASSED" for item in checks),
@@ -618,6 +659,84 @@ def c16_reporting_demo(stack, investigation_base, operator, images, c15, info):
                 actualApiChargesUsd=ai["actualApiChargesUsd"],summaryCount=summaries["total"],
                 timelineEvents=len(timeline["events"]),markdownBytes=len(markdown.encode()),
                 jsonReport=str(stack.state/"incident-report.json"),markdownReport=str(stack.state/"incident-report.md"))
+    with report.stage("C17 published report browser") as browser:
+        run_dashboard_browser(stack, "published", candidate, incident, detail["candidateHash"])
+        browser.update(incident=incident, publication="PUBLISHED_SIMULATED", markdownDownload="passed",
+                       screenshot=str(stack.state/"dashboard"/"published-incident.png"))
+    with report.stage("C17 backend review action verification") as info:
+        reviewer = Client(stack.ports["incident"], stack.workflow["INCIDENT_REVIEW_REVIEWERS"].split(":", 1)[1])
+        current = reviewer.call(candidate)
+        file = current["candidate"]["files"][0]
+        path = file["path"]
+        original = reviewer.call(candidate + "/source?path=" + urlencode({"path": path})[5:], binary=True).decode()
+        revised_source = original.rstrip() + "\n// Synthetic reviewer-only revision exercise.\n"
+        old_lines, new_lines = original.splitlines(), revised_source.splitlines()
+        patch = (f"--- a/{path}\n+++ b/{path}\n@@ -1,{len(old_lines)} +1,{len(new_lines)} @@\n" +
+                 "".join("-" + line + "\n" for line in old_lines) +
+                 "".join("+" + line + "\n" for line in new_lines))
+        revision_id = str(uuid.uuid4())
+        revision = reviewer.call(candidate + "/revision", method="POST", data={
+            "request": revision_id, "candidateHash": current["candidateHash"],
+            "summary": "Synthetic manual revision for dashboard review verification",
+            "files": [{"path": path, "originalSha256": file["originalSha256"],
+                       "candidateSha256": hashlib.sha256(revised_source.encode()).hexdigest()}], "diff": patch})
+        require(revision["job"] == revision_id and revision["state"] == "QUEUED",
+                "Manual patch revision was not persisted as a fresh validation candidate")
+        port, token = stack.ports["incident"], stack.workflow["INCIDENT_VALIDATION_WORKER_TOKEN"]
+        claim = validation_request(port, token, "claim")
+        require(claim is not None and claim["candidate"]["job"] == revision_id,
+                "C12 did not claim the manually revised candidate")
+        key = claim["key"]
+        options = type("ValidationOptions", (), {"repo": ROOT, "manifests": stack.release,
+            "repository": "bank-script-repair", "bank_image": images[0], "java_image": images[1], "seconds": 240})()
+        validation_report = validate(claim["candidate"], claim["profile"], options,
+            progress=lambda stage: validation_request(port, token, revision_id + "/progress",
+                                                        {"key": key, "stage": stage}))
+        revision_status = validation_request(port, token, revision_id + "/finish",
+                                               {"key": key, "report": validation_report})
+        require(not revision_status["approvalEligible"],
+                "The unchanged original behavior unexpectedly passed the target failure oracle")
+        rejected = reviewer.call(revision_id + "/decision", method="POST", data={
+            "decision": "REJECT", "candidateHash": revision_status["candidateHash"],
+            "run": revision_status["run"], "comment": "Synthetic revision fails the independent behavior check"})
+        require(rejected["decision"] == "REJECT", "Backend did not persist the explicit rejection")
+        stale = {"decision": "APPROVE", "candidateHash": "0" * 64,
+                 "run": current["validation"]["run"], "comment": "Stale digest probe"}
+        try:
+            reviewer.call(candidate + "/decision", method="POST", data=stale)
+            raise RuntimeError("A stale candidate digest unexpectedly changed the approval")
+        except Exception as error:
+            from review import ApiError
+            require(isinstance(error, ApiError) and error.status == 409,
+                    "Stale approval was not rejected with HTTP 409")
+        info.update(manualRevision=revision_id, validation=revision_status["state"],
+                    rejection=rejected["decision"], staleApproval="HTTP 409", publicationRetry="passed")
+
+
+def run_dashboard_browser(stack, phase, candidate, incident, candidate_hash):
+    env = dict(os.environ, C17_PHASE=phase, C17_BASE_URL=stack.url("dashboard"),
+               C17_REVIEWER_PASSWORD=stack.settings["DASHBOARD_REVIEWER_PASSWORD"],
+               C17_OPERATOR_PASSWORD=stack.settings["DASHBOARD_OPERATOR_PASSWORD"],
+               C17_CANDIDATE=candidate, C17_CANDIDATE_HASH=candidate_hash,
+               C17_INCIDENT=incident, C17_SCREENSHOTS=os.environ.get("C17_SCREENSHOTS", str(ROOT / ".local/c17-final-screenshots")))
+    # Prefer a locally installed browser when available; otherwise Playwright's pinned browser is used.
+    for browser in (Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                    Path("/usr/bin/chromium"), Path("/usr/bin/google-chrome")):
+        if browser.is_file():
+            env["C17_BROWSER_EXECUTABLE"] = str(browser)
+            break
+    result = subprocess.run(["npm", "run", "e2e", "--", "--config", "playwright.config.ts"],
+                            cwd=ROOT / "dashboard", env=env, capture_output=True, text=True, timeout=90)
+    if result.returncode:
+        diagnostic = (result.stdout + "\n" + result.stderr)[-24000:]
+        log = stack.state / ("dashboard-" + phase + ".log")
+        descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w") as output:
+            output.write(diagnostic)
+        message = next((line.strip() for line in reversed(diagnostic.splitlines())
+                        if "Error:" in line or "Timed out" in line or "failed" in line.lower()),
+                       "Playwright assertion failed")
+        raise RuntimeError("Playwright " + phase + " failed: " + message[:220])
 
 
 def configuration(live):

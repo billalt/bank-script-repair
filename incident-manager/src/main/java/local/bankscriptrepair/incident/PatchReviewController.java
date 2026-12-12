@@ -72,6 +72,15 @@ class PatchReviewController {
                 .body(candidate.diff().getBytes(StandardCharsets.UTF_8));
     }
 
+    @GetMapping(value = "/{job}/source", produces = "text/plain;charset=UTF-8")
+    ResponseEntity<byte[]> source(@PathVariable("job") UUID job, @RequestParam("path") String path,
+                                  HttpServletRequest request) {
+        reviewer(request);
+        var bytes = review.pinnedSource(job, path).getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > 262144) throw RepairQueue.invalid();
+        return ResponseEntity.ok().header("Cache-Control", "no-store").body(bytes);
+    }
+
     @PostMapping("/{job}/revalidate")
     ResponseEntity<PatchValidation.Status> revalidate(@PathVariable("job") UUID job, HttpServletRequest request) {
         reviewer(request);

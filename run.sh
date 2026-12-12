@@ -3,6 +3,15 @@ set -eu
 cd "$(dirname "$0")"
 case "${1:-help}" in
   up|down|restart|status|logs|test) exec ./dev.sh "$@" ;;
+  dashboard)
+    case "${2:-up}" in
+      up|url) ./dev.sh up; python3 -B infrastructure/local/dashboard_cli.py url ;;
+      credentials) exec python3 -B infrastructure/local/dashboard_cli.py credentials ;;
+      test) (cd dashboard && npm test && npm run build); exec python3 -B infrastructure/local/dashboard_test.py ;;
+      e2e) exec uv run --project ai-platform --locked --no-dev python -B infrastructure/local/demo.py ;;
+      *) echo "Usage: ./run.sh dashboard [up|open|credentials|test|e2e]" >&2; exit 2 ;;
+    esac
+    ;;
   demo) shift; exec uv run --project ai-platform --locked --no-dev python -B infrastructure/local/demo.py "$@" ;;
   report) shift; exec python3 -B infrastructure/local/report.py "$@" ;;
   reporting)
@@ -20,7 +29,7 @@ case "${1:-help}" in
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up|down|restart|status|logs [service]|test|demo [--live-ai]|report <incident-uuid> [--markdown]|reporting test|knowledge prepare|smoke|index|test|help"
+    echo "Usage: ./run.sh up|down|restart|status|logs [service]|test|demo [--live-ai]|dashboard [up|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|knowledge prepare|smoke|index|test|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

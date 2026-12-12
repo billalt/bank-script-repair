@@ -1,3 +1,42 @@
-# Dashboard
+# Local React dashboard
 
-Reserved for the local interface for inspecting simulator runs, diagnostics, snapshots, and eventual repair proposals.
+C17 adds a desktop-first React, TypeScript, Vite, and Tailwind dashboard served by a small Python standard-library gateway. TanStack Query handles bounded REST requests and polling, Recharts renders complete incident aggregates, and Lucide provides icons. Dependencies are pinned in `package-lock.json`.
+
+## Start and sign in
+
+```sh
+./run.sh dashboard up
+./run.sh dashboard credentials
+```
+
+The first command starts the normal managed stack and prints its URL, `http://127.0.0.1:<DEV_DASHBOARD_PORT>` (default port 18084). Use the displayed reviewer or operator credential from the second command. Passwords and backend service tokens are stored in the ignored, mode-0600 `.local/dev/environment.json`; the credential command deliberately prints only the two local login passwords. The browser receives a short-lived HttpOnly, SameSite session cookie and a same-origin CSRF token, never backend tokens.
+
+`./run.sh down`, `restart`, `status`, and `logs dashboard` manage the gateway through the same owner socket and service lifecycle as the existing local applications. `DEV_DASHBOARD_PORT` selects its loopback port on first setup. `./run.sh dashboard test` runs focused frontend, production-build, and gateway checks. `./run.sh demo` runs the real cross-service workflow and Playwright browser review; its model and publication adapters remain deterministic and simulated by default.
+
+## Pages
+
+- **Overview** — persisted recent incidents, recorded usage, budget reservations, and an incident-state chart. The gateway scans all report pages up to 2,000 incidents; when the bounded aggregate cannot be complete it reports the chart and counts as unavailable.
+- **Incidents** — compact paginated list with direct incident links and a full-width detail view. Tabs separate Summary, Investigation, Evidence, Historical Knowledge, Repair, Validation, and Timeline. Findings distinguish supported facts from hypotheses, with raw JSON available only in a collapsed debug view. Repeated historical candidates are grouped while preserving which agent retrieved each result; cosine similarity is a retrieval score, not confidence.
+- **Repair review** — C13 review queue and exact candidate diff in unified or side-by-side view with Java syntax colors, pinned source and candidate digests, C16 evidence context and advisory historical knowledge, validation history, patch download, revalidation, approval/rejection, publication retry, and bounded manual source revisions. Backend authorization and eligibility remain authoritative.
+- **Banks & scripts** — registered NGWI artifacts and an explicitly confirmed run request. The request is synchronous; no progress percentage is invented, and ambiguous failures are not retried.
+- **Reports & AI usage** — recorded dispatches/tokens and distinct reserved, estimated, and actual cost fields. Unknown values remain unavailable.
+- **Evidence** — requires an incident and a persisted evidence reference before reading snapshot metadata or sanitized HTML. HTML is rendered as inert escaped text.
+- **System health** — actual application readiness probes where exposed; unsupported infrastructure/worker health remains `UNKNOWN`.
+
+## Gateway security
+
+The gateway binds only to IPv4 loopback and accepts only the configured loopback Host value. It uses explicit routes and methods rather than a general proxy, separates operator and reviewer dashboard roles, requires an authenticated session for health and service data, applies same-origin and CSRF checks to mutations, limits request/response sizes and upstream timeouts, and returns bounded generic upstream errors. Evidence reads are authorized against the C16 incident report before the separate snapshot credential is used. The operator, reviewer, evidence-read, and publisher credentials remain distinct; publisher credentials are not passed to the gateway. HTML, source, findings, and model text are always escaped by React.
+
+The standard managed stack has C16 reporting and NGWI enabled. C13 review endpoints show as unavailable when their C11/C12 workflow configuration is not enabled in that stack; the integrated demo enables the existing synthetic worker/reviewer configuration. No model is silently enabled. The default demo uses zero paid LLM/embedding calls and fake GitHub publication.
+
+## Development
+
+```sh
+cd dashboard
+npm ci
+npm test
+npm run build
+npx playwright install chromium   # one-time browser setup
+```
+
+The full Playwright test is driven by `./run.sh demo`, which starts actual managed services and supplies the run-scoped test identifiers privately. Browser reports and screenshots are written under ignored `.local/ngwi-test-*/dashboard/` directories. The reviewed C17 polish captures are in `.local/c17-final-screenshots/` (overview in dark and light themes, banks/scripts, incident tabs, findings/history, evidence, repair diff, validation, timeline, usage, health, and publication report).

@@ -354,6 +354,21 @@ class InvestigationQueue {
                 .optional().orElseThrow(RepairQueue::conflict);
     }
 
+    String pinnedSource(UUID investigation, String path) {
+        if (path == null || !path.matches("bank-scripts/mock-bank-v1/src/(?:main|test)/java/[A-Za-z0-9_./-]{1,240}\\.java"))
+            throw RepairQueue.invalid();
+        var job = job(investigation, false);
+        if (job.parent() != null || !"COMPLETED".equals(job.state())) throw RepairQueue.conflict();
+        try {
+            var entry = evidence.inventory(job.pin().source()).stream()
+                    .filter(file -> path.equals(file.path()) && JavaRepairWorkspace.editable(file))
+                    .findFirst().orElseThrow(RepairQueue::conflict);
+            return evidence.sourceText(entry);
+        } catch (java.io.IOException | IllegalArgumentException unavailable) {
+            throw RepairQueue.conflict();
+        }
+    }
+
     // Review calls this inside its validation-row transaction so approval and activation serialize.
     void requireCurrentCandidate(UUID id, JavaRepairWorkspace.Candidate candidate) {
         var job = job(id, false);

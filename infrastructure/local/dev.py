@@ -48,7 +48,7 @@ BUILD_GROUPS = {
 BUILD_PROFILES = {"worker-context": "docker-worker", "bank-script": "artifact-bundle"}
 APPS = ("snapshot-service", "ngwi-simulator", "incident-manager")
 SERVICES = ("redis", "postgres", "minio", "kafka")
-HOST_SERVICES = ("bank", "snapshot", "ngwi", "incident")
+HOST_SERVICES = ("bank", "snapshot", "ngwi", "incident", "dashboard")
 DATA_MOUNTS = {
     "redis": ("redis-sampling", "/data"),
     "postgres": ("snapshot-postgres", "/var/lib/postgresql/data"),
@@ -65,10 +65,12 @@ PORTS = {
     "console": (29001, ("SNAPSHOT_MINIO_CONSOLE_PORT",)),
     "kafka": (19092, ("SNAPSHOT_KAFKA_PORT",)),
     "incident": (18083, ("DEV_INCIDENT_PORT",)),
+    "dashboard": (18084, ("DEV_DASHBOARD_PORT",)),
 }
 SECRETS = ("SNAPSHOT_DB_USER", "SNAPSHOT_DB_PASSWORD", "SNAPSHOT_MINIO_ROOT_USER",
            "SNAPSHOT_MINIO_ROOT_PASSWORD", "SNAPSHOT_S3_ACCESS_KEY", "SNAPSHOT_S3_SECRET_KEY",
-           "SNAPSHOT_API_TOKEN", "NGWI_EVIDENCE_ALIAS_KEY", "MOCK_BANK_SESSION_SECRET")
+           "SNAPSHOT_API_TOKEN", "NGWI_EVIDENCE_ALIAS_KEY", "MOCK_BANK_SESSION_SECRET",
+           "DASHBOARD_OPERATOR_PASSWORD", "DASHBOARD_REVIEWER_PASSWORD", "DASHBOARD_REVIEWER_TOKEN")
 OPERATOR_TOKEN = "INCIDENT_INVESTIGATION_OPERATOR_TOKEN"
 LABEL = "local.ngwi.owner"
 SELECTORS = "loginForm,sign-in-form,accountsList,transactionsTable"
@@ -210,12 +212,12 @@ class Stack:
         self.network = project + "-worker"
         self.overlay = state / "compose.json"
 
-    def cmd(self, args, timeout=30, env=None, capture=False, check=True, private=False, input=None, umask=-1):
+    def cmd(self, args, timeout=30, env=None, capture=False, check=True, private=False, input=None, umask=-1, cwd=ROOT):
         # Docker, build and TLS commands may be interrupted without leaving a
         # usable cache record. The next run verifies actual resources.
         with self.log_path.open("ab") as log:
             result = subprocess.run(
-                [str(arg) for arg in args], cwd=ROOT,
+                [str(arg) for arg in args], cwd=cwd,
                 env=dict(os.environ, **(env or {})), input=input, timeout=timeout, umask=umask,
                 stdout=subprocess.PIPE if capture else (subprocess.DEVNULL if private else log),
                 stderr=subprocess.PIPE if private else log,
@@ -303,6 +305,13 @@ class Stack:
             if OPERATOR_TOKEN not in self.settings:
                 self.settings[OPERATOR_TOKEN] = secrets.token_hex(32)
                 save(self.config, self.settings)
+            changed = False
+            for key in ("DASHBOARD_OPERATOR_PASSWORD", "DASHBOARD_REVIEWER_PASSWORD", "DASHBOARD_REVIEWER_TOKEN"):
+                if key not in self.settings:
+                    self.settings[key] = secrets.token_urlsafe(24)
+                    changed = True
+            if changed:
+                save(self.config, self.settings)
             if not all(re.fullmatch(r"[A-Za-z0-9_-]{6,128}", self.settings.get(key, "")) for key in SECRETS):
                 raise RuntimeError("Persisted credentials are incomplete or invalid")
             if not re.fullmatch(r"[A-Za-z0-9_-]{64,128}", self.settings.get(OPERATOR_TOKEN, "")):
@@ -349,6 +358,7 @@ class Stack:
             return False
         self.ports = {**{name: default for name, (default, _) in PORTS.items()}, **self.settings["ports"]}
         self.env = {key: self.settings[key] for key in SECRETS}
+        self.env[OPERATOR_TOKEN] = self.settings[OPERATOR_TOKEN]
         cluster_id = base64.urlsafe_b64encode(bytes.fromhex(self.settings["owner"])).decode().rstrip("=")
         self.env.update(SNAPSHOT_KAFKA_CLUSTER_ID=cluster_id, SNAPSHOT_KAFKA_PORT=str(self.ports["kafka"]),
                         NGWI_REDIS_PORT=str(self.ports["redis"]), SNAPSHOT_DB_PORT=str(self.ports["postgres"]),
@@ -378,7 +388,7 @@ class Stack:
         return f"{scheme}://127.0.0.1:{self.ports[name]}"
 
     def prerequisites(self):
-        for tool in ("java", "docker", "uv", "openssl"):
+        for tool in ("java", "docker", "uv", "openssl", "node", "npm"):
             if shutil.which(tool) is None:
                 raise RuntimeError(f"Required executable missing: {tool}")
         # Java writes version and properties to stderr.
@@ -840,7 +850,44 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         if name == "snapshot":
             return isinstance(json.loads(http(self.url(name) + "/internal/v1/snapshots/orphans?limit=1",
                                               token=self.env["SNAPSHOT_API_TOKEN"])), dict)
+        if name == "dashboard":
+            # Readiness only checks gateway liveness; dependency health is authenticated in the UI.
+            return json.loads(http(self.url(name) + "/api/session")).get("authenticated") is False
         return json.loads(http(self.url(name) + "/actuator/health"))["status"] == "UP"
+
+    def dashboard_build(self):
+        dashboard = ROOT / "dashboard"
+        lock = dashboard / "package-lock.json"
+        if not lock.is_file():
+            raise RuntimeError("Dashboard package-lock.json is required")
+        marker = self.state / "dashboard-build.sha256"
+        source = fingerprint([dashboard / "src", dashboard / "index.html", dashboard / "package.json",
+                              dashboard / "package-lock.json", dashboard / "vite.config.ts", dashboard / "tsconfig.json"])
+        if marker.exists() and marker.read_text().strip() == source and (dashboard / "dist/index.html").is_file():
+            return
+        if not (dashboard / "node_modules/.package-lock.json").is_file():
+            self.cmd(["npm", "ci", "--no-audit", "--no-fund"], cwd=dashboard, timeout=600)
+        self.cmd(["npm", "run", "build"], cwd=dashboard, timeout=300)
+        atomic(marker, (source + "\n").encode())
+
+    def dashboard_environment(self):
+        return {
+            "DASHBOARD_PORT": str(self.ports["dashboard"]),
+            "DASHBOARD_INCIDENT_URL": self.url("incident"),
+            "DASHBOARD_NGWI_URL": self.url("ngwi"),
+            "DASHBOARD_SNAPSHOT_URL": self.url("snapshot"),
+            "DASHBOARD_BANK_URL": self.url("bank"),
+            "DASHBOARD_BANK_CA": str(self.ca),
+            "DASHBOARD_POSTGRES_PORT": str(self.ports["postgres"]),
+            "DASHBOARD_KAFKA_PORT": str(self.ports["kafka"]),
+            "DASHBOARD_REDIS_PORT": str(self.ports["redis"]),
+            "DASHBOARD_MINIO_PORT": str(self.ports["minio"]),
+            "DASHBOARD_OPERATOR_TOKEN": self.settings[OPERATOR_TOKEN],
+            "DASHBOARD_REVIEWER_TOKEN": self.settings["DASHBOARD_REVIEWER_TOKEN"],
+            "DASHBOARD_OPERATOR_PASSWORD": self.settings["DASHBOARD_OPERATOR_PASSWORD"],
+            "DASHBOARD_REVIEWER_PASSWORD": self.settings["DASHBOARD_REVIEWER_PASSWORD"],
+            "DASHBOARD_EVIDENCE_TOKEN": self.evidence_read_token(),
+        }
 
     def start(self, name, command, environment, inputs, cwd=ROOT):
         spec_path = self.state / (name + ".launch")
@@ -925,6 +972,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         print("Starting Redis, PostgreSQL, MinIO and Kafka", flush=True)
         self.infrastructure()
         self.build(rebuild)
+        self.dashboard_build()
         policy_inputs = self.prepare_normalization_policies()
         release_inputs = self.prepare_classified_smoke_release()
         self.start("bank", [self.venv / "bin/python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
@@ -958,6 +1006,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         self.start("incident", ["java", "-jar", self.app_jars["incident-manager"],
                                 f'--server.port={self.ports["incident"]}'],
                    self.incident_environment(), [self.app_jars["incident-manager"], *policy_inputs, *release_inputs])
+        self.start("dashboard", [sys.executable, "-B", ROOT / "dashboard/gateway.py"],
+                   self.dashboard_environment(), [ROOT / "dashboard/gateway.py", *sorted((ROOT / "dashboard/dist").rglob("*"))])
 
     def down(self):
         if self.setup():
@@ -1003,7 +1053,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                     output = stream.read().decode(errors="replace")
                     if self.config.exists():
                         settings = read(self.config)
-                        for key in SECRETS:
+                        for key in (*SECRETS, OPERATOR_TOKEN):
                             output = output.replace(settings[key], "[redacted]")
                     print("\n".join(output.replace("demo_password", "[redacted]").splitlines()[-100:]))
 
@@ -1323,6 +1373,8 @@ def main():
             if testing:
                 print(f"Isolated smoke state: {base}", flush=True)
                 try:
+                    stack.cmd(["npm", "test"], cwd=ROOT / "dashboard", timeout=180)
+                    stack.cmd([sys.executable, "-B", LOCAL / "dashboard_test.py"], timeout=60)
                     try:
                         stack.up()
                     except DockerNetworkPoolExhausted:

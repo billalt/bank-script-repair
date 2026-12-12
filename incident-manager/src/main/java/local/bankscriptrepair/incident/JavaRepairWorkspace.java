@@ -122,7 +122,7 @@ final class JavaRepairWorkspace {
         return new Receipt(id, "OK", FailureEvent.JSON.valueToTree(data), List.of());
     }
 
-    private static boolean editable(InvestigationEvidence.Entry entry) {
+    static boolean editable(InvestigationEvidence.Entry entry) {
         return !entry.sdk() && EDITABLE.matcher(entry.path()).matches()
                 && !entry.path().startsWith("bank-scripts/bank-script-api/");
     }
