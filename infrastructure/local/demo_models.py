@@ -22,6 +22,48 @@ def receipts(history):
     return {turn["choice"]["tool"]: turn["receipt"] for turn in history if turn["receipt"]["status"] == "OK"}
 
 
+def restore_compacted_history(context):
+    """Restore the small receipt view needed by deterministic fixtures after prompt compaction."""
+    history = context.get("untrustedToolHistory", [])
+    if not history or "choice" in history[0]:
+        return history
+    overview = context.get("evidenceOverview", {})
+    files = overview.get("sourceFiles", [])
+    excerpts = {item.get("evidence"): item for item in overview.get("sourceExcerpts", [])}
+    snapshots = {item.get("evidence"): item for item in overview.get("snapshots", [])}
+    runs = overview.get("runSignals", [])
+    tokens = overview.get("trustedSelectorTokens", [])
+    restored = []
+    for item in history:
+        tool, evidence, status = item.get("tool"), item.get("evidence"), item.get("status")
+        data = {}
+        source_ranges = []
+        if tool == "INCIDENT":
+            incident = overview.get("incident") or {}
+            data = {"classification": incident.get("classification"), "sourceFiles": files}
+        elif tool == "RUN_EVIDENCE" and runs:
+            signal = runs[-1]
+            data = {"events": signal.get("events", []), "failureFrames": signal.get("failureFrames", [])}
+        elif tool == "SEARCH_SOURCE":
+            data = {"files": files, "hits": overview.get("sourceHits", [])}
+        elif tool in ("READ_SOURCE", "READ_SDK"):
+            excerpt = excerpts.get(evidence)
+            if excerpt:
+                span = {"file": excerpt.get("file"), "first": excerpt.get("first"), "last": excerpt.get("last")}
+                data = {"file": next((file for file in files if file.get("id") == span["file"]), {}),
+                        "range": span, "lines": excerpt.get("excerpt", "").splitlines()}
+                source_ranges = [span]
+        elif tool == "SNAPSHOT":
+            snapshot = snapshots.get(evidence, {})
+            selector_tokens = [{key: entry[key] for key in ("token", "tag", "attribute", "provenance")}
+                               for entry in tokens if entry.get("evidence") == evidence]
+            data = {"selectorTokens": selector_tokens,
+                    "sanitizedHtml": "<" + "><".join(snapshot.get("tagSequence", [])) + ">"}
+        receipt = {"id": evidence, "status": status, "data": data, "sourceRanges": source_ranges}
+        restored.append({"step": item.get("step"), "choice": {"tool": tool, "arguments": {}}, "receipt": receipt})
+    return restored
+
+
 def require_successful_tools(history):
     for turn in history:
         if turn["receipt"]["status"] != "OK":
@@ -31,7 +73,7 @@ def require_successful_tools(history):
 class InvestigationFixture:
     async def complete(self, model, system, data, schema, output_cap):
         context = json.loads(data)
-        history = context["untrustedToolHistory"]
+        history = restore_compacted_history(context)
         try:
             require_successful_tools(history)
         except RuntimeError:
