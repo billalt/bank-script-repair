@@ -84,7 +84,9 @@ def restore_compacted_history(context, history_key="untrustedToolHistory"):
             data = {"selectorTokens": selector_tokens,
                     "sanitizedHtml": "<" + "><".join(snapshot.get("tagSequence", [])) + ">"}
         receipt = {"id": evidence, "status": status, "data": data, "sourceRanges": source_ranges}
-        restored.append({"step": item.get("step"), "choice": {"tool": tool, "arguments": {}}, "receipt": receipt})
+        restored.append({"step": item.get("step"),
+                         "choice": {"tool": tool, "arguments": item.get("arguments", {})},
+                         "receipt": receipt})
     return restored
 
 

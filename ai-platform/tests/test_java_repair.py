@@ -15,21 +15,48 @@ def turn(step, tool, arguments, data, ranges=()):
 class JavaRepairPolicyTest(unittest.TestCase):
     def test_source_inventory_growth_compacts_excerpts_without_exceeding_context_cap(self):
         files, history = [], []
-        for index in range(10):
-            file = {"id": f"f{index}", "path": f"bank/src/main/java/pkg/Code{index}.java",
-                    "digest": f"{index:x}" * 64, "bytes": 1400, "sdk": False, "editable": True}
-            span = {"file": file["id"], "first": 100 + index, "last": 100 + index}
+        for index in range(8):
+            test = index % 2 == 1
+            path = ("bank-scripts/mock-bank-v1/src/test/java/local/bankscriptrepair/" if test else
+                    "bank-scripts/mock-bank-v1/src/main/java/local/bankscriptrepair/") + f"pkg/Code{index}.java"
+            file = {"id": f"f{index}", "path": path, "digest": f"{index:x}" * 64,
+                    "bytes": 1400, "sdk": False, "editable": True}
             files.append(file)
-            history.append(turn(index + 1, "READ_SOURCE", span,
+        history.append(turn(1, "INCIDENT", {}, {"classification": {"category": "LAYOUT_CANDIDATE"},
+                                                 "sourceFiles": files}))
+        history.append(turn(2, "RUN_EVIDENCE", {"offset": 0},
+                            {"events": [{"kind": "MATCH_COUNT", "count": 0}],
+                             "failureFrames": [{"site": "SCRIPT_ENTRY", "line": 104}],
+                             "truncated": False, "snapshotsOmitted": False}))
+        history.append(turn(3, "SNAPSHOT", {"id": "anchor", "offset": 0},
+                            {"observation": "anchor", "contentSha256": "a" * 64, "offset": 0,
+                             "total": 1500, "sanitizedHtml": "<form>" + "x" * 1490,
+                             "selectorTokens": [{"tag": "form", "attribute": "id", "token": "signin",
+                                                 "provenance": "TRUSTED_LITERAL"}]}))
+        step = 4
+        for index, file in enumerate(files[:7]):
+            first = 100 + index
+            span = {"file": file["id"], "first": first, "last": first}
+            history.append(turn(step, "READ_SOURCE", span,
                                 {"file": file, "range": span, "lines": [f"line{index} " + "x" * 1390]}, [span]))
-        content = prompt({"findings": {}, "evidence": history}, [], 0, None)
+            step += 1
+        findings = {"facts": [{"statement": "Observed failure evidence." * 5, "evidence": ["e2"]}],
+                    "hypotheses": [{"cause": "A plausible cause." * 12, "impact": "Affected operation." * 12,
+                                    "evidence": ["e2"], "counterEvidence": [],
+                                    "source": [{"evidence": "e4", "file": "f0", "first": 104, "last": 104}]}],
+                    "unresolved": [], "plan": [{"change": "Update the implementation." * 12,
+                                                   "test": "Check the preserved contract." * 12,
+                                                   "source": [{"evidence": "e4", "file": "f0", "first": 104,
+                                                               "last": 104}]}]}
+        content = prompt({"findings": findings, "evidence": history}, [], 0, None)
         self.assertIsNotNone(content)
         self.assertLessEqual(input_cap(INSTRUCTIONS, content, RepairDecision), INPUT_CAP)
         context = json.loads(content)
         excerpts = context["evidenceOverview"]["sourceExcerpts"]
         self.assertTrue(any(item.get("excerptTruncated") for item in excerpts))
         shortened = next(item for item in excerpts if item.get("excerptTruncated"))
-        self.assertEqual("0" * 64, shortened["digest"])
+        self.assertEqual("0" * 64, next(file["digest"] for file in context["evidenceOverview"]["sourceFiles"]
+                                         if file["id"] == shortened["file"]))
         span = {"evidence": shortened["evidence"], "file": shortened["file"],
                 **shortened["visibleRanges"][0]}
         self.assertIn(span, context["citationGuide"]["sourceRanges"])
@@ -85,8 +112,8 @@ class JavaRepairPolicyTest(unittest.TestCase):
         ]
         result = json.loads(prompt(investigation, current, 3, None))
         review = result["candidateReview"]
-        self.assertEqual([{"file": "f1", "path": test["path"], "read": True, "edited": False},
-                          {"file": "f2", "path": unread["path"], "read": False, "edited": False}],
+        self.assertEqual([{"file": "f1", "read": True, "edited": False},
+                          {"file": "f2", "read": False, "edited": False}],
                          review["testFiles"])
         self.assertEqual([{"file": "f1", "line": 4, "literal": '"retired status"', "evidence": "r-e2"}],
                          review["remainingReferencesToRemovedLiterals"])

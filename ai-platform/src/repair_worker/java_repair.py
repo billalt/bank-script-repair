@@ -193,6 +193,18 @@ def prompt(repair, turns, last_step, correction, historical=None):
         "stagedEdits": list(staged.values()),
         "untrustedEvidence": visible,
     }
+    # Paths already appear in the verified source inventory; avoid repeating
+    # them for each candidate test when the shared evidence overview is large.
+    envelope["candidateReview"]["testFiles"] = [
+        {key: item[key] for key in ("file", "read", "edited")}
+        for item in envelope["candidateReview"]["testFiles"]
+    ]
+    inventory_ids = {file["id"] for file in overview["sourceFiles"]}
+    for excerpt in overview["sourceExcerpts"]:
+        if excerpt.get("file") in inventory_ids:
+            # Path and digest are retained once in sourceFiles, keyed by this file ID.
+            excerpt.pop("path", None)
+            excerpt.pop("digest", None)
     if correction is not None:
         code = correction["diagnostic"]
         guidance = REPAIR_GUIDANCE.get(code) or CORRECTION_GUIDANCE[code]
@@ -209,6 +221,12 @@ def prompt(repair, turns, last_step, correction, historical=None):
         if index < len(evidence):
             receipt = evidence[index]["receipt"]
             evidence[index]["receipt"] = {**receipt, "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}
+    envelope["untrustedEvidence"] = [
+        {"step": turn["step"], "tool": turn["choice"]["tool"],
+         "arguments": turn["choice"].get("arguments", {}),
+         "evidence": turn["receipt"]["id"], "status": turn["receipt"]["status"]}
+        for turn in evidence
+    ]
     # The expanded evidence overview is shared with investigation. If source
     # inventory and parent receipts leave too little room, retain cited lines
     # in bounded excerpts instead of stopping the coding job.
@@ -244,6 +262,8 @@ def prompt(repair, turns, last_step, correction, historical=None):
             content = payload(envelope)
             if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
                 return pack_history(envelope, historical, fits)
+    print(f"coding context compaction exhausted input cap measured={input_cap(INSTRUCTIONS, payload(envelope), RepairDecision)} "
+          f"limit={INPUT_CAP}", flush=True)
     return None
 
 
