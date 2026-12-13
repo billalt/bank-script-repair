@@ -72,6 +72,9 @@ class JavaRepairPolicyTest(unittest.TestCase):
         shortened = next(item for item in excerpts if item.get("excerptTruncated"))
         self.assertEqual("0" * 64, next(file["digest"] for file in context["evidenceOverview"]["sourceFiles"]
                                          if file["id"] == shortened["file"]))
+        targeted_test = next(item for item in excerpts if item["evidence"] == "r-e5")
+        self.assertIn("assert old selector", targeted_test["excerpt"])
+        self.assertIn("assert negative case", targeted_test["excerpt"])
         span = {"evidence": shortened["evidence"], "file": shortened["file"],
                 **shortened["visibleRanges"][0]}
         self.assertIn(span, context["citationGuide"]["sourceRanges"])

@@ -244,8 +244,18 @@ def prompt(repair, turns, last_step, correction, historical=None):
             for child in value:
                 collect(child)
     collect(repair.get("findings", {}))
+    current_ranges = {}
+    for turn in current:
+        choice = turn["choice"]
+        if choice["tool"] != "READ_SOURCE":
+            continue
+        args = choice.get("arguments", {})
+        if (isinstance(args.get("file"), str) and type(args.get("first")) is int
+                and type(args.get("last")) is int and 0 < args["last"] - args["first"] < 20):
+            current_ranges.setdefault(args["file"], []).extend(range(args["first"], args["last"] + 1))
     for item in excerpts:
         preferred = [line for file, line in citations if file == item.get("file")]
+        preferred.extend(current_ranges.get(item.get("file"), []))
         preferred.extend(edit["first"] for edit in staged.values() if edit["file"] == item.get("file"))
         original = item.copy()
         for budget in (900, 700, 500, 350, 200, 100, 75, 50):
