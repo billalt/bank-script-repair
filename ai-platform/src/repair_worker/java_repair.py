@@ -224,8 +224,9 @@ def prompt(repair, turns, last_step, correction, historical=None):
             receipt = evidence[index]["receipt"]
             evidence[index]["receipt"] = {**receipt, "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}
     envelope["untrustedEvidence"] = [
-        {"tool": turn["choice"]["tool"],
-         "evidence": turn["receipt"]["id"], "status": turn["receipt"]["status"]}
+        {"tool": turn["choice"]["tool"], "evidence": turn["receipt"]["id"],
+         "ok": turn["receipt"]["status"] == "OK",
+         **({} if turn["receipt"]["status"] == "OK" else {"status": turn["receipt"]["status"]})}
         for turn in evidence
     ]
     for compact, turn in zip(envelope["untrustedEvidence"], evidence, strict=True):

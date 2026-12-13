@@ -59,7 +59,8 @@ def restore_compacted_history(context, history_key="untrustedToolHistory"):
         return restored
     restored = []
     for item in history:
-        tool, evidence, status = item.get("tool"), item.get("evidence"), item.get("status")
+        tool, evidence = item.get("tool"), item.get("evidence")
+        status = item.get("status", "OK" if item.get("ok") is True else "UNKNOWN")
         data = {}
         source_ranges = []
         if tool == "INCIDENT":
