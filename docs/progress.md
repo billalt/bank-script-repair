@@ -4,6 +4,14 @@
 
 The project is a local proof of concept for learning and demonstrating autonomous investigation and Java bank script repair. Current gates assess representative synthetic cases and working end-to-end behavior. Earlier production and scale assessments remain historical context.
 
+### C11.2 evidence and context management follow-up · 2026-12-13
+
+- Replayed the persisted first live investigation offline from its ten saved turns. Source excerpts returned in early turns were omitted from later provider context while their evidence IDs remained; the final abstention accurately noted the missing context. The READ_SOURCE chain also omitted the referenced selector-constant class because it was absent from the release source manifest. The job never requested the pinned successful V1 baseline, so its availability was not tested. This task made no provider request and changed no persisted records.
+- Context compaction now preserves bounded source text together with receipt ID, file, digest and exact line range, plus critical runtime match/navigation signals, frames and sanitizer provenance. Raw HTML, redundant receipt detail and repeated receipt payloads are compacted first. Pinned baseline state is explicitly distinguished from retrieval and verified unavailability.
+- Incident Manager discovers bounded related Java source from the attested local Git commit. Discovered entries are digest-verified and read-only; candidate-edit authorization and immutable release metadata are unchanged. The worker flags repeated identical successful evidence requests with `INVESTIGATION_DUPLICATE_REQUEST`, allowing its existing correction mechanism to guide the next decision.
+- Exact-prefix replay builds all ten original model contexts offline within the existing 16,000-byte input cap. The final context retains zero matches, failure frames, source digests and line-range provenance for all five successful source receipts, including the source excerpt around failure-frame line 25; three identical reads are represented once with their receipt aliases. The pinned baseline is explicitly marked `NOT_REQUESTED`.
+- `./run.sh investigation test` passed **16 Python tests** and **5 Java tests** for source discovery and investigation diagnostics, with no failures or skips. `sh -n run.sh` and `git diff --check` passed. No live retry, spend change, service restart, paid API call, or C18 work was performed; both managed environments and their persisted records remain untouched.
+
 ## Roadmap
 
 - **Component 1 · Project scaffold — complete.** Monorepo structure and local tooling established.

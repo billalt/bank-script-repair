@@ -123,7 +123,7 @@ final class JavaRepairWorkspace {
     }
 
     static boolean editable(InvestigationEvidence.Entry entry) {
-        return !entry.sdk() && EDITABLE.matcher(entry.path()).matches()
+        return entry.editable() && !entry.sdk() && EDITABLE.matcher(entry.path()).matches()
                 && !entry.path().startsWith("bank-scripts/bank-script-api/");
     }
 

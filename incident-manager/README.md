@@ -51,6 +51,8 @@ Inspect `diagnosis_job.state`, `available_at`, `lease_until`, `retry_count`, `ba
 
 An authorized operator may retry a terminal `EXPIRED` top-level investigation through `POST /internal/v1/investigation/retry/{job}` with `{"requestId":"<uuid>"}`. The API creates a new `investigation_job` linked through `retry_of`, preserving the expired job and copying its original verified pin. It rechecks incident eligibility and activation, uses a durable request ID for idempotency, and rejects a second successor or any concurrent active attempt. The regular worker queue and budget accounting process the attempt. Completed, stale, abstained, or otherwise terminal non-expired jobs are not retryable.
 
+Investigation source inventory starts from the verified release manifest. When `INCIDENT_INVESTIGATION_REPOSITORY` points to the trusted local checkout, it may additionally discover referenced Java files within the same bank-script module at the pinned commit. These supplemental files are blob-hash checked and read-only; they do not alter the signed release manifest or the Java repair workspace's edit allowlist. Run `./run.sh investigation test` for focused evidence-context and source-discovery checks without starting services or calling a model provider.
+
 ## Acceptance tests
 
 Use a disposable database named `incident_gate2_it` with the `vector` extension installed and an isolated Kafka broker. Set `INCIDENT_IT=true`, the service database and Kafka settings, and `INCIDENT_IT_ADMIN_URL` to the same PostgreSQL server's maintenance database. The test role must be able to create fixture roles and interrupt and restore connections to the disposable database. The suite truncates its incident tables and changes retention offsets on its fixed incident topic fixtures.

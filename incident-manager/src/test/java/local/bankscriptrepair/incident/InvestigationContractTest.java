@@ -89,6 +89,7 @@ class InvestigationContractTest {
         assertEquals(Diagnostic.FINDINGS_TEXT_UNSAFE, unsafe.diagnostic);
         assertFalse(unsafe.diagnostic.correctable());
         assertFalse(Diagnostic.TOOL_DECISION_INVALID.correctable());
+        assertTrue(Diagnostic.INVESTIGATION_DUPLICATE_REQUEST.correctable());
     }
 
     private static Action action(Tool tool, String args) {

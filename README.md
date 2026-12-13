@@ -27,6 +27,7 @@ The NGWI Simulator runs the versioned Java bank script in an isolated Docker wor
 ./run.sh report <incident-uuid>
 ./run.sh report <incident-uuid> --markdown
 ./run.sh reporting test
+./run.sh investigation test
 ```
 
 The lifecycle and smoke-test commands use `dev.sh`. The demo owns a separate synthetic stack and can run without starting the managed stack. Run it from local `main` with the bank script, SDK, and Maven inputs matching that revision. The demo checks the original extraction, reproduces a selector failure, follows Kafka evidence through incident creation, runs both LangGraph agents, validates and revalidates the saved patch, and approves only its synthetic candidate before publishing it to a disposable local Git remote. C15 indexes that approved repair and verifies that both agents see it as advisory context for a second incident while citing their own evidence. Each demo saves a JSON report under `.local/ngwi-test-*/demo-report.json`, restores the demo bank layout, and stops its services. Docker volumes and historical reports are retained.
@@ -52,6 +53,8 @@ Reporting is an authenticated, read-only projection in Incident Manager. The man
 Default `./run.sh demo` uses deterministic embeddings and needs no model download. The local model runs offline after preparation. The `--live-ai` demonstration retains its original investigation and coding budget. C15 is exercised by the default demo and `knowledge smoke`. For an explicitly configured C11.2/C11.3 worker and Incident Manager, the one-shot `./run.sh knowledge index` reconciles committed approvals without using an LLM. See the [Incident Manager runbook](incident-manager/README.md#historical-repair-knowledge) for configuration.
 
 For an isolated interactive live OpenAI run, use the exact model-directory and private key setup in the [dashboard runbook](dashboard/README.md#isolated-interactive-openai-test). `INCIDENT_EMBEDDING_DIR` must point directly to the pinned model revision directory; the default offline mode continues to use deterministic fake embeddings.
+
+`./run.sh investigation test` runs the focused investigation context and source-discovery regressions without starting services or contacting a model provider.
 
 ## Component 2 · Mock Bank
 

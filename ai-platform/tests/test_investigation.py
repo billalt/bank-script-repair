@@ -8,14 +8,17 @@ import httpx
 
 from repair_worker.investigation import (
     EvidenceDecision,
+    INSTRUCTIONS,
     InitialInvestigationDecision,
     InvestigationDecision,
+    INPUT_CAP,
     available_decision,
     investigate_once,
     parse_decision,
     prompt,
+    repeated_successful_request,
 )
-from repair_worker.provider import OpenAIProvider, Reply
+from repair_worker.provider import OpenAIProvider, Reply, input_cap
 from repair_worker.worker import ApiFailure
 from test_provider import message, response_fixture
 
@@ -88,7 +91,7 @@ class FakeLedger:
         if selected == "INCIDENT":
             data = {"classification": {"category": f.category}}
         elif selected == "RUN_EVIDENCE":
-            data = {"events": f.events, "coverage": "BEST_EFFORT"}
+            data = {"events": list(f.events), "coverage": "BEST_EFFORT"}
         elif selected == "COMPARE":
             data = {"exactEqual": f.baseline == f.failure}
             if f.failure is None:
@@ -102,7 +105,8 @@ class FakeLedger:
             data = {"files": [{"id": "f0", "sdk": False}]}
         elif selected == "READ_SOURCE":
             ranges = [{"file": "f0", "first": 1, "last": len(f.source)}]
-            data = {"lines": f.source, "range": ranges[0]}
+            data = {"file": {"id": "f0", "path": "bank-scripts/test/src/main/java/Bank.java",
+                             "digest": "c" * 64}, "lines": list(f.source), "range": ranges[0]}
         elif selected == "REQUEST_EVIDENCE":
             status = "REQUESTED"
         elif selected == "SUBMIT_FINDINGS":
@@ -117,8 +121,22 @@ class ScriptedInspector:
     """Deterministic test double. Uses only observed receipt contents to choose actions."""
 
     async def complete(self, model, instructions, data, schema, cap):
-        history = json.loads(data)["untrustedToolHistory"]
+        envelope = json.loads(data)
+        history = envelope["untrustedToolHistory"]
         observed = {item["choice"]["tool"]: item["receipt"] for item in history}
+        # Source is deliberately kept in the compact, cited overview when the
+        # bulky receipt is trimmed. Simulate a model reading that same context.
+        excerpts = {item["evidence"]: item for item in envelope["evidenceOverview"]["sourceExcerpts"]}
+        snapshots = {item["evidence"]: item for item in envelope["evidenceOverview"]["snapshots"]}
+        for receipt in observed.values():
+            if receipt and receipt.get("id") in excerpts:
+                excerpt = excerpts[receipt["id"]]
+                receipt.setdefault("data", {})["lines"] = excerpt["excerpt"].splitlines()
+                receipt["data"].setdefault("range", {"file": excerpt["file"],
+                                                       "first": excerpt["first"], "last": excerpt["last"]})
+            if receipt and receipt.get("id") in snapshots:
+                tags = snapshots[receipt["id"]]["tagSequence"]
+                receipt.setdefault("data", {}).setdefault("sanitizedHtml", "<" + "><".join(tags) + ">")
         if "INCIDENT" not in observed:
             return choose("INCIDENT")
         category = observed["INCIDENT"]["data"]["classification"]["category"]
@@ -370,12 +388,144 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
 
     def test_limits_context_without_losing_receipt_identity(self):
         turns = [{"step": i, "action": {"tool": "SNAPSHOT", "arguments": {"id": "anchor", "offset": 0}},
-                  "receipt": {"id": f"e{i}", "status": "OK", "data": {"html": "x" * 3000}}} for i in range(1, 10)]
+                  "receipt": {"id": f"e{i}", "status": "OK", "data": {"sanitizedHtml": "<main>" + "x" * 3000,
+                                                                                 "contentSha256": "d" * 64,
+                                                                                 "observation": "anchor", "offset": 0,
+                                                                                 "total": 3006}}} for i in range(1, 10)]
         result = json.loads(prompt(turns))["untrustedToolHistory"]
         self.assertEqual([f"e{i}" for i in range(1, 10)], [turn["receipt"]["id"] for turn in result])
-        self.assertIn("OMITTED_FOR_CONTEXT_LIMIT", result[0]["receipt"]["data"]["excerpt"])
-        self.assertIn("html", result[-1]["receipt"]["data"])
+        self.assertTrue(result[0]["receipt"]["data"]["htmlExcerptCompacted"])
+        self.assertEqual("e1", result[-1]["receipt"]["data"]["duplicateOf"])
         self.assertFalse("SHELL" in json.dumps(InvestigationDecision.model_json_schema()))
+
+    def test_context_compaction_preserves_verified_source_and_runtime_provenance(self):
+        incident = {"step": 1, "action": {"tool": "INCIDENT", "arguments": {}}, "receipt": {
+            "id": "e1", "status": "OK", "data": {"baselineStatus": "PINNED", "source": {
+                "commit": "a" * 40, "manifestSha256": "b" * 64}, "sourceFiles": [
+                    {"id": "f0", "path": "bank-scripts/test/src/main/java/Login.java", "digest": "c" * 64,
+                     "editable": True}]}}}
+        run = {"step": 2, "action": {"tool": "RUN_EVIDENCE", "arguments": {"offset": 0}}, "receipt": {
+            "id": "e2", "status": "OK", "data": {"events": [{"sequence": 1, "kind": "MATCH_COUNT", "count": 0}],
+                                                          "failureFrames": [{"site": "SCRIPT_ENTRY", "line": 12}]}}}
+        source_text = "public class Login { String selector = Selectors.LOGIN; }"
+        read = {"step": 3, "action": {"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 12, "last": 12}},
+                "receipt": {"id": "e3", "status": "OK", "sourceRanges": [{"file": "f0", "first": 12, "last": 12}],
+                            "data": {"file": {"id": "f0", "path": "bank-scripts/test/src/main/java/Login.java",
+                                               "digest": "c" * 64}, "range": {"file": "f0", "first": 12, "last": 12},
+                                     "lines": [source_text]}}}
+        snapshots = [{"step": i, "action": {"tool": "SNAPSHOT", "arguments": {"id": "anchor", "offset": 0}},
+                      "receipt": {"id": f"e{i}", "status": "OK", "data": {"sanitizedHtml": "<main>" + "x" * 5000,
+                                                                                 "contentSha256": "d" * 64,
+                                                                                 "observation": "anchor", "offset": 0,
+                                                                                 "total": 5006}}} for i in range(4, 9)]
+        envelope = json.loads(prompt([incident, run, read, *snapshots], 8))
+        overview = envelope["evidenceOverview"]
+        self.assertEqual("NOT_REQUESTED", overview["baselineEvidence"]["retrievalStatus"])
+        self.assertEqual(0, overview["runSignals"][0]["events"][0]["count"])
+        saved = overview["sourceExcerpts"][0]
+        self.assertEqual(("e3", "c" * 64, 12, 12),
+                         (saved["evidence"], saved["digest"], saved["first"], saved["last"]))
+        self.assertIn("Selectors.LOGIN", saved["excerpt"])
+        self.assertTrue(any(item["receipt"]["data"].get("htmlExcerptCompacted")
+                            for item in envelope["untrustedToolHistory"] if item["choice"]["tool"] == "SNAPSHOT"))
+
+    def test_baseline_status_distinguishes_not_requested_from_explicitly_unavailable(self):
+        pinned = {"step": 1, "action": {"tool": "INCIDENT", "arguments": {}},
+                  "receipt": {"id": "e1", "status": "OK", "data": {"baselineStatus": "PINNED"}}}
+        not_requested = json.loads(prompt([pinned]))["evidenceOverview"]["baselineEvidence"]
+        self.assertEqual("NOT_REQUESTED", not_requested["retrievalStatus"])
+        missing = {"step": 2, "action": {"tool": "SNAPSHOT", "arguments": {"id": "baseline", "offset": 0}},
+                  "receipt": {"id": "e2", "status": "MISSING", "data": {}}}
+        unavailable = json.loads(prompt([pinned, missing]))["evidenceOverview"]["baselineEvidence"]
+        self.assertEqual("UNAVAILABLE", unavailable["retrievalStatus"])
+
+    def test_identical_successful_tool_request_is_detected_but_new_ranges_are_allowed(self):
+        prior = {"action": {"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 21, "last": 40}},
+                 "receipt": {"id": "e7", "status": "OK"}}
+        self.assertEqual("e7", repeated_successful_request(prior["action"], [prior]))
+        self.assertIsNone(repeated_successful_request(
+            {"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 41, "last": 60}}, [prior]))
+        failed = {**prior, "receipt": {"id": "e7", "status": "OUT_OF_RANGE"}}
+        self.assertIsNone(repeated_successful_request(prior["action"], [failed]))
+        operator_request = {"action": {"tool": "REQUEST_EVIDENCE", "arguments": {
+            "kind": "BASELINE", "question": "Retrieve the pinned baseline."}},
+            "receipt": {"id": "e8", "status": "REQUESTED"}}
+        self.assertEqual("e8", repeated_successful_request(
+            operator_request["action"], [operator_request]))
+
+    def test_many_source_receipts_are_compacted_without_losing_provenance_or_visible_ranges(self):
+        turns = []
+        for index in range(8):
+            receipt_id = f"e{index + 1}"
+            turns.append({"step": index + 1,
+                          "action": {"tool": "READ_SOURCE", "arguments": {
+                              "file": f"f{index}", "first": 100 + index, "last": 100 + index}},
+                          "receipt": {"id": receipt_id, "status": "OK",
+                                      "sourceRanges": [{"file": f"f{index}", "first": 100 + index,
+                                                         "last": 100 + index}],
+                                      "data": {"file": {"id": f"f{index}",
+                                                          "path": f"bank-scripts/test/src/main/java/C{index}.java",
+                                                          "digest": str(index) * 64},
+                                               "range": {"file": f"f{index}", "first": 100 + index,
+                                                         "last": 100 + index},
+                                               "lines": [f"final String SELECTOR_{index} = \"literal-{index}\"; "
+                                                         + "x" * 1200]}}})
+        turns.append({"step": 9, "action": {"tool": "RUN_EVIDENCE", "arguments": {"offset": 0}},
+                      "receipt": {"id": "e9", "status": "OK", "data": {
+                          "events": [{"sequence": 1, "kind": "MATCH_COUNT", "count": 0}],
+                          "failureFrames": [{"site": "SCRIPT_ENTRY", "line": 104}]}}})
+        context = prompt(turns, last_step=9)
+        self.assertIsNotNone(context)
+        self.assertLessEqual(input_cap(INSTRUCTIONS, context, InvestigationDecision), INPUT_CAP)
+        envelope = json.loads(context)
+        excerpts = envelope["evidenceOverview"]["sourceExcerpts"]
+        self.assertEqual(8, len(excerpts))
+        self.assertTrue(all(item["digest"] == str(index) * 64
+                            for index, item in enumerate(excerpts)))
+        self.assertTrue(all(item["first"] == 100 + index and item["last"] == 100 + index
+                            for index, item in enumerate(excerpts)))
+        self.assertTrue(any(item.get("excerptTruncated") for item in excerpts))
+        self.assertTrue(all(item["visibleRanges"] for item in excerpts))
+        cited = envelope["citationGuide"]["sourceRanges"]
+        self.assertEqual(8, len(cited))
+        frame_source = next(item for item in excerpts if item["file"] == "f4")
+        self.assertIn({"first": 104, "last": 104}, frame_source["visibleRanges"])
+        self.assertIn("SELECTOR_4", frame_source["excerpt"])
+
+    async def test_duplicate_success_is_corrected_to_new_evidence_without_repeating_dispatch(self):
+        class DuplicateLedger(FakeLedger):
+            duplicate_rejection = None
+
+            async def call(self, action, claim=None, body=None):
+                if action == "record" and body.get("diagnostic") == "INVESTIGATION_DUPLICATE_REQUEST":
+                    self.duplicate_rejection = body["diagnostic"]
+                    return {"diagnostic": self.duplicate_rejection,
+                            "correction": {"diagnostic": self.duplicate_rejection, "remainingAttempts": 2}}
+                return await super().call(action, claim, body)
+
+        class RepeatingThenExploring:
+            calls = 0
+            saw_correction = False
+
+            async def complete(self, model, instructions, data, schema, cap):
+                self.calls += 1
+                envelope = json.loads(data)
+                if self.calls == 1:
+                    return choose("INCIDENT")
+                if self.calls == 2:
+                    return choose("INCIDENT")
+                if envelope.get("decisionCorrection", {}).get("code") == "INVESTIGATION_DUPLICATE_REQUEST":
+                    self.saw_correction = True
+                    return choose("RUN_EVIDENCE", offset=0)
+                return abstain("The observed run needs further source verification.")
+
+        ledger, model = DuplicateLedger(FIXTURES["selector"]), RepeatingThenExploring()
+        await investigate_once(ledger, model)
+        self.assertEqual("INVESTIGATION_DUPLICATE_REQUEST", ledger.duplicate_rejection)
+        self.assertTrue(model.saw_correction)
+        self.assertEqual(["INCIDENT", "RUN_EVIDENCE", "SUBMIT_FINDINGS"],
+                         [turn["action"]["tool"] for turn in ledger.turns])
+        self.assertEqual(4, ledger.model_calls)
 
     def test_context_preserves_zero_matches_and_conflicting_events_after_trimming(self):
         run = {"step": 1, "action": {"tool": "RUN_EVIDENCE", "arguments": {"offset": 0}},
@@ -392,7 +542,7 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         snapshots = [{"step": i, "action": {"tool": "SNAPSHOT", "arguments": {"id": "anchor", "offset": i}},
                       "receipt": {"id": f"e{i}", "status": "OK", "data": {"html": "x" * 3000}}} for i in range(2, 6)]
         envelope = json.loads(prompt([run, *snapshots], 5))
-        self.assertEqual("OMITTED_FOR_CONTEXT_LIMIT", envelope["untrustedToolHistory"][0]["receipt"]["data"]["excerpt"])
+        self.assertEqual(0, envelope["evidenceOverview"]["runSignals"][0]["events"][-1]["count"])
         overview = envelope["evidenceOverview"]
         signals = overview["runSignals"][0]
         self.assertEqual("e1", signals["evidence"])

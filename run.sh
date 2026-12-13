@@ -30,8 +30,22 @@ case "${1:-help}" in
       *) echo "Usage: ./run.sh knowledge prepare|smoke|index|test" >&2; exit 2 ;;
     esac
     ;;
+  investigation)
+    case "${2:-}" in
+      test)
+        if [ -x ai-platform/.venv/bin/python ]; then
+          ai-platform/.venv/bin/python -B -m unittest discover -s ai-platform/tests -p test_investigation.py
+        else
+          (cd ai-platform && uv run --locked --no-dev python -B -m unittest discover -s tests -p test_investigation.py)
+        fi
+        exec ./mvnw -B -pl incident-manager -am -Dtest=InvestigationSourceDiscoveryTest,InvestigationContractTest \
+          -Dsurefire.failIfNoSpecifiedTests=false test
+        ;;
+      *) echo "Usage: ./run.sh investigation test" >&2; exit 2 ;;
+    esac
+    ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|knowledge prepare|smoke|index|test|help"
+    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|knowledge prepare|smoke|index|test|investigation test|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

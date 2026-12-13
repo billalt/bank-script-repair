@@ -1,8 +1,14 @@
 package local.bankscriptrepair.incident;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -23,20 +29,27 @@ import static local.bankscriptrepair.incident.InvestigationContract.*;
 @ConditionalOnProperty(name = "incident.investigation.enabled", havingValue = "true")
 class InvestigationEvidence {
     private static final int MAX_SOURCE_BYTES = 256 * 1024;
+    private static final int MAX_DISCOVERED_SOURCE_BYTES = 256 * 1024;
+    private static final Pattern BANK_JAVA_PATH = Pattern.compile(
+            "bank-scripts/([A-Za-z0-9_][-A-Za-z0-9_.]{0,63})/src/(?:main|test)/java/(?:[A-Za-z0-9_][-A-Za-z0-9_]{0,63}/)*[A-Za-z0-9_][-A-Za-z0-9_]{0,63}\\.java");
+    private static final Pattern JAVA_NAME = Pattern.compile("\\b([A-Z][A-Za-z0-9_]*)\\b");
     private final Set<String> scope;
     private final ReleaseEvidence releases;
     private final Path manifests;
     private final Path blobs;
+    private final Path repository;
     private final SnapshotEvidenceClient snapshots;
+    private final ConcurrentHashMap<String, List<Entry>> inventories = new ConcurrentHashMap<>();
 
-    record Entry(String id, String path, String digest, int bytes, boolean sdk) {}
-    record SourceFile(String id, String path, boolean sdk) {}
+    record Entry(String id, String path, String digest, int bytes, boolean sdk, boolean editable, String commit) {}
+    record SourceFile(String id, String path, boolean sdk, boolean editable, String digest) {}
     record Observation(String id, String status, RunEvidence.Observation metadata) {}
 
     InvestigationEvidence(@Value("${incident.investigation.synthetic-scope:}") String scope,
                           @Value("${incident.investigation.blobs:}") String blobs,
                           @Value("${failure.release-catalog:}") String catalog,
                           @Value("${failure.source-manifests:}") String manifests,
+                          @Value("${incident.investigation.repository:}") String repository,
                           SnapshotEvidenceClient snapshots) {
         this.scope = Set.of(scope.split(",", -1));
         require(this.scope.size() <= 32 && this.scope.stream().allMatch(
@@ -45,6 +58,7 @@ class InvestigationEvidence {
         this.releases = ReleaseEvidence.load(catalog);
         this.manifests = Path.of(manifests);
         this.blobs = Path.of(blobs);
+        this.repository = repository.isBlank() ? null : Path.of(repository).toAbsolutePath().normalize();
         this.snapshots = snapshots;
     }
 
@@ -116,7 +130,8 @@ class InvestigationEvidence {
 
     private List<SourceFile> sourceFiles(Pin pin) {
         try {
-            return inventory(pin.source()).stream().map(entry -> new SourceFile(entry.id(), entry.path(), entry.sdk())).toList();
+            return inventory(pin.source()).stream().map(entry -> new SourceFile(entry.id(), entry.path(), entry.sdk(),
+                    entry.editable(), entry.digest())).toList();
         } catch (IOException | IllegalArgumentException unavailable) {
             return List.of();
         }
@@ -182,25 +197,121 @@ class InvestigationEvidence {
     }
 
     List<Entry> inventory(ReleaseEvidence.Source source) throws IOException {
+        try {
+            return inventories.computeIfAbsent(source.manifestSha256(), ignored -> {
+                try { return buildInventory(source); }
+                catch (IOException error) { throw new InventoryFailure(error); }
+            });
+        } catch (InventoryFailure error) {
+            throw error.io;
+        }
+    }
+
+    private List<Entry> buildInventory(ReleaseEvidence.Source source) throws IOException {
         byte[] manifest = ReleaseEvidence.read(manifests.resolve(source.manifestSha256() + ".tsv"), 8192);
         if (!source.verifies(manifest)) throw new IllegalArgumentException();
         var lines = new String(manifest, StandardCharsets.US_ASCII).lines().skip(1).toList();
         var entries = new ArrayList<Entry>();
         for (int i = 0; i < lines.size(); i++) {
             var f = lines.get(i).split("\\t", -1);
-            entries.add(new Entry("f" + i, f[0], f[1], Integer.parseInt(f[2]),
-                    f[0].contains("bank-script-api/src/main/java/") || f[0].startsWith("hintsdk/src/main/java/")));
+            boolean sdk = f[0].contains("bank-script-api/src/main/java/") || f[0].startsWith("hintsdk/src/main/java/");
+            entries.add(new Entry("f" + i, f[0], f[1], Integer.parseInt(f[2]), sdk, true, null));
         }
-        return entries;
+        discover(source, entries);
+        return List.copyOf(entries);
+    }
+
+    private void discover(ReleaseEvidence.Source source, List<Entry> entries) {
+        if (repository == null || entries.size() >= 8) return;
+        String module = entries.stream().map(Entry::path).map(path -> {
+            var matcher = Pattern.compile("^bank-scripts/([A-Za-z0-9_][-A-Za-z0-9_.]{0,63})/src/").matcher(path);
+            return matcher.find() ? matcher.group(1) : null;
+        }).filter(java.util.Objects::nonNull).findFirst().orElse(null);
+        if (module == null) return;
+        String root = "bank-scripts/" + module + "/src/";
+        byte[] tree;
+        try { tree = git(List.of("ls-tree", "-r", "-z", source.commit(), "--", root), 1024 * 1024); }
+        catch (IOException error) { return; }
+        var candidates = new java.util.LinkedHashMap<String, String>();
+        for (String row : new String(tree, StandardCharsets.UTF_8).split(String.valueOf((char) 0))) {
+            if (row.isBlank()) continue;
+            int tab = row.indexOf('\t');
+            if (tab < 0 || !row.substring(0, tab).matches("100644 blob [a-f0-9]{40,64}")) continue;
+            String path = row.substring(tab + 1);
+            if (BANK_JAVA_PATH.matcher(path).matches() && path.startsWith(root))
+                candidates.putIfAbsent(Path.of(path).getFileName().toString(), path);
+        }
+        var known = new java.util.HashSet<String>();
+        entries.forEach(entry -> known.add(entry.path()));
+        int totalBytes = 0;
+        int cursor = 0;
+        while (cursor < entries.size() && entries.size() < 8) {
+            Entry current = entries.get(cursor++);
+            String text;
+            try { text = sourceText(current); } catch (IOException | IllegalArgumentException error) { continue; }
+            Matcher names = JAVA_NAME.matcher(text);
+            while (names.find() && entries.size() < 8) {
+                String path = candidates.get(names.group(1) + ".java");
+                if (path == null || !known.add(path)) continue;
+                byte[] bytes;
+                try { bytes = git(List.of("show", source.commit() + ":" + path), MAX_SOURCE_BYTES); }
+                catch (IOException error) { continue; }
+                totalBytes += bytes.length;
+                String discoveredText;
+                try { discoveredText = FailureEvent.utf8(bytes); }
+                catch (IOException error) { continue; }
+                if (bytes.length == 0 || totalBytes > MAX_DISCOVERED_SOURCE_BYTES || containsCredential(discoveredText))
+                    continue;
+                entries.add(new Entry("f" + entries.size(), path, ReleaseEvidence.sha256(bytes), bytes.length,
+                        path.contains("bank-script-api/src/main/java/") || path.startsWith("hintsdk/src/main/java/"),
+                        false, source.commit()));
+            }
+        }
+    }
+
+    private byte[] git(List<String> args, int limit) throws IOException {
+        var command = new ArrayList<String>();
+        command.add("git"); command.add("--no-replace-objects"); command.add("-C"); command.add(repository.toString());
+        command.addAll(args);
+        var builder = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD);
+        var env = builder.environment();
+        String path = env.getOrDefault("PATH", "/usr/bin:/bin");
+        env.clear(); env.put("PATH", path); env.put("GIT_NO_LAZY_FETCH", "1"); env.put("GIT_TERMINAL_PROMPT", "0");
+        env.put("GIT_CONFIG_NOSYSTEM", "1"); env.put("GIT_CONFIG_GLOBAL", "/dev/null"); env.put("LC_ALL", "C");
+        var process = builder.start();
+        try (InputStream stream = process.getInputStream(); var output = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = stream.read(buffer)) >= 0) {
+                if (output.size() + read > limit) { process.destroyForcibly(); throw new IOException("Pinned source exceeds limit"); }
+                output.write(buffer, 0, read);
+            }
+            try {
+                if (!process.waitFor(3, TimeUnit.SECONDS) || process.exitValue() != 0)
+                    throw new IOException("Pinned source lookup failed");
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt(); process.destroyForcibly(); throw new IOException("Pinned source lookup interrupted", error);
+            }
+            return output.toByteArray();
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
     }
 
     String sourceText(Entry entry) throws IOException {
-        byte[] bytes = ReleaseEvidence.read(blobs.resolve(entry.digest() + ".java"), Math.min(entry.bytes(), MAX_SOURCE_BYTES));
+        byte[] bytes = entry.commit() == null
+                ? ReleaseEvidence.read(blobs.resolve(entry.digest() + ".java"), Math.min(entry.bytes(), MAX_SOURCE_BYTES))
+                : git(List.of("show", entry.commit() + ":" + entry.path()), Math.min(entry.bytes(), MAX_SOURCE_BYTES));
         if (bytes.length != entry.bytes() || !ReleaseEvidence.sha256(bytes).equals(entry.digest()))
             throw new IllegalArgumentException();
         String text = FailureEvent.utf8(bytes);
         if (containsCredential(text)) throw new IllegalArgumentException();
         return text;
+    }
+
+    private static final class InventoryFailure extends RuntimeException {
+        private final IOException io;
+        private InventoryFailure(IOException cause) { super(cause); io = cause; }
     }
 
     private List<String> source(Entry entry) throws IOException {
