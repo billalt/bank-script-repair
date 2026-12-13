@@ -285,7 +285,10 @@ def prompt(repair, turns, last_step, correction, historical=None):
             if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
                 return pack_history(envelope, historical, fits)
         if not keep_lines:
-            item.update(excerpt="", excerptTruncated=True, visibleRanges=[])
+            compact_excerpt = {key: item[key] for key in
+                               ("evidence", "file", "first", "last", "alsoReturnedBy") if key in item}
+            item.clear()
+            item.update(compact_excerpt)
             envelope["citationGuide"]["sourceRanges"] = [
                 span for span in envelope["citationGuide"]["sourceRanges"]
                 if span.get("file") != item.get("file") or span.get("evidence") not in
