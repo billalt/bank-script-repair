@@ -300,6 +300,12 @@ def prompt(repair, turns, last_step, correction, historical=None):
             content = payload(envelope)
             if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
                 return pack_history(envelope, historical, fits)
+    # Runtime receipts remain identified by tool and evidence ID in the
+    # compact history; avoid repeating that subset in the citation guide.
+    envelope["citationGuide"].pop("runtimeIds", None)
+    content = payload(envelope)
+    if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
+        return pack_history(envelope, historical, fits)
     print(f"coding context compaction exhausted input cap measured={input_cap(INSTRUCTIONS, payload(envelope), RepairDecision)} "
           f"limit={INPUT_CAP}", flush=True)
     return None
