@@ -9,7 +9,7 @@ from pydantic import Field
 
 from .investigation import (
     CORRECTION_GUIDANCE, INPUT_CAP, MAX_TURNS, RUNTIME_TOOLS, ContextAction, ReadAction,
-    RunAction, SearchAction, SnapshotAction, Strict, evidence_overview, run_worker,
+    RunAction, SearchAction, SnapshotAction, Strict, _shorten_source_excerpt, evidence_overview, run_worker,
 )
 from .provider import input_cap
 from .worker import payload
@@ -209,6 +209,41 @@ def prompt(repair, turns, last_step, correction, historical=None):
         if index < len(evidence):
             receipt = evidence[index]["receipt"]
             evidence[index]["receipt"] = {**receipt, "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}
+    # The expanded evidence overview is shared with investigation. If source
+    # inventory and parent receipts leave too little room, retain cited lines
+    # in bounded excerpts instead of stopping the coding job.
+    excerpts = envelope["evidenceOverview"]["sourceExcerpts"]
+    citations = []
+    def collect(value):
+        if isinstance(value, dict):
+            if isinstance(value.get("file"), str) and type(value.get("first")) is int:
+                citations.append((value["file"], value["first"]))
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+    collect(repair.get("findings", {}))
+    for item in excerpts:
+        preferred = [line for file, line in citations if file == item.get("file")]
+        preferred.extend(edit["first"] for edit in staged.values() if edit["file"] == item.get("file"))
+        original = item.copy()
+        for budget in (900, 700, 500, 350, 200, 100, 75, 50):
+            item.update(_shorten_source_excerpt(original, budget, preferred))
+            ranges = [
+                {"evidence": evidence_id, "file": item["file"], **span}
+                for evidence_id in [item["evidence"], *item.get("alsoReturnedBy", [])]
+                for span in item.get("visibleRanges", [{"first": item["first"], "last": item["last"]}])
+            ]
+            if ranges:
+                envelope["citationGuide"]["sourceRanges"] = [
+                    span for span in envelope["citationGuide"]["sourceRanges"]
+                    if span.get("file") != item["file"] or span.get("evidence") not in
+                    [item["evidence"], *item.get("alsoReturnedBy", [])]
+                ] + ranges
+            content = payload(envelope)
+            if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
+                return pack_history(envelope, historical, fits)
     return None
 
 

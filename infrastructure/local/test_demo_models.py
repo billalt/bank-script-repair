@@ -2,10 +2,24 @@ import asyncio
 import json
 import unittest
 
-from demo_models import InvestigationFixture
+from demo_models import InvestigationFixture, restore_compacted_history
 
 
 class DemoModelsTest(unittest.TestCase):
+    def test_repair_fixture_context_can_restore_source_excerpt_removed_from_receipt(self):
+        context = {
+            "untrustedEvidence": [{"step": 1, "choice": {"tool": "READ_SOURCE", "arguments": {}},
+                                   "receipt": {"id": "r-e3", "status": "OK",
+                                               "sourceRanges": [{"file": "f1", "first": 20, "last": 20}],
+                                               "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}}],
+            "evidenceOverview": {"sourceFiles": [{"id": "f1", "path": "bank/MockBankV1Login.java"}],
+                                 "sourceExcerpts": [{"evidence": "r-e3", "file": "f1", "first": 20,
+                                                     "last": 20, "excerpt": "page.locator(V1Selectors.LOGIN_FORM);"}]},
+        }
+        restored = restore_compacted_history(context, "untrustedEvidence")
+        self.assertEqual(["page.locator(V1Selectors.LOGIN_FORM);"], restored[0]["receipt"]["data"]["lines"])
+        self.assertEqual("r-e3", restored[0]["receipt"]["id"])
+
     def test_investigation_fixture_uses_compacted_evidence_history(self):
         compact_history = [
             {"step": 1, "tool": "INCIDENT", "evidence": "e1", "status": "OK"},

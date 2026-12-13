@@ -22,10 +22,10 @@ def receipts(history):
     return {turn["choice"]["tool"]: turn["receipt"] for turn in history if turn["receipt"]["status"] == "OK"}
 
 
-def restore_compacted_history(context):
+def restore_compacted_history(context, history_key="untrustedToolHistory"):
     """Restore the small receipt view needed by deterministic fixtures after prompt compaction."""
-    history = context.get("untrustedToolHistory", [])
-    if not history or "choice" in history[0]:
+    history = context.get(history_key, [])
+    if not history:
         return history
     overview = context.get("evidenceOverview", {})
     files = overview.get("sourceFiles", [])
@@ -33,6 +33,30 @@ def restore_compacted_history(context):
     snapshots = {item.get("evidence"): item for item in overview.get("snapshots", [])}
     runs = overview.get("runSignals", [])
     tokens = overview.get("trustedSelectorTokens", [])
+    if "choice" in history[0]:
+        restored = []
+        for turn in history:
+            choice = turn.get("choice", {})
+            receipt = turn.get("receipt") or {}
+            tool, evidence = choice.get("tool"), receipt.get("id")
+            data = receipt.get("data") or {}
+            source_ranges = receipt.get("sourceRanges", [])
+            if tool in ("READ_SOURCE", "READ_SDK") and not isinstance(data.get("lines"), list):
+                excerpt = excerpts.get(evidence)
+                if excerpt:
+                    span = {"file": excerpt.get("file"), "first": excerpt.get("first"),
+                            "last": excerpt.get("last")}
+                    data = {**data, "file": next((file for file in files if file.get("id") == span["file"]), {}),
+                            "range": span, "lines": excerpt.get("excerpt", "").splitlines()}
+                    source_ranges = [span]
+            if tool == "SNAPSHOT" and not data.get("selectorTokens"):
+                snapshot = snapshots.get(evidence, {})
+                selector_tokens = [{key: entry[key] for key in ("token", "tag", "attribute", "provenance")}
+                                   for entry in tokens if entry.get("evidence") == evidence]
+                data = {**data, "selectorTokens": selector_tokens,
+                        "sanitizedHtml": "<" + "><".join(snapshot.get("tagSequence", [])) + ">"}
+            restored.append({**turn, "receipt": {**receipt, "data": data, "sourceRanges": source_ranges}})
+        return restored
     restored = []
     for item in history:
         tool, evidence, status = item.get("tool"), item.get("evidence"), item.get("status")
@@ -159,7 +183,7 @@ class InvestigationFixture:
 class RepairFixture:
     async def complete(self, model, system, data, schema, output_cap):
         context = json.loads(data)
-        history = context["untrustedEvidence"]
+        history = restore_compacted_history(context, "untrustedEvidence")
         try:
             require_successful_tools(history)
         except RuntimeError:

@@ -706,6 +706,8 @@ Incident Manager supplements the signed release-manifest inventory with a bounde
 
 The worker detects an exact evidence action already completed successfully and rejects the repeat with the correctable `INVESTIGATION_DUPLICATE_REQUEST` diagnostic. Its next bounded correction can use the prior receipt and select new evidence. The ten-turn cap, reservation policy, two-correction bound, citation rules, activation checks and safe abstention remain unchanged. Run `./run.sh investigation test` for the offline Python context/worker regressions and Java source-discovery/contract tests. This follow-up does not retry the historical live job or establish real-model quality improvement.
 
+The coding agent consumes the same expanded evidence overview. If its existing input cap is still exceeded after receipt compaction, it shortens source excerpts on line boundaries, prioritizes cited lines, and updates the citation guide to visible ranges. Deterministic demo providers reconstruct their bounded decision view from compact history and the overview; they do not fabricate evidence receipts.
+
 The [revised development fixtures](../ai-platform/tests/investigation_eval/development_v2/README.md) retain the original datasets and holdouts for historical comparison. The revision aligns declared operations, page roles, Java and typed events. It separates browser behavior and numeric or record oracles from provider inputs. Review grades no longer require an exact status, destination, input format or omitted-row claim that the worker cannot observe.
 
 #### Proposed paired comparison

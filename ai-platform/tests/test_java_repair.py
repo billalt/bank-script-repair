@@ -4,6 +4,7 @@ import unittest
 from repair_worker.investigation import parse_decision
 from repair_worker.java_repair import INSTRUCTIONS, TOOLS, RepairDecision, prompt
 from repair_worker.provider import input_cap
+from repair_worker.investigation import INPUT_CAP
 
 
 def turn(step, tool, arguments, data, ranges=()):
@@ -12,6 +13,27 @@ def turn(step, tool, arguments, data, ranges=()):
 
 
 class JavaRepairPolicyTest(unittest.TestCase):
+    def test_source_inventory_growth_compacts_excerpts_without_exceeding_context_cap(self):
+        files, history = [], []
+        for index in range(10):
+            file = {"id": f"f{index}", "path": f"bank/src/main/java/pkg/Code{index}.java",
+                    "digest": f"{index:x}" * 64, "bytes": 1400, "sdk": False, "editable": True}
+            span = {"file": file["id"], "first": 100 + index, "last": 100 + index}
+            files.append(file)
+            history.append(turn(index + 1, "READ_SOURCE", span,
+                                {"file": file, "range": span, "lines": [f"line{index} " + "x" * 1390]}, [span]))
+        content = prompt({"findings": {}, "evidence": history}, [], 0, None)
+        self.assertIsNotNone(content)
+        self.assertLessEqual(input_cap(INSTRUCTIONS, content, RepairDecision), INPUT_CAP)
+        context = json.loads(content)
+        excerpts = context["evidenceOverview"]["sourceExcerpts"]
+        self.assertTrue(any(item.get("excerptTruncated") for item in excerpts))
+        shortened = next(item for item in excerpts if item.get("excerptTruncated"))
+        self.assertEqual("0" * 64, shortened["digest"])
+        span = {"evidence": shortened["evidence"], "file": shortened["file"],
+                **shortened["visibleRanges"][0]}
+        self.assertIn(span, context["citationGuide"]["sourceRanges"])
+
     def test_separates_investigation_and_repair_references_when_trimming(self):
         read = {"file": "f0", "first": 2, "last": 4}
         investigation = {"findings": {"plan": [{"test": "Verify the complete result."}]}, "evidence": [
