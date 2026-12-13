@@ -48,7 +48,22 @@ class JavaRepairPolicyTest(unittest.TestCase):
                                                    "test": "Check the preserved contract." * 12,
                                                    "source": [{"evidence": "e4", "file": "f0", "first": 104,
                                                                "last": 104}]}]}
-        content = prompt({"findings": findings, "evidence": history}, [], 0, None)
+        active_read = {"file": "f0", "first": 120, "last": 121}
+        current = [
+            turn(1, "SNAPSHOT", {"id": "anchor", "offset": 0},
+                 {"sanitizedHtml": "<form>" + "x" * 1490, "selectorTokens": []}),
+            turn(2, "READ_SOURCE", active_read,
+                 {"file": files[0], "range": active_read, "lines": ["selector();", "submit();"]}, [active_read]),
+            turn(3, "EDIT_SOURCE", {**active_read, "evidence": "r-e2", "lines": ["revised();"]},
+                 {"staged": True}),
+            turn(4, "SEARCH_SOURCE", {"text": "old selector", "offset": 0},
+                 {"files": files, "hits": [{"file": "f1", "first": 140, "last": 140}]}),
+            turn(5, "READ_SOURCE", {"file": "f1", "first": 140, "last": 141},
+                 {"file": files[1], "range": {"file": "f1", "first": 140, "last": 141},
+                  "lines": ["assert old selector", "assert negative case"]},
+                 [{"file": "f1", "first": 140, "last": 141}]),
+        ]
+        content = prompt({"findings": findings, "evidence": history}, current, 5, None)
         self.assertIsNotNone(content)
         self.assertLessEqual(input_cap(INSTRUCTIONS, content, RepairDecision), INPUT_CAP)
         context = json.loads(content)
@@ -60,6 +75,7 @@ class JavaRepairPolicyTest(unittest.TestCase):
         span = {"evidence": shortened["evidence"], "file": shortened["file"],
                 **shortened["visibleRanges"][0]}
         self.assertIn(span, context["citationGuide"]["sourceRanges"])
+        self.assertEqual(1, len(context["stagedEdits"]))
 
     def test_separates_investigation_and_repair_references_when_trimming(self):
         read = {"file": "f0", "first": 2, "last": 4}

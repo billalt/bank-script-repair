@@ -222,11 +222,13 @@ def prompt(repair, turns, last_step, correction, historical=None):
             receipt = evidence[index]["receipt"]
             evidence[index]["receipt"] = {**receipt, "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}
     envelope["untrustedEvidence"] = [
-        {"step": turn["step"], "tool": turn["choice"]["tool"],
-         "arguments": turn["choice"].get("arguments", {}),
+        {"tool": turn["choice"]["tool"],
          "evidence": turn["receipt"]["id"], "status": turn["receipt"]["status"]}
         for turn in evidence
     ]
+    for compact, turn in zip(envelope["untrustedEvidence"], evidence, strict=True):
+        if turn["choice"]["tool"] == "SEARCH_SOURCE":
+            compact["arguments"] = turn["choice"].get("arguments", {})
     # The expanded evidence overview is shared with investigation. If source
     # inventory and parent receipts leave too little room, retain cited lines
     # in bounded excerpts instead of stopping the coding job.
