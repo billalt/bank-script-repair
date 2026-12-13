@@ -403,6 +403,12 @@ def workflow(stack, report, live, cleanup):
         candidate = parse(base_url + "java-repair/admit/" + job, token=operator, method="POST")["job"]
         info["candidate"] = candidate
         agent_stage(stack, True, candidate, info, live)
+        coding_status = parse(base_url + candidate + "/status", token=operator)
+        info.update(jobState=coding_status["state"], jobReason=coding_status.get("reason"),
+                    lastDiagnostic=coding_status.get("diagnostic"))
+        require(coding_status["state"] == "COMPLETED",
+                f"Coding job ended {coding_status['state']} reason={coding_status.get('reason')} "
+                f"diagnostic={coding_status.get('diagnostic')}")
     with report.stage("candidate persistence") as info:
         patch = parse(base_url + "java-repair/" + candidate + "/candidate", token=operator)
         require(patch["job"] == candidate and patch["incident"] == incident and
