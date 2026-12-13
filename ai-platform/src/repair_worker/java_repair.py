@@ -253,7 +253,17 @@ def prompt(repair, turns, last_step, correction, historical=None):
         if (isinstance(args.get("file"), str) and type(args.get("first")) is int
                 and type(args.get("last")) is int and 0 < args["last"] - args["first"] < 20):
             current_ranges.setdefault(args["file"], []).extend(range(args["first"], args["last"] + 1))
-    for item in excerpts:
+    relevant_lines = {}
+    for file, line in citations:
+        relevant_lines.setdefault(file, set()).add(line)
+    for file, lines in current_ranges.items():
+        relevant_lines.setdefault(file, set()).update(lines)
+    def prioritized(item):
+        first, last = item.get("first"), item.get("last")
+        return (any(first <= line <= last for line in relevant_lines.get(item.get("file"), set()))
+                if type(first) is int and type(last) is int else False)
+    for item in sorted(excerpts, key=prioritized):
+        keep_lines = prioritized(item)
         preferred = [line for file, line in citations if file == item.get("file")]
         preferred.extend(current_ranges.get(item.get("file"), []))
         preferred.extend(edit["first"] for edit in staged.values() if edit["file"] == item.get("file"))
@@ -271,6 +281,16 @@ def prompt(repair, turns, last_step, correction, historical=None):
                     if span.get("file") != item["file"] or span.get("evidence") not in
                     [item["evidence"], *item.get("alsoReturnedBy", [])]
                 ] + ranges
+            content = payload(envelope)
+            if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
+                return pack_history(envelope, historical, fits)
+        if not keep_lines:
+            item.update(excerpt="", excerptTruncated=True, visibleRanges=[])
+            envelope["citationGuide"]["sourceRanges"] = [
+                span for span in envelope["citationGuide"]["sourceRanges"]
+                if span.get("file") != item.get("file") or span.get("evidence") not in
+                [item.get("evidence"), *item.get("alsoReturnedBy", [])]
+            ]
             content = payload(envelope)
             if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
                 return pack_history(envelope, historical, fits)

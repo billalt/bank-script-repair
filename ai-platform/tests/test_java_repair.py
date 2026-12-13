@@ -58,10 +58,13 @@ class JavaRepairPolicyTest(unittest.TestCase):
                  {"staged": True}),
             turn(4, "SEARCH_SOURCE", {"text": "old selector", "offset": 0},
                  {"files": files, "hits": [{"file": "f1", "first": 140, "last": 140}]}),
-            turn(5, "READ_SOURCE", {"file": "f1", "first": 140, "last": 141},
-                 {"file": files[1], "range": {"file": "f1", "first": 140, "last": 141},
-                  "lines": ["assert old selector", "assert negative case"]},
-                 [{"file": "f1", "first": 140, "last": 141}]),
+            turn(5, "READ_SOURCE", {"file": "f1", "first": 140, "last": 147},
+                 {"file": files[1], "range": {"file": "f1", "first": 140, "last": 147},
+                  "lines": ["v2ReportsMissingV1LoginForm", 'setLayout("v2");', "",
+                            "BankScriptException failure = assertThrows(",
+                            "    () -> login.login(config(DEMO_PASSWORD)));", "",
+                            'assertFailure(failure, FailureReason.SELECTOR_MISMATCH, "#loginForm");', ""]},
+                 [{"file": "f1", "first": 140, "last": 147}]),
         ]
         content = prompt({"findings": findings, "evidence": history}, current, 5, None)
         self.assertIsNotNone(content)
@@ -69,12 +72,14 @@ class JavaRepairPolicyTest(unittest.TestCase):
         context = json.loads(content)
         excerpts = context["evidenceOverview"]["sourceExcerpts"]
         self.assertTrue(any(item.get("excerptTruncated") for item in excerpts))
-        shortened = next(item for item in excerpts if item.get("excerptTruncated"))
-        self.assertEqual("0" * 64, next(file["digest"] for file in context["evidenceOverview"]["sourceFiles"]
-                                         if file["id"] == shortened["file"]))
+        shortened = next(item for item in excerpts if item.get("excerptTruncated") and item.get("visibleRanges"))
+        self.assertEqual(f"{int(shortened['file'][1:]):x}" * 64,
+                         next(file["digest"] for file in context["evidenceOverview"]["sourceFiles"]
+                              if file["id"] == shortened["file"]))
         targeted_test = next(item for item in excerpts if item["evidence"] == "r-e5")
-        self.assertIn("assert old selector", targeted_test["excerpt"])
-        self.assertIn("assert negative case", targeted_test["excerpt"])
+        for marker in ("v2ReportsMissingV1LoginForm", 'setLayout("v2")', "assertThrows(",
+                       "FailureReason.SELECTOR_MISMATCH", "#loginForm"):
+            self.assertIn(marker, targeted_test["excerpt"])
         span = {"evidence": shortened["evidence"], "file": shortened["file"],
                 **shortened["visibleRanges"][0]}
         self.assertIn(span, context["citationGuide"]["sourceRanges"])
