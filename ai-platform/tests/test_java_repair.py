@@ -71,6 +71,8 @@ class JavaRepairPolicyTest(unittest.TestCase):
         self.assertLessEqual(input_cap(INSTRUCTIONS, content, RepairDecision), INPUT_CAP)
         context = json.loads(content)
         excerpts = context["evidenceOverview"]["sourceExcerpts"]
+        self.assertFalse(any(isinstance(value, list) and not value
+                             for value in context["evidenceOverview"].values()))
         self.assertTrue(any("excerpt" not in item for item in excerpts))
         self.assertTrue(all(all(key in item for key in ("evidence", "file", "first", "last"))
                              for item in excerpts))

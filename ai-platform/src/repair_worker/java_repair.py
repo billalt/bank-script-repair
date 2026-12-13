@@ -164,7 +164,9 @@ def prompt(repair, turns, last_step, correction, historical=None):
         if turn["choice"]["tool"] == "EDIT_SOURCE" and turn["receipt"]["status"] == "OK":
             edit = turn["choice"]["arguments"]
             staged[edit["file"], edit["first"], edit["last"]] = edit
-    overview = evidence_overview(successful)
+    full_overview = evidence_overview(successful)
+    overview = {key: value for key, value in full_overview.items()
+                if not isinstance(value, list) or value}
     visible = []
     for turn in parent + current:
         if turn["choice"]["tool"] in {"EDIT_SOURCE", "SUBMIT_FINDINGS"}:
@@ -174,7 +176,7 @@ def prompt(repair, turns, last_step, correction, historical=None):
         repeated = {"sourceFiles"}
         if turn["choice"]["tool"] == "SEARCH_SOURCE":
             repeated.add("files")
-        if any(run["evidence"] == receipt["id"] for run in overview["runSignals"]):
+        if any(run["evidence"] == receipt["id"] for run in full_overview["runSignals"]):
             repeated.update(("failureFrames", "snapshotsOmitted", "truncated"))
         if repeated.intersection(data):
             receipt = {**receipt, "data": {key: value for key, value in data.items() if key not in repeated}}
@@ -183,7 +185,7 @@ def prompt(repair, turns, last_step, correction, historical=None):
         "remainingModelTurns": MAX_TURNS - last_step,
         "acceptedInvestigation": repair["findings"],
         "evidenceOverview": overview,
-        "candidateReview": candidate_review(overview["sourceFiles"], successful, staged.values()),
+        "candidateReview": candidate_review(full_overview["sourceFiles"], successful, staged.values()),
         "citationGuide": {
             "runtimeIds": [turn["receipt"]["id"] for turn in successful if turn["choice"]["tool"] in RUNTIME_TOOLS],
             "evidenceIds": [turn["receipt"]["id"] for turn in successful],
@@ -199,8 +201,8 @@ def prompt(repair, turns, last_step, correction, historical=None):
         {key: item[key] for key in ("file", "read", "edited")}
         for item in envelope["candidateReview"]["testFiles"]
     ]
-    inventory_ids = {file["id"] for file in overview["sourceFiles"]}
-    for excerpt in overview["sourceExcerpts"]:
+    inventory_ids = {file["id"] for file in full_overview["sourceFiles"]}
+    for excerpt in full_overview["sourceExcerpts"]:
         if excerpt.get("file") in inventory_ids:
             # Path and digest are retained once in sourceFiles, keyed by this file ID.
             excerpt.pop("path", None)
@@ -232,7 +234,7 @@ def prompt(repair, turns, last_step, correction, historical=None):
     # The expanded evidence overview is shared with investigation. If source
     # inventory and parent receipts leave too little room, retain cited lines
     # in bounded excerpts instead of stopping the coding job.
-    excerpts = envelope["evidenceOverview"]["sourceExcerpts"]
+    excerpts = full_overview["sourceExcerpts"]
     citations = []
     def collect(value):
         if isinstance(value, dict):
