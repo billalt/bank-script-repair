@@ -20,8 +20,17 @@ final class InvestigationContract {
     static final int INPUT_CAP = 16000;
     static final int OUTPUT_CAP = 1600;
 
-    static boolean retryableRootInvestigation(String state) {
-        return "EXPIRED".equals(state) || "ABSTAINED".equals(state);
+    static boolean retryableInvestigationAttempt(String state, String reason, int turns, boolean settled) {
+        if ("EXPIRED".equals(state) || "ABSTAINED".equals(state)) return true;
+        if (!"BLOCKED".equals(state) || !settled) return false;
+        return switch (reason == null ? "" : reason) {
+            case "CONTEXT_LIMIT", "BUDGET_LIMIT", "RATE_LIMIT", "CONCURRENCY_LIMIT" -> true;
+            // Before specific stop reasons were persisted, a context-fit failure
+            // was stored as WORKER_LIMIT. It is safe to retry only below the
+            // unchanged turn cap and when every recorded send has settled.
+            case "WORKER_LIMIT" -> turns < MAX_TURNS;
+            default -> false;
+        };
     }
 
     static int reservationMicro(String model) {
@@ -43,6 +52,7 @@ final class InvestigationContract {
     }
     enum RequestKind { RUN_OBSERVATIONS, BASELINE, SOURCE, BEHAVIORAL_ORACLE }
     enum Disposition { FINDINGS, ABSTAIN }
+    enum StopReason { CONTEXT_LIMIT, TURN_LIMIT, CORRECTION_EXHAUSTED, BUDGET_LIMIT, RATE_LIMIT, CONCURRENCY_LIMIT }
     enum ModelOutcome { SUCCESS, RETRYABLE, REFUSAL, INVALID_OUTPUT, PROVIDER_FAILED }
     enum Diagnostic {
         PROVIDER_MODEL, PROVIDER_CONNECTION, PROVIDER_HTTP_RETRYABLE, PROVIDER_HTTP_TERMINAL,

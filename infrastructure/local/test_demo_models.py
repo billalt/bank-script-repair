@@ -22,11 +22,11 @@ class DemoModelsTest(unittest.TestCase):
 
     def test_investigation_fixture_uses_compacted_evidence_history(self):
         compact_history = [
-            {"step": 1, "tool": "INCIDENT", "evidence": "e1", "status": "OK"},
-            {"step": 2, "tool": "RUN_EVIDENCE", "evidence": "e2", "status": "OK"},
-            {"step": 3, "tool": "READ_SOURCE", "evidence": "e3", "status": "OK"},
-            {"step": 4, "tool": "SEARCH_SOURCE", "evidence": "e4", "status": "OK"},
-            {"step": 5, "tool": "READ_SOURCE", "evidence": "e5", "status": "OK"},
+            {"tool": "INCIDENT", "evidence": "e1"},
+            {"tool": "RUN_EVIDENCE", "evidence": "e2"},
+            {"tool": "READ_SOURCE", "evidence": "e3"},
+            {"tool": "SEARCH_SOURCE", "evidence": "e4"},
+            {"tool": "READ_SOURCE", "evidence": "e5"},
         ]
         source_files = [
             {"id": "f0", "path": "bank/MockBankV1Script.java", "sdk": False},
@@ -36,7 +36,9 @@ class DemoModelsTest(unittest.TestCase):
             "untrustedToolHistory": compact_history,
             "evidenceOverview": {
                 "incident": {"classification": {"category": "SELECTOR_MISMATCH"}},
-                "sourceFiles": source_files,
+                "sourceFileFields": ["id", "path", "digest", "sdk", "editable"],
+                "sourceFiles": [[file["id"], file["path"], "d" * 64, file["sdk"], True]
+                                for file in source_files],
                 "runSignals": [{"failureFrames": [{"site": "SCRIPT_ENTRY", "line": 12}], "events": []}],
                 "sourceHits": [],
                 "sourceExcerpts": [

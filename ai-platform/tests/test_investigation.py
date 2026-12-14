@@ -12,11 +12,14 @@ from repair_worker.investigation import (
     InitialInvestigationDecision,
     InvestigationDecision,
     INPUT_CAP,
+    CONTEXT_HEADROOM,
+    InvestigationApi,
     available_decision,
     investigate_once,
     parse_decision,
     prompt,
     repeated_successful_request,
+    source_citations,
 )
 from repair_worker.provider import OpenAIProvider, Reply, input_cap
 from repair_worker.worker import ApiFailure
@@ -67,6 +70,7 @@ class FakeLedger:
         self.model_calls = 0
         self.receipts = []
         self.stopped = False
+        self.stop_body = None
 
     async def call(self, action, claim=None, body=None):
         if action == "claim":
@@ -74,6 +78,7 @@ class FakeLedger:
                     "lastStep": self.model_calls}
         if action == "stop":
             self.stopped = True
+            self.stop_body = body
             return None
         if action == "reserve":
             self.model_calls += 1
@@ -200,6 +205,48 @@ def abstain(question):
 
 
 class InvestigationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_reservation_limit_codes_are_bounded_and_not_logged(self):
+        for code in ("BUDGET_LIMIT", "RATE_LIMIT", "CONCURRENCY_LIMIT", "TURN_LIMIT",
+                     "CORRECTION_EXHAUSTED"):
+            async def respond(request, code=code):
+                return httpx.Response(429, stream=httpx.ByteStream(json.dumps({"code": code}).encode()),
+                                      headers={"Cache-Control": "no-store"})
+
+            api = InvestigationApi("http://127.0.0.1", "a" * 32)
+            await api.http.aclose()
+            api.http = httpx.AsyncClient(base_url="http://127.0.0.1/internal/v1/investigation/",
+                                         transport=httpx.MockTransport(respond),
+                                         headers={"Accept-Encoding": "identity"})
+            try:
+                with self.assertRaises(ApiFailure) as raised:
+                    await api.call("reserve", {"job": "00000000-0000-0000-0000-000000000001",
+                                                "lease": {"key": "00000000-0000-0000-0000-000000000002",
+                                                          "fence": 1}})
+                self.assertEqual((429, code), (raised.exception.status, raised.exception.code))
+            finally:
+                await api.close()
+
+    async def test_context_exhaustion_is_persisted_as_a_specific_stop_reason(self):
+        ledger = FakeLedger(FIXTURES["selector"])
+        with patch("repair_worker.investigation.prompt", return_value=None):
+            await investigate_once(ledger, ScriptedInspector())
+        self.assertTrue(ledger.stopped)
+        self.assertEqual({"reason": "CONTEXT_LIMIT"}, ledger.stop_body)
+
+    async def test_reservation_limits_stop_with_their_specific_durable_reason(self):
+        for code in ("BUDGET_LIMIT", "RATE_LIMIT", "CONCURRENCY_LIMIT", "TURN_LIMIT",
+                     "CORRECTION_EXHAUSTED"):
+            class LimitedLedger(FakeLedger):
+                async def call(self, action, claim=None, body=None):
+                    if action == "reserve":
+                        raise ApiFailure(429, code)
+                    return await super().call(action, claim, body)
+
+            ledger = LimitedLedger(FIXTURES["selector"])
+            await investigate_once(ledger, ScriptedInspector())
+            with self.subTest(code=code):
+                self.assertEqual({"reason": code}, ledger.stop_body)
+
     async def test_provider_messages_drive_dynamic_findings_after_checkpoint_recovery(self):
         ledger = FakeLedger(FIXTURES["selector"])
         ledger.model_calls = 1
@@ -423,11 +470,10 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("NOT_REQUESTED", overview["baselineEvidence"]["retrievalStatus"])
         self.assertEqual(0, overview["runSignals"][0]["events"][0]["count"])
         saved = overview["sourceExcerpts"][0]
-        self.assertEqual(("e3", "c" * 64, 12, 12),
-                         (saved["evidence"], saved["digest"], saved["first"], saved["last"]))
+        self.assertEqual(("e3", 12, 12), (saved["evidence"], saved["first"], saved["last"]))
+        self.assertEqual("c" * 64, next(file["digest"] for file in overview["sourceFiles"] if file["id"] == "f0"))
         self.assertIn("Selectors.LOGIN", saved["excerpt"])
-        self.assertTrue(any(item["receipt"]["data"].get("htmlExcerptCompacted")
-                            for item in envelope["untrustedToolHistory"] if item["choice"]["tool"] == "SNAPSHOT"))
+        self.assertTrue(any(item.get("tagSequence") for item in envelope["evidenceOverview"]["snapshots"]))
 
     def test_baseline_status_distinguishes_not_requested_from_explicitly_unavailable(self):
         pinned = {"step": 1, "action": {"tool": "INCIDENT", "arguments": {}},
@@ -480,17 +526,100 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         envelope = json.loads(context)
         excerpts = envelope["evidenceOverview"]["sourceExcerpts"]
         self.assertEqual(8, len(excerpts))
-        self.assertTrue(all(item["digest"] == str(index) * 64
+        overview = envelope["evidenceOverview"]
+        files_by_id = {row[0]: dict(zip(overview["sourceFileFields"], row, strict=True))
+                       for row in overview["sourceFiles"]}
+        self.assertTrue(all(files_by_id[item["file"]]["digest"] == str(index) * 64
                             for index, item in enumerate(excerpts)))
         self.assertTrue(all(item["first"] == 100 + index and item["last"] == 100 + index
                             for index, item in enumerate(excerpts)))
         self.assertTrue(any(item.get("excerptTruncated") for item in excerpts))
-        self.assertTrue(all(item["visibleRanges"] for item in excerpts))
-        cited = envelope["citationGuide"]["sourceRanges"]
-        self.assertEqual(8, len(cited))
+        self.assertTrue(all(item.get("excerptOmittedForContext") or item.get("visibleRanges") for item in excerpts))
+        omitted_ids = {ref["evidence"] for item in excerpts if item.get("excerptOmittedForContext")
+                       for ref in item.get("sourceRefs", [{"evidence": item["evidence"]}])}
+        cited = [span for item in excerpts for span in source_citations(item)]
+        self.assertFalse(omitted_ids.intersection(item["evidence"] for item in cited))
+        self.assertEqual(sum(not item.get("excerptOmittedForContext") for item in excerpts), len(cited))
         frame_source = next(item for item in excerpts if item["file"] == "f4")
         self.assertIn({"first": 104, "last": 104}, frame_source["visibleRanges"])
         self.assertIn("SELECTOR_4", frame_source["excerpt"])
+
+    def test_overlapping_source_reads_merge_metadata_but_keep_per_receipt_citations(self):
+        turns = []
+        for step, first, last in ((1, 35, 54), (2, 48, 67), (3, 68, 87)):
+            span = {"file": "f0", "first": first, "last": last}
+            lines = [f"line_{line}" for line in range(first, last + 1)]
+            turns.append({"step": step, "action": {"tool": "READ_SOURCE", "arguments": span},
+                          "receipt": {"id": f"e{step}", "status": "OK", "sourceRanges": [span],
+                                      "data": {"file": {"id": "f0", "path": "src/main/java/Login.java",
+                                                            "digest": "d" * 64, "editable": True},
+                                               "range": span, "lines": lines}}})
+        original = json.dumps(turns, sort_keys=True)
+        envelope = json.loads(prompt(turns, last_step=3))
+        self.assertEqual(original, json.dumps(turns, sort_keys=True), "context building must not mutate durable receipts")
+        excerpts = envelope["evidenceOverview"]["sourceExcerpts"]
+        self.assertEqual(1, len(excerpts))
+        excerpt = excerpts[0]
+        self.assertEqual((35, 87), (excerpt["first"], excerpt["last"]))
+        self.assertEqual({"e1", "e2", "e3"}, {item["evidence"] for item in excerpt["sourceRefs"]})
+        self.assertEqual("d" * 64, envelope["evidenceOverview"]["sourceFiles"][0]["digest"])
+        self.assertEqual({"e1", "e2", "e3"}, {item["evidence"] for item in envelope["citationGuide"]["sourceRanges"]})
+
+    def test_empty_visible_source_ranges_never_create_a_full_range_citation(self):
+        excerpt = {"evidence": "receipt-1", "file": "file-1", "first": 10, "last": 20,
+                   "visibleRanges": [], "sourceRefs": [{"evidence": "receipt-1", "first": 10, "last": 20}]}
+        self.assertEqual([], source_citations(excerpt))
+
+    def test_ten_turn_stress_context_keeps_failure_source_and_headroom(self):
+        files = [{"id": f"f{i}", "path": f"bank-scripts/test/src/main/java/C{i}.java",
+                  "digest": f"{i:x}" * 64, "editable": True, "sdk": False} for i in range(8)]
+        turns = [{"step": 1, "action": {"tool": "INCIDENT", "arguments": {}}, "receipt": {
+            "id": "e1", "status": "OK", "data": {"baselineStatus": "PINNED", "sourceFiles": files}}},
+            {"step": 2, "action": {"tool": "RUN_EVIDENCE", "arguments": {"offset": 0}}, "receipt": {
+                "id": "e2", "status": "OK", "data": {"events": [{"kind": "MATCH_COUNT", "count": 0}],
+                    "failureFrames": [{"site": "SCRIPT_ENTRY", "line": 101}]}}}]
+        for index, file in enumerate(files):
+            first = 100 + index * 10
+            span = {"file": file["id"], "first": first, "last": first + 3}
+            turns.append({"step": index + 3,
+                          "action": {"tool": "READ_SOURCE", "arguments": span},
+                          "receipt": {"id": f"e{index + 3}", "status": "OK", "sourceRanges": [span],
+                                      "data": {"file": file, "range": span,
+                                               "lines": [f"SOURCE_{index}_{line} " + "x" * 340
+                                                         for line in range(first, first + 4)]}}})
+        original = json.dumps(turns, sort_keys=True)
+        content = prompt(turns, last_step=10, decision_schema=InvestigationDecision)
+        self.assertIsNotNone(content)
+        self.assertLessEqual(input_cap(INSTRUCTIONS, content, InvestigationDecision),
+                             INPUT_CAP - CONTEXT_HEADROOM)
+        self.assertEqual(original, json.dumps(turns, sort_keys=True))
+        envelope = json.loads(content)
+        self.assertIn(0, [event.get("count") for event in envelope["evidenceOverview"]["runSignals"][0]["events"]])
+        self.assertTrue(any(item["file"] == "f0" and "SOURCE_0_101" in item.get("excerpt", "")
+                            for item in envelope["evidenceOverview"]["sourceExcerpts"]))
+        overview = envelope["evidenceOverview"]
+        inventory = {row[0]: dict(zip(overview["sourceFileFields"], row, strict=True))
+                     for row in overview["sourceFiles"]}
+        self.assertEqual({file["id"]: file["digest"] for file in files},
+                         {file_id: file["digest"] for file_id, file in inventory.items()})
+        self.assertEqual({f"e{index}" for index in range(1, 11)},
+                         {item.get("evidence", item.get("receipt", {}).get("id"))
+                          for item in envelope["untrustedToolHistory"]})
+
+    def test_repeated_snapshot_metadata_is_deduplicated_but_all_evidence_ids_remain(self):
+        turns = [{"step": i, "action": {"tool": "SNAPSHOT", "arguments": {"id": "anchor", "offset": 0}},
+                  "receipt": {"id": f"e{i}", "status": "OK", "data": {
+                      "sanitizedHtml": "<main>" + "x" * 3000, "contentSha256": "a" * 64,
+                      "observation": "same-anchor", "offset": 0, "total": 3007}}}
+                 for i in range(1, 11)]
+        envelope = json.loads(prompt(turns, last_step=10))
+        snapshots = envelope["evidenceOverview"]["snapshots"]
+        self.assertEqual("a" * 64, snapshots[0]["contentSha256"])
+        self.assertTrue(snapshots[0]["tagSequence"])
+        self.assertEqual([{"evidence": f"e{i}", "duplicateOf": "e1"} for i in range(6, 11)], snapshots[1:])
+        self.assertEqual({f"e{i}" for i in range(1, 11)},
+                         {item.get("evidence", item.get("receipt", {}).get("id"))
+                          for item in envelope["untrustedToolHistory"]})
 
     async def test_duplicate_success_is_corrected_to_new_evidence_without_repeating_dispatch(self):
         class DuplicateLedger(FakeLedger):

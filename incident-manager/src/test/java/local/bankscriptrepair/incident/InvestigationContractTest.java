@@ -10,13 +10,31 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.springframework.web.server.ResponseStatusException;
 
 class InvestigationContractTest {
-    @Test void onlyAbstainedOrExpiredRootAttemptsAreRetryable() {
-        assertTrue(retryableRootInvestigation("ABSTAINED"));
-        assertTrue(retryableRootInvestigation("EXPIRED"));
-        for (var state : List.of("COMPLETED", "QUEUED", "RUNNING", "BLOCKED", "CANCELLED", "unknown")) {
-            assertFalse(retryableRootInvestigation(state), state);
+    @Test void retriesOnlyEligibleTerminalAttemptsAndLegacyWorkerLimitIsBounded() {
+        assertTrue(retryableInvestigationAttempt("ABSTAINED", null, 10, false));
+        assertTrue(retryableInvestigationAttempt("EXPIRED", "RECOVERY_LIMIT", 10, false));
+        for (var reason : List.of("CONTEXT_LIMIT", "BUDGET_LIMIT", "RATE_LIMIT", "CONCURRENCY_LIMIT")) {
+            assertTrue(retryableInvestigationAttempt("BLOCKED", reason, 7, true), reason);
+            assertFalse(retryableInvestigationAttempt("BLOCKED", reason, 7, false), reason + " unsettled");
         }
-        assertFalse(retryableRootInvestigation(null));
+        assertTrue(retryableInvestigationAttempt("BLOCKED", "WORKER_LIMIT", 7, true));
+        assertFalse(retryableInvestigationAttempt("BLOCKED", "WORKER_LIMIT", 10, true));
+        assertFalse(retryableInvestigationAttempt("BLOCKED", "WORKER_LIMIT", 7, false));
+        for (var state : List.of("COMPLETED", "QUEUED", "RUNNING", "CANCELLED", "unknown")) {
+            assertFalse(retryableInvestigationAttempt(state, null, 0, true), state);
+        }
+        assertFalse(retryableInvestigationAttempt("BLOCKED", "CORRECTION_EXHAUSTED", 7, true));
+        assertFalse(retryableInvestigationAttempt(null, null, 0, true));
+    }
+
+    @Test void stopReasonsRemainSpecificAndTypedForDurableJobHistory() throws Exception {
+        assertEquals(List.of("CONTEXT_LIMIT", "TURN_LIMIT", "CORRECTION_EXHAUSTED", "BUDGET_LIMIT",
+                        "RATE_LIMIT", "CONCURRENCY_LIMIT"),
+                java.util.Arrays.stream(StopReason.values()).map(Enum::name).toList());
+        var stop = FailureEvent.JSON.readValue("{\"reason\":\"CONTEXT_LIMIT\"}", InvestigationController.Stop.class);
+        assertEquals(StopReason.CONTEXT_LIMIT, stop.reason());
+        var limit = FailureEvent.JSON.readValue("{\"code\":\"BUDGET_LIMIT\"}", InvestigationController.LimitCode.class);
+        assertEquals("BUDGET_LIMIT", limit.code());
     }
 
     @Test void acceptsTheOfflineFixtureUnsupportedDiagnosticAsAProviderFailure() {

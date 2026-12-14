@@ -4,7 +4,7 @@ import unittest
 from repair_worker.investigation import parse_decision
 from repair_worker.java_repair import INSTRUCTIONS, TOOLS, RepairDecision, prompt
 from repair_worker.provider import input_cap
-from repair_worker.investigation import INPUT_CAP
+from repair_worker.investigation import INPUT_CAP, CONTEXT_HEADROOM
 
 
 def turn(step, tool, arguments, data, ranges=()):
@@ -13,6 +13,44 @@ def turn(step, tool, arguments, data, ranges=()):
 
 
 class JavaRepairPolicyTest(unittest.TestCase):
+    def test_ten_turn_large_receipts_keep_cited_source_and_headroom(self):
+        file = {"id": "f0", "path": "bank-scripts/mock/src/main/java/Login.java",
+                "digest": "a" * 64, "bytes": 9000, "sdk": False, "editable": True}
+        span = {"file": "f0", "first": 120, "last": 124}
+        parent = [
+            turn(1, "INCIDENT", {}, {"sourceFiles": [file], "classification": {"category": "LAYOUT"}}),
+            turn(2, "RUN_EVIDENCE", {}, {"events": [{"kind": "MATCH_COUNT", "count": 0}],
+                                               "failureFrames": [{"site": "SCRIPT_ENTRY", "line": 121}]}),
+            turn(3, "READ_SOURCE", span, {"file": file, "range": span,
+                                           "lines": ["public class Login {", "  void submit() {",
+                                                     "    String selector = SELECTORS.LOGIN;",
+                                                     "    page.locator(selector).click();", "  }"]}, [span]),
+        ]
+        findings = {"facts": [{"statement": "The run recorded zero matches.", "evidence": ["e2"]}],
+                    "hypotheses": [{"cause": "A lookup may have changed.", "impact": "Login may fail.",
+                                    "evidence": ["e2"], "counterEvidence": [],
+                                    "source": [{"evidence": "e3", **span}]}],
+                    "unresolved": [], "plan": [{"change": "Inspect the verified lookup.",
+                                                   "test": "Check both supported layouts.",
+                                                   "source": [{"evidence": "e3", **span}]}]}
+        current = [turn(step, "SNAPSHOT", {"id": "anchor", "offset": 0},
+                        {"sanitizedHtml": "<main>" + "x" * 3900, "contentSha256": "b" * 64,
+                         "observation": "failure anchor", "offset": 0, "total": 3907})
+                   for step in range(1, 10)]
+        content = prompt({"findings": findings, "evidence": parent}, current, 9, None)
+        self.assertIsNotNone(content)
+        measured = input_cap(INSTRUCTIONS, content, RepairDecision)
+        self.assertLessEqual(measured, INPUT_CAP - CONTEXT_HEADROOM)
+        self.assertGreaterEqual(INPUT_CAP - measured, CONTEXT_HEADROOM)
+        envelope = json.loads(content)
+        excerpt = next(item for item in envelope["evidenceOverview"]["sourceExcerpts"]
+                       if item["file"] == "f0")
+        self.assertEqual("a" * 64, next(item["digest"] for item in envelope["evidenceOverview"]["sourceFiles"]
+                                         if item["id"] == "f0"))
+        self.assertIn("SELECTORS.LOGIN", excerpt["excerpt"])
+        self.assertIn({"evidence": "e3", "file": "f0", "first": 120, "last": 124},
+                      envelope["citationGuide"]["sourceRanges"])
+
     def test_source_inventory_growth_compacts_excerpts_without_exceeding_context_cap(self):
         files, history = [], []
         for index in range(8):
@@ -68,7 +106,7 @@ class JavaRepairPolicyTest(unittest.TestCase):
         ]
         content = prompt({"findings": findings, "evidence": history}, current, 5, None)
         self.assertIsNotNone(content)
-        self.assertLessEqual(input_cap(INSTRUCTIONS, content, RepairDecision), INPUT_CAP)
+        self.assertLessEqual(input_cap(INSTRUCTIONS, content, RepairDecision), INPUT_CAP - CONTEXT_HEADROOM)
         context = json.loads(content)
         excerpts = context["evidenceOverview"]["sourceExcerpts"]
         self.assertFalse(any(isinstance(value, list) and not value

@@ -54,7 +54,7 @@ Default `./run.sh demo` uses deterministic embeddings and needs no model downloa
 
 For an isolated interactive live OpenAI run, use the exact model-directory and private key setup in the [dashboard runbook](dashboard/README.md#isolated-interactive-openai-test). `INCIDENT_EMBEDDING_DIR` must point directly to the pinned model revision directory; the default offline mode continues to use deterministic fake embeddings.
 
-`./run.sh investigation test` runs the focused investigation context and source-discovery regressions without starting services or contacting a model provider.
+`./run.sh investigation test` runs focused investigation and coding context-compaction tests, deterministic fixture compatibility checks, Java source-discovery and diagnostic contract tests, and the isolated retry integration. It does not contact a model provider. The retry integration requires Docker resource-list access; if the local Docker daemon denies that access, the command reports a failure rather than treating the database-backed gate as passed.
 
 ## Component 2 · Mock Bank
 
@@ -333,7 +333,7 @@ For full regression coverage, enable the storage tests and worker-to-storage cas
 
 The default is deterministic **offline** mode with zero paid LLM or embedding calls and no durable inference reservations for fake dispatches. The dashboard operator can run the registered script against V1, switch the synthetic layout to V2, and run it again. Persisted failure evidence then flows through incident creation and the workers until a validated candidate appears for an explicit reviewer decision. The offline model fixture supports the documented login-selector scenario, including the verified form children, and reports bounded unsupported outcomes for other conditions instead of fabricating patches.
 
-If a root investigation reaches `EXPIRED` or `ABSTAINED`, an operator can explicitly retry that attempt from the incident's **Investigation** tab. Incident Manager preserves the original history, verifies the same incident evidence and activation, and queues a new idempotent attempt through the existing budgeted workers. Validated candidates remain in the reviewer queue and are never approved automatically.
+An operator can explicitly retry the latest eligible investigation attempt from the incident's **Investigation** tab. Eligible attempts include `EXPIRED`, `ABSTAINED`, specific recoverable blocked reasons such as `CONTEXT_LIMIT`, and bounded legacy `WORKER_LIMIT` records. Each retry is a single successor in a linear history; Incident Manager preserves prior results, rechecks incident evidence, source provenance and activation, and queues a new idempotent attempt through the existing budgeted workers. Validated candidates remain in the reviewer queue and are never approved automatically.
 
 ```sh
 ./run.sh up

@@ -59,7 +59,8 @@ def main():
                 env=env,
                 timeout=240,
             )
-            print("Investigation retry integration passed for EXPIRED and ABSTAINED")
+            print("Investigation retry integration passed: EXPIRED, ABSTAINED, CONTEXT_LIMIT, bounded legacy WORKER_LIMIT, "
+                  "multi-generation lineage, concurrency, idempotency, authorization, pinned history, zero-cost reservation")
         finally:
             stack.down()
 

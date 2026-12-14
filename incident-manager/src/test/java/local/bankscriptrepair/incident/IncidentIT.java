@@ -784,9 +784,10 @@ class IncidentIT {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"EXPIRED", "ABSTAINED"})
+    @org.junit.jupiter.params.provider.CsvSource({"EXPIRED,RECOVERY_LIMIT", "ABSTAINED,",
+            "BLOCKED,CONTEXT_LIMIT", "BLOCKED,WORKER_LIMIT"})
     void terminalInvestigationRetryCreatesIdempotentAttemptWithSameEvidenceAndZeroOfflineReservation(
-            String terminalState, @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+            String terminalState, String terminalReason, @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
         try (var snapshot=repairSnapshots(); var app=investigationApp(root,snapshot,280000,false,true)) {
             activate("bank",0,"r1",A);
             db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
@@ -801,8 +802,21 @@ class IncidentIT {
                     ? "{\"disposition\":\"ABSTAIN\",\"facts\":[],\"hypotheses\":[],"
                         + "\"unresolved\":[\"Persisted abstention before retry\"],\"plan\":[]}"
                     : "{\"terminalFixture\":\"expired result remains immutable\"}";
-            db.sql("UPDATE investigation_job SET state=:state,fence=5,result=CAST(:result AS jsonb) WHERE job_id=:id")
-                    .param("state",terminalState).param("result",priorResult).param("id",original).update();
+            db.sql("UPDATE investigation_job SET state=:state,reason=:reason,fence=5,result=CAST(:result AS jsonb) WHERE job_id=:id")
+                    .param("state",terminalState).param("reason",terminalReason==null||terminalReason.isBlank()?null:terminalReason)
+                    .param("result",priorResult).param("id",original).update();
+            if ("WORKER_LIMIT".equals(terminalReason)) {
+                for (int step=1; step<=7; step++) {
+                    var action=FailureEvent.JSON.readTree("{\"tool\":\"INCIDENT\",\"arguments\":{}}");
+                    var receipt=FailureEvent.JSON.readTree("{\"id\":\""+UUID.randomUUID()+"\",\"status\":\"OK\",\"data\":{}}");
+                    db.sql("""
+                            INSERT INTO investigation_turn(job_id,fence,step,cost_micro,settled_at,outcome,
+                                input_used,output_used,action,receipt)
+                            VALUES (:job,5,:step,0,clock_timestamp(),'SUCCESS',100,20,CAST(:action AS jsonb),CAST(:receipt AS jsonb))
+                            """).param("job",original).param("step",step)
+                            .param("action",action.toString()).param("receipt",receipt.toString()).update();
+                }
+            }
             String storedResult = db.sql("SELECT result::text FROM investigation_job WHERE job_id=:id")
                     .param("id",original).query(String.class).single();
 
@@ -847,11 +861,37 @@ class IncidentIT {
             assertTrue(db.sql("SELECT old.pin=new.pin FROM investigation_job old JOIN investigation_job new ON new.retry_of=old.job_id WHERE old.job_id=:id")
                     .param("id",original).query(Boolean.class).single());
 
+            // Retry the latest successor to prove a linear, multi-generation lineage.
+            db.sql("UPDATE investigation_job SET state='BLOCKED',reason='CONTEXT_LIMIT',result=NULL WHERE job_id=:id")
+                    .param("id",attempt).update();
+            UUID requestC=UUID.randomUUID();
+            var thirdResponse=investigationRequest(base,"retry/"+attempt,INVESTIGATION_OPERATOR,null,
+                    new InvestigationController.Retry(requestC));
+            assertEquals(200,thirdResponse.statusCode(),thirdResponse.body());
+            UUID third=FailureEvent.JSON.readValue(thirdResponse.body(),InvestigationQueue.Admission.class).job();
+            assertNotEquals(attempt,third);
+            assertEquals(200,investigationRequest(base,"retry/"+attempt,INVESTIGATION_OPERATOR,null,
+                    new InvestigationController.Retry(requestC)).statusCode());
+            assertEquals(409,investigationRequest(base,"retry/"+attempt,INVESTIGATION_OPERATOR,null,
+                    new InvestigationController.Retry(UUID.randomUUID())).statusCode());
+            assertEquals(409,investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
+                    new InvestigationController.Retry(UUID.randomUUID())).statusCode());
+            assertEquals(terminalState,db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",original).query(String.class).single());
+            assertEquals(storedResult,db.sql("SELECT result::text FROM investigation_job WHERE job_id=:id")
+                    .param("id",original).query(String.class).single());
+            assertEquals("BLOCKED",db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",attempt).query(String.class).single());
+            assertEquals("CONTEXT_LIMIT",db.sql("SELECT reason FROM investigation_job WHERE job_id=:id").param("id",attempt).query(String.class).single());
+            assertEquals("QUEUED",db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",third).query(String.class).single());
+            assertEquals(2,db.sql("WITH RECURSIVE lineage(job_id,retry_of,depth) AS (SELECT job_id,retry_of,0 FROM investigation_job WHERE job_id=:root UNION ALL SELECT child.job_id,child.retry_of,lineage.depth+1 FROM investigation_job child JOIN lineage ON child.retry_of=lineage.job_id) SELECT max(depth) FROM lineage")
+                    .param("root",original).query(Integer.class).single());
+            assertTrue(db.sql("SELECT old.pin=new.pin FROM investigation_job old JOIN investigation_job new ON new.retry_of=old.job_id WHERE old.job_id=:id")
+                    .param("id",attempt).query(Boolean.class).single());
+
             var claim=claimInvestigation(base);
-            assertEquals(attempt,claim.job());
-            var reserve=investigationRequest(base,attempt+"/reserve",INVESTIGATOR,claim.lease(),null);
+            assertEquals(third,claim.job());
+            var reserve=investigationRequest(base,third+"/reserve",INVESTIGATOR,claim.lease(),null);
             assertEquals(200,reserve.statusCode(),reserve.body());
-            assertEquals(0,db.sql("SELECT cost_micro FROM investigation_turn WHERE job_id=:id").param("id",attempt).query(Integer.class).single());
+            assertEquals(0,db.sql("SELECT cost_micro FROM investigation_turn WHERE job_id=:id").param("id",third).query(Integer.class).single());
         }
     }
 

@@ -33,9 +33,17 @@ class InvestigationQueue {
     record Admission(UUID diagnosis, UUID job, int version) {}
     record Status(String state, String reason, JsonNode result, List<Turn> turns, String diagnostic) {}
     record Work(Pin pin, Turn turn, boolean repair) {}
+    record Capacity(long reservedMicro, long requestsPerMinute, long unsettledRecent) {}
+    static final class LimitExceeded extends ResponseStatusException {
+        final String code;
+        LimitExceeded(String code) {
+            super(org.springframework.http.HttpStatus.TOO_MANY_REQUESTS);
+            this.code = code;
+        }
+    }
     private record Binding(UUID diagnosis, UUID incident, String bank, String version, long epoch, String artifact,
                            String revision, EvidenceReference anchor, EvidenceReference baseline, FailureContext context) {}
-    private record Job(UUID id, UUID diagnosis, Pin pin, String model, String state, UUID key, long fence,
+    private record Job(UUID id, UUID diagnosis, Pin pin, String model, String state, String reason, UUID key, long fence,
                        boolean live, boolean expired, UUID parent) {}
     private record Send(UUID ticket, int step, long fence, boolean settled, boolean uncertainLive, String outcome) {}
 
@@ -88,7 +96,13 @@ class InvestigationQueue {
     public Admission retry(UUID priorId, UUID requestId) {
         if (requestId == null) throw RepairQueue.invalid();
         var prior = job(priorId, true);
-        if (prior.parent() != null || !retryableRootInvestigation(prior.state())) throw RepairQueue.conflict();
+        if (prior.parent() != null) throw RepairQueue.conflict();
+        int priorTurns = jdbc.sql("SELECT count(*) FROM investigation_turn WHERE job_id=:id")
+                .param("id", priorId).query(Integer.class).single();
+        boolean settled = jdbc.sql("SELECT count(*) FILTER (WHERE settled_at IS NULL)=0 FROM investigation_turn WHERE job_id=:id")
+                .param("id", priorId).query(Boolean.class).single();
+        if (!retryableInvestigationAttempt(prior.state(), prior.reason(), priorTurns, settled))
+            throw RepairQueue.conflict();
         var binding = binding(prior.diagnosis());
         if (!active(binding) || !pinMatches(prior, binding)) throw RepairQueue.conflict();
 
@@ -107,7 +121,6 @@ class InvestigationQueue {
         if (priorRetry.isPresent()) throw RepairQueue.conflict();
         boolean activeAttempt = jdbc.sql("""
                 SELECT EXISTS(SELECT 1 FROM investigation_job WHERE incident_id=:incident
-                    AND parent_investigation IS NULL AND manual_parent IS NULL
                     AND state IN ('QUEUED','RUNNING') AND deadline>clock_timestamp())
                 """).param("incident", binding.incident()).query(Boolean.class).single();
         if (activeAttempt) throw RepairQueue.conflict();
@@ -209,18 +222,21 @@ class InvestigationQueue {
         var turns = history(id);
         if (pending(turns) != null || (last != null && last.uncertainLive())) throw RepairQueue.conflict();
         int step = last == null ? 1 : last.step() + 1;
-        if (step > MAX_TURNS) throw limited();
+        if (step > MAX_TURNS) throw new LimitExceeded("TURN_LIMIT");
         var correction = correction(id, step - 1);
-        if (correction != null && correction.remainingAttempts() == 0) throw limited();
+        if (correction != null && correction.remainingAttempts() == 0)
+            throw new LimitExceeded("CORRECTION_EXHAUSTED");
         lockQuota();
         int cost = reservationMicro(job.model(), offline);
-        boolean allowed = jdbc.sql("""
-                SELECT coalesce(sum(cost_micro),0)+:cost<=:daily
-                  AND count(*) FILTER(WHERE sent_at>clock_timestamp()-interval '1 minute')<:rpm
-                  AND count(*) FILTER(WHERE settled_at IS NULL AND sent_at>clock_timestamp()-interval '65 seconds')<4
+        var capacity = jdbc.sql("""
+                SELECT coalesce(sum(cost_micro),0),
+                       count(*) FILTER(WHERE sent_at>clock_timestamp()-interval '1 minute'),
+                       count(*) FILTER(WHERE settled_at IS NULL AND sent_at>clock_timestamp()-interval '65 seconds')
                 FROM investigation_turn WHERE sent_at>clock_timestamp()-interval '24 hours'
-                """).param("cost", cost).param("daily", daily).param("rpm", rpm).query(Boolean.class).single();
-        if (!allowed) throw limited();
+                """).query((row, index) -> new Capacity(row.getLong(1), row.getLong(2), row.getLong(3))).single();
+        if (capacity.reservedMicro() + cost > daily) throw new LimitExceeded("BUDGET_LIMIT");
+        if (capacity.requestsPerMinute() >= rpm) throw new LimitExceeded("RATE_LIMIT");
+        if (capacity.unsettledRecent() >= 4) throw new LimitExceeded("CONCURRENCY_LIMIT");
         UUID ticket = jdbc.sql("""
                 INSERT INTO investigation_turn (job_id,fence,step,cost_micro)
                 VALUES (:id,:fence,:step,:cost) RETURNING ticket
@@ -428,12 +444,10 @@ class InvestigationQueue {
     }
 
     @Transactional
-    public void stop(UUID id, Lease lease) {
+    public void stop(UUID id, Lease lease, StopReason reason) {
         owns(id, lease);
-        var last = last(id);
-        var correction = last == null ? null : correction(id, last.step());
-        finish(id, "BLOCKED", correction != null && correction.remainingAttempts() == 0
-                ? "CORRECTION_EXHAUSTED" : "WORKER_LIMIT", null);
+        require(reason != null);
+        finish(id, "BLOCKED", reason.name(), null);
     }
 
     Status status(UUID id) {
@@ -523,12 +537,13 @@ class InvestigationQueue {
 
     private Job job(UUID id, boolean lock) {
         return jdbc.sql("""
-                SELECT job_id,diagnosis_id,pin::text,model,state,claim_key,fence,
+                SELECT job_id,diagnosis_id,pin::text,model,state,reason,claim_key,fence,
                        lease_until>clock_timestamp() AND deadline>clock_timestamp(),deadline<=clock_timestamp(),parent_investigation
                 FROM investigation_job WHERE job_id=:id
                 """ + (lock ? " FOR UPDATE" : "")).param("id", id).query((r,n) -> new Job(r.getObject(1, UUID.class),
                         r.getObject(2, UUID.class), decode(r.getString(3), Pin.class), r.getString(4), r.getString(5),
-                        r.getObject(6, UUID.class), r.getLong(7), r.getBoolean(8), r.getBoolean(9), r.getObject(10, UUID.class)))
+                        r.getString(6), r.getObject(7, UUID.class), r.getLong(8), r.getBoolean(9), r.getBoolean(10),
+                        r.getObject(11, UUID.class)))
                 .optional().orElseThrow(RepairQueue::conflict);
     }
 

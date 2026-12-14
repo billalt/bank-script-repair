@@ -22,13 +22,21 @@ def receipts(history):
     return {turn["choice"]["tool"]: turn["receipt"] for turn in history if turn["receipt"]["status"] == "OK"}
 
 
+def source_files(overview):
+    rows = overview.get("sourceFiles", [])
+    fields = overview.get("sourceFileFields")
+    if fields:
+        return [dict(zip(fields, row, strict=True)) for row in rows]
+    return rows
+
+
 def restore_compacted_history(context, history_key="untrustedToolHistory"):
     """Restore the small receipt view needed by deterministic fixtures after prompt compaction."""
     history = context.get(history_key, [])
     if not history:
         return history
     overview = context.get("evidenceOverview", {})
-    files = overview.get("sourceFiles", [])
+    files = source_files(overview)
     excerpts = {item.get("evidence"): item for item in overview.get("sourceExcerpts", [])}
     snapshots = {item.get("evidence"): item for item in overview.get("snapshots", [])}
     runs = overview.get("runSignals", [])
@@ -60,7 +68,7 @@ def restore_compacted_history(context, history_key="untrustedToolHistory"):
     restored = []
     for item in history:
         tool, evidence = item.get("tool"), item.get("evidence")
-        status = item.get("status", "OK" if item.get("ok") is True else "UNKNOWN")
+        status = item.get("status", "OK")
         data = {}
         source_ranges = []
         if tool == "INCIDENT":
@@ -113,10 +121,11 @@ class InvestigationFixture:
         reads = {turn["receipt"]["sourceRanges"][0]["file"]: turn["receipt"] for turn in history
                  if turn["choice"]["tool"] == "READ_SOURCE"}
         overview = context.get("evidenceOverview", {})
+        files = source_files(overview)
         frames = [frame for run in overview.get("runSignals", []) for frame in run["failureFrames"]]
         frame = next((frame for frame in frames if frame["site"] == "SCRIPT_ENTRY"), None)
         if frame:
-            entry, = (file["id"] for file in overview["sourceFiles"]
+            entry, = (file["id"] for file in files
                       if file["path"].endswith("/MockBankV1Script.java"))
             if entry not in reads:
                 return action("READ_SOURCE", file=entry, first=frame["line"], lineCount=1)
@@ -136,7 +145,7 @@ class InvestigationFixture:
             # Search can legitimately return no snippets when the selector is
             # composed through a constant. Inspect the relevant pinned source
             # file before deciding whether this offline scenario is supported.
-            files = context.get("evidenceOverview", {}).get("sourceFiles", [])
+            files = source_files(context.get("evidenceOverview", {}))
             if not files:
                 files = evidence.get("INCIDENT", {}).get("data", {}).get("sourceFiles", [])
             candidate = next((file for file in files
@@ -216,9 +225,10 @@ class RepairFixture:
         staged_files.update(turn["choice"].get("arguments", {}).get("file") for turn in history
                             if turn["choice"].get("tool") == "EDIT_SOURCE"
                             and turn["receipt"]["status"] == "OK")
-        source_file = next((file for file in context.get("evidenceOverview", {}).get("sourceFiles", [])
+        files = source_files(context.get("evidenceOverview", {}))
+        source_file = next((file for file in files
                             if file.get("path", "").endswith("/MockBankV1LoginIT.java")), None)
-        login_file = next((file for file in context.get("evidenceOverview", {}).get("sourceFiles", [])
+        login_file = next((file for file in files
                            if file.get("path", "").endswith("/MockBankV1Login.java")), None)
         source_edit_present = bool(login_file and login_file["id"] in staged_files)
         if not source_edit_present:

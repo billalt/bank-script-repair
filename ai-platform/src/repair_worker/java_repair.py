@@ -1,6 +1,7 @@
 """C11.3 policy for the shared durable model and tool loop."""
 
 import asyncio
+import copy
 import os
 import re
 from typing import Annotated, Literal
@@ -8,8 +9,9 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from .investigation import (
-    CORRECTION_GUIDANCE, INPUT_CAP, MAX_TURNS, RUNTIME_TOOLS, ContextAction, ReadAction,
+    CONTEXT_HEADROOM, CORRECTION_GUIDANCE, INPUT_CAP, MAX_TURNS, RUNTIME_TOOLS, ContextAction, ReadAction,
     RunAction, SearchAction, SnapshotAction, Strict, _shorten_source_excerpt, evidence_overview, run_worker,
+    source_citations,
 )
 from .provider import input_cap
 from .worker import payload
@@ -215,10 +217,11 @@ def prompt(repair, turns, last_step, correction, historical=None):
     evidence = envelope["untrustedEvidence"]
     from .knowledge import HISTORICAL_GUIDANCE, pack_history
 
-    fits = lambda value: input_cap(INSTRUCTIONS + " " + HISTORICAL_GUIDANCE, value, RepairDecision) <= INPUT_CAP
+    context_target = INPUT_CAP - CONTEXT_HEADROOM
+    fits = lambda value: input_cap(INSTRUCTIONS + " " + HISTORICAL_GUIDANCE, value, RepairDecision) <= context_target
     for index in range(len(evidence) + 1):
         content = payload(envelope)
-        if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
+        if input_cap(INSTRUCTIONS, content, RepairDecision) <= context_target:
             return pack_history(envelope, historical, fits)
         if index < len(evidence):
             receipt = evidence[index]["receipt"]
@@ -236,6 +239,7 @@ def prompt(repair, turns, last_step, correction, historical=None):
     # inventory and parent receipts leave too little room, retain cited lines
     # in bounded excerpts instead of stopping the coding job.
     excerpts = full_overview["sourceExcerpts"]
+    complete_excerpts = copy.deepcopy(excerpts)
     citations = []
     def collect(value):
         if isinstance(value, dict):
@@ -265,19 +269,17 @@ def prompt(repair, turns, last_step, correction, historical=None):
         first, last = item.get("first"), item.get("last")
         return (any(first <= line <= last for line in relevant_lines.get(item.get("file"), set()))
                 if type(first) is int and type(last) is int else False)
-    for item in sorted(excerpts, key=prioritized):
+    excerpt_order = sorted(range(len(excerpts)), key=lambda index: prioritized(excerpts[index]))
+    for excerpt_index in excerpt_order:
+        item = excerpts[excerpt_index]
         keep_lines = prioritized(item)
         preferred = [line for file, line in citations if file == item.get("file")]
         preferred.extend(current_ranges.get(item.get("file"), []))
         preferred.extend(edit["first"] for edit in staged.values() if edit["file"] == item.get("file"))
-        original = item.copy()
+        original = complete_excerpts[excerpt_index]
         for budget in (900, 700, 500, 350, 200, 100, 75, 50):
             item.update(_shorten_source_excerpt(original, budget, preferred))
-            ranges = [
-                {"evidence": evidence_id, "file": item["file"], **span}
-                for evidence_id in [item["evidence"], *item.get("alsoReturnedBy", [])]
-                for span in item.get("visibleRanges", [{"first": item["first"], "last": item["last"]}])
-            ]
+            ranges = source_citations(item)
             if ranges:
                 envelope["citationGuide"]["sourceRanges"] = [
                     span for span in envelope["citationGuide"]["sourceRanges"]
@@ -285,11 +287,11 @@ def prompt(repair, turns, last_step, correction, historical=None):
                     [item["evidence"], *item.get("alsoReturnedBy", [])]
                 ] + ranges
             content = payload(envelope)
-            if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
+            if input_cap(INSTRUCTIONS, content, RepairDecision) <= context_target:
                 return pack_history(envelope, historical, fits)
         if not keep_lines:
             compact_excerpt = {key: item[key] for key in
-                               ("evidence", "file", "first", "last", "alsoReturnedBy") if key in item}
+                               ("evidence", "file", "first", "last", "alsoReturnedBy", "sourceRefs") if key in item}
             item.clear()
             item.update(compact_excerpt)
             envelope["citationGuide"]["sourceRanges"] = [
@@ -298,14 +300,30 @@ def prompt(repair, turns, last_step, correction, historical=None):
                 [item.get("evidence"), *item.get("alsoReturnedBy", [])]
             ]
             content = payload(envelope)
-            if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
+            if input_cap(INSTRUCTIONS, content, RepairDecision) <= context_target:
                 return pack_history(envelope, historical, fits)
     # Runtime receipts remain identified by tool and evidence ID in the
     # compact history; avoid repeating that subset in the citation guide.
     envelope["citationGuide"].pop("runtimeIds", None)
     content = payload(envelope)
-    if input_cap(INSTRUCTIONS, content, RepairDecision) <= INPUT_CAP:
+    if input_cap(INSTRUCTIONS, content, RepairDecision) <= context_target:
         return pack_history(envelope, historical, fits)
+    for index in reversed(excerpt_order):
+        item = excerpts[index]
+        if "excerpt" not in item:
+            continue
+        original = complete_excerpts[index]
+        preferred = [line for file, line in citations if file == item.get("file")]
+        preferred.extend(current_ranges.get(item.get("file"), []))
+        preferred.extend(edit["first"] for edit in staged.values() if edit["file"] == item.get("file"))
+        for budget in (75, 100, 200, 350, 500, 700, 900):
+            item.update(_shorten_source_excerpt(original, budget, preferred))
+            envelope["citationGuide"]["sourceRanges"] = [
+                span for excerpt in excerpts for span in source_citations(excerpt)
+            ]
+            content = payload(envelope)
+            if input_cap(INSTRUCTIONS, content, RepairDecision) <= context_target:
+                return pack_history(envelope, historical, fits)
     print(f"coding context compaction exhausted input cap measured={input_cap(INSTRUCTIONS, payload(envelope), RepairDecision)} "
           f"limit={INPUT_CAP}", flush=True)
     return None

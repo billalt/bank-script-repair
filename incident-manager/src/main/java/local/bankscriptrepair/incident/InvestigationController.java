@@ -29,6 +29,8 @@ import static local.bankscriptrepair.incident.InvestigationContract.*;
 @ConditionalOnProperty(name = "incident.investigation.enabled", havingValue = "true")
 class InvestigationController {
     record Retry(UUID requestId) {}
+    record Stop(StopReason reason) {}
+    record LimitCode(String code) {}
     private final InvestigationQueue queue;
     private final InvestigationEvidence evidence;
     private final byte[] worker;
@@ -163,7 +165,8 @@ class InvestigationController {
 
     @PostMapping("/{id}/stop")
     ResponseEntity<Void> stop(@PathVariable("id") UUID id, HttpServletRequest request) {
-        queue.stop(id, lease(request));
+        var stop = body(request, Stop.class);
+        queue.stop(id, lease(request), stop.reason());
         return ResponseEntity.noContent().build();
     }
 
@@ -222,6 +225,12 @@ class InvestigationController {
             return response.body(Map.of("code", rejected.diagnostic.name()));
         }
         return response.body(Map.of("code", "INVESTIGATION_REQUEST_REJECTED"));
+    }
+
+    @ExceptionHandler(InvestigationQueue.LimitExceeded.class)
+    ResponseEntity<LimitCode> limit(InvestigationQueue.LimitExceeded error) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).header("Cache-Control", "no-store")
+                .body(new LimitCode(error.code));
     }
 
     private static ResponseStatusException unavailable() {

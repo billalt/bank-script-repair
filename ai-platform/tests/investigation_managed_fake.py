@@ -8,6 +8,12 @@ from repair_worker.investigation import InvestigationApi, investigate_once
 from repair_worker.provider import Reply
 
 
+def source_files(overview):
+    fields = overview.get("sourceFileFields")
+    rows = overview.get("sourceFiles", [])
+    return [dict(zip(fields, row, strict=True)) for row in rows] if fields else rows
+
+
 class FixtureModel:
     def __init__(self):
         self.calls = []
@@ -16,6 +22,7 @@ class FixtureModel:
         envelope = json.loads(data)
         history = envelope["untrustedToolHistory"]
         overview = envelope["evidenceOverview"]
+        files = source_files(overview)
         evidence = {turn["choice"]["tool"]: turn["receipt"] for turn in history}
         assert overview["incident"]["classification"]["category"] == "UNKNOWN"
         if "OBSERVATIONS" not in evidence:
@@ -30,12 +37,12 @@ class FixtureModel:
             tool, args = "SNAPSHOT", {"id": "run-0", "offset": 0}
         elif "READ_SOURCE" not in evidence:
             assert "replacement-form" in evidence["SNAPSHOT"]["data"]["sanitizedHtml"]
-            file = next(entry for entry in overview["sourceFiles"] if not entry["sdk"])
+            file = next(entry for entry in files if not entry["sdk"])
             frame = overview["runSignals"][0]["failureFrames"][0]
             tool, args = "READ_SOURCE", {"file": file["id"], "first": frame["line"], "lineCount": 1}
         elif "READ_SDK" not in evidence:
             assert "previous-form" in evidence["READ_SOURCE"]["data"]["lines"][0]
-            file = next(entry for entry in overview["sourceFiles"] if entry["sdk"])
+            file = next(entry for entry in files if entry["sdk"])
             tool, args = "READ_SDK", {"file": file["id"], "first": 1, "lineCount": 1}
         elif "REQUEST_EVIDENCE" not in evidence:
             assert "interface BankScript" in evidence["READ_SDK"]["data"]["lines"][0]

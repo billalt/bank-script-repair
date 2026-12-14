@@ -3,20 +3,20 @@ import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
 import {afterEach,expect,it,vi} from 'vitest';
 import App from './ui';
 
-const fixture=vi.hoisted(()=>({calls:[] as any[],finish:undefined as undefined|(()=>void),state:'EXPIRED',hasRetry:false}));
+const fixture=vi.hoisted(()=>({calls:[] as any[],finish:undefined as undefined|(()=>void),state:'EXPIRED',reason:undefined as string|undefined,hasRetry:false,childState:'QUEUED',childReason:undefined as string|undefined,turns:[] as any[]}));
 const incident='11111111-1111-1111-1111-111111111111';
 const expired='22222222-2222-2222-2222-222222222222';
 vi.mock('./api',()=>({
  api:(path:string,init:any={})=>{
   if(path==='/api/session')return Promise.resolve({authenticated:true,role:'operator',csrf:'csrf'});
   if(path.startsWith('/api/reports/incidents?'))return Promise.resolve({items:[],total:0});
-  if(path===`/api/reports/incidents/${incident}`)return Promise.resolve({incident:{id:incident,bank:'mock-bank',operation:'LOGIN',status:'NEEDS_REVIEW',evidence:[]},diagnosis:{investigations:[{job:expired,state:fixture.state,model:'gpt-6.2-sol',createdAt:'2026-12-12T10:00:00Z'},...(fixture.hasRetry?[{job:'44444444-4444-4444-4444-444444444444',state:'QUEUED',retryOf:expired,model:'gpt-6.2-sol'}]:[])],modelTurns:[]}});
+  if(path===`/api/reports/incidents/${incident}`)return Promise.resolve({incident:{id:incident,bank:'mock-bank',operation:'LOGIN',status:'NEEDS_REVIEW',evidence:[]},diagnosis:{investigations:[{job:expired,state:fixture.state,reason:fixture.reason,model:'gpt-6.2-sol',createdAt:'2026-12-12T10:00:00Z'},...(fixture.hasRetry?[{job:'44444444-4444-4444-4444-444444444444',state:fixture.childState,reason:fixture.childReason,retryOf:expired,model:'gpt-6.2-sol'}]:[])],modelTurns:fixture.turns}});
   if(path===`/api/reports/incidents/${incident}/timeline`)return Promise.resolve({events:[]});
-  if(path===`/api/investigations/${expired}/retry`){fixture.calls.push({path,body:JSON.parse(init.body)});return new Promise(resolve=>{fixture.finish=()=>resolve({job:'33333333-3333-3333-3333-333333333333'})})}
+  if(path.includes('/retry')){fixture.calls.push({path,body:JSON.parse(init.body)});return new Promise(resolve=>{fixture.finish=()=>resolve({job:'33333333-3333-3333-3333-333333333333'})})}
   return Promise.resolve({});
  },login:async()=>({}),setCsrf:()=>{}
 }));
-afterEach(()=>{cleanup();fixture.calls=[];fixture.finish=undefined;fixture.state='EXPIRED';fixture.hasRetry=false;window.history.replaceState(null,'','/')});
+afterEach(()=>{cleanup();fixture.calls=[];fixture.finish=undefined;fixture.state='EXPIRED';fixture.reason=undefined;fixture.hasRetry=false;fixture.childState='QUEUED';fixture.childReason=undefined;fixture.turns=[];window.history.replaceState(null,'','/')});
 
 it.each(['EXPIRED','ABSTAINED'])('lets an operator retry a %s root attempt with an idempotency request and prevents duplicate submissions',async(state)=>{
  fixture.state=state;
@@ -40,5 +40,52 @@ it('does not offer a second retry when the abstained attempt already has a succe
  render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:0}}})}><App/></QueryClientProvider>);
  fireEvent.click(await screen.findByRole('tab',{name:'Investigation'}));
  await screen.findByRole('heading',{name:'ABSTAINED'});
+ expect(screen.queryByRole('button',{name:'Retry investigation'})).toBeNull();
+});
+
+it('offers an explicit retry for a context-limit attempt',async()=>{
+ fixture.state='BLOCKED';fixture.reason='CONTEXT_LIMIT';
+ window.history.replaceState(null,'',`/#/incidents/${incident}`);
+ render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:0}}})}><App/></QueryClientProvider>);
+ fireEvent.click(await screen.findByRole('tab',{name:'Investigation'}));
+ expect(await screen.findByRole('button',{name:'Retry investigation'})).toBeEnabled();
+ cleanup();fixture.turns=[{job:expired,step:7,settledAt:null}];
+ render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:0}}})}><App/></QueryClientProvider>);
+ fireEvent.click(await screen.findByRole('tab',{name:'Investigation'}));
+ await screen.findByRole('heading',{name:'BLOCKED'});
+ expect(screen.queryByRole('button',{name:'Retry investigation'})).toBeNull();
+});
+
+it('offers legacy WORKER_LIMIT only below ten settled turns',async()=>{
+ fixture.state='BLOCKED';fixture.reason='WORKER_LIMIT';
+ fixture.turns=Array.from({length:7},(_,step)=>({job:expired,step:step+1,settledAt:'2026-12-12T10:00:00Z'}));
+ window.history.replaceState(null,'',`/#/incidents/${incident}`);
+ const renderApp=()=>render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:0}}})}><App/></QueryClientProvider>);
+ renderApp();fireEvent.click(await screen.findByRole('tab',{name:'Investigation'}));
+ expect(await screen.findByRole('button',{name:'Retry investigation'})).toBeEnabled();
+ cleanup();fixture.turns=Array.from({length:10},(_,step)=>({job:expired,step:step+1,settledAt:'2026-12-12T10:00:00Z'}));
+ renderApp();fireEvent.click(await screen.findByRole('tab',{name:'Investigation'}));
+ await screen.findByRole('heading',{name:'BLOCKED'});
+ expect(screen.queryByRole('button',{name:'Retry investigation'})).toBeNull();
+});
+
+it('allows retrying the latest terminal successor but not its ancestor',async()=>{
+ fixture.state='BLOCKED';fixture.reason='CONTEXT_LIMIT';fixture.hasRetry=true;
+ fixture.childState='BLOCKED';fixture.childReason='CONTEXT_LIMIT';
+ window.history.replaceState(null,'',`/#/incidents/${incident}`);
+ render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:0}}})}><App/></QueryClientProvider>);
+ fireEvent.click(await screen.findByRole('tab',{name:'Investigation'}));
+ const retry=await screen.findByRole('button',{name:'Retry investigation'});
+ fireEvent.click(retry);
+ await waitFor(()=>expect(fixture.calls).toHaveLength(1));
+ expect(fixture.calls[0].path).toBe('/api/investigations/44444444-4444-4444-4444-444444444444/retry');
+});
+
+it('does not offer retries for unsupported blocked reasons',async()=>{
+ fixture.state='BLOCKED';fixture.reason='CORRECTION_EXHAUSTED';
+ window.history.replaceState(null,'',`/#/incidents/${incident}`);
+ render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:0}}})}><App/></QueryClientProvider>);
+ fireEvent.click(await screen.findByRole('tab',{name:'Investigation'}));
+ await screen.findByRole('heading',{name:'BLOCKED'});
  expect(screen.queryByRole('button',{name:'Retry investigation'})).toBeNull();
 });
