@@ -94,6 +94,8 @@ class InvestigationEvidence {
                 case COMPARE -> compare(id, pin);
                 case SEARCH_SOURCE -> search(id, pin, action.args(Search.class));
                 case READ_SOURCE, READ_SDK -> read(id, pin, action.args(Read.class), action.tool() == Tool.READ_SDK);
+                case RECALL_EVIDENCE -> ok(id, Map.of("recalledEvidence",
+                        action.args(EvidenceRecall.class).evidence().replaceFirst("^r-", "")));
                 case REQUEST_EVIDENCE -> receipt(id, "REQUESTED", Map.of("requestId", work.turn().ticket()), List.of());
                 case SUBMIT_FINDINGS -> ok(id, Map.of("accepted", true));
                 case EDIT_SOURCE, SUBMIT_PATCH -> throw RepairQueue.invalid();

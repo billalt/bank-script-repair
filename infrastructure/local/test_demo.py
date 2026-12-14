@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import demo
 from demo_models import InvestigationFixture, RepairFixture
+from repair_worker.provider import Reply
 from repair_worker.investigation import EvidenceDecision, InvestigationDecision, evidence_overview, parse_decision
 from repair_worker.java_repair import RepairDecision
 
@@ -24,6 +25,23 @@ LOGIN_BLOCK = [
 
 
 class DemoTest(unittest.TestCase):
+    def test_historical_meter_uses_current_evidence_without_duplicate_citation_index(self):
+        class Provider:
+            async def complete(self, *args):
+                return Reply("SUCCESS", "{}", input_tokens=0, output_tokens=0)
+
+        context = {
+            "evidenceOverview": {"snapshots": [{"evidence": "current-receipt"}]},
+            "untrustedToolHistory": [{"step": 1, "evidence": "current-receipt"}],
+            "untrustedHistoricalRepairs": [{"id": "historical-candidate", "similarity": 0.8}],
+        }
+        report = {}
+        meter = demo.Meter(Provider(), report, False)
+        reply = asyncio.run(meter.complete(
+            "fake", demo.HISTORICAL_GUIDANCE, json.dumps(context), None, 100))
+        self.assertEqual("SUCCESS", reply.outcome)
+        self.assertEqual({"historical-candidate": 0.8}, report["historicalMatches"])
+
     def test_pinned_inventory_includes_test_updated_by_offline_selector_repair(self):
         self.assertIn(
             demo.SCRIPT + "/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1LoginIT.java",
@@ -63,13 +81,11 @@ class DemoTest(unittest.TestCase):
                             "data": {"lines": LOGIN_BLOCK}}})
         first = decision()
         self.assertEqual("EDIT_SOURCE", first["tool"])
-        self.assertEqual(("f0", 73, 81), (first["arguments"]["file"], first["arguments"]["first"],
+        self.assertEqual(("f0", 73, 73), (first["arguments"]["file"], first["arguments"]["first"],
                                            first["arguments"]["last"]))
         edited = "\n".join(first["arguments"]["lines"])
+        self.assertEqual(1, len(first["arguments"]["lines"]))
         self.assertIn('page.locator(V1Selectors.LOGIN_FORM + ", #sign-in-form")', edited)
-        self.assertIn('form.locator("button")', edited)
-        self.assertIn('form.locator("input").nth(0)', edited)
-        self.assertIn('form.locator("input").nth(1)', edited)
         self.assertNotIn("ngwi-alias-", edited)
         context["stagedEdits"] = [first["arguments"]]
         history.append({"step": 4, "choice": {"tool": "EDIT_SOURCE", "arguments": first["arguments"]},
@@ -121,7 +137,7 @@ class DemoTest(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual("EDIT_SOURCE", decision["tool"])
 
-    def test_offline_investigation_reads_the_search_hit_after_bounded_source_window(self):
+    def test_offline_investigation_recalls_the_search_hit_after_bounded_source_window(self):
         source = {"id": "f0", "path": "bank/MockBankV1Login.java", "sdk": False}
         history = [
             {"choice": {"tool": "INCIDENT"}, "receipt": {"id": "e1", "status": "OK", "data": {"sourceFiles": [source]}}},
@@ -136,12 +152,21 @@ class DemoTest(unittest.TestCase):
                                                                             "sourceHits": [{"file": "f0", "first": 124, "last": 124}]}}
         reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps(context), EvidenceDecision, 1400))
         self.assertEqual("SUCCESS", reply.outcome)
-        self.assertEqual(({"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 124, "last": 124}}, None),
+        self.assertEqual(({"tool": "RECALL_EVIDENCE", "arguments": {"evidence": "e3"}}, None),
                          parse_decision(reply.text, EvidenceDecision))
         history.extend([
-            {"choice": {"tool": "READ_SOURCE"}, "receipt": {"id": "e5", "status": "OK",
-             "sourceRanges": [{"file": "f0", "first": 124, "last": 124}],
-             "data": {"lines": ["page.locator(V1Selectors.LOGIN_FORM);"]}}},
+            {"choice": {"tool": "RECALL_EVIDENCE", "arguments": {"evidence": "e3"}},
+             "receipt": {"id": "e5", "status": "OK", "data": {"recalledEvidence": "e3"}}},
+        ])
+        context["evidenceOverview"]["recalledEvidence"] = [{"evidence": "e3", "tool": "READ_SOURCE",
+            "status": "OK", "data": {"file": source, "range": {"file": "f0", "first": 124, "last": 124},
+                                     "lines": ["page.locator(V1Selectors.LOGIN_FORM);"]},
+            "sourceRanges": [{"file": "f0", "first": 124, "last": 124}]}]
+        reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps(context), InvestigationDecision, 1400))
+        decision, diagnostic = parse_decision(reply.text, InvestigationDecision)
+        self.assertIsNone(diagnostic)
+        self.assertEqual("SNAPSHOT", decision["tool"])
+        history.extend([
             {"choice": {"tool": "SNAPSHOT"}, "receipt": {"id": "e6", "status": "OK",
              "data": {"sanitizedHtml": '<form method="post" id="sign-in-form"></form>', "selectorTokens": [
                  {"tag": "form", "attribute": "id", "token": "sign-in-form", "provenance": "TRUSTED_LITERAL"}]}}},
@@ -214,12 +239,22 @@ class DemoTest(unittest.TestCase):
         reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps(context), EvidenceDecision, 1400))
         decision, diagnostic = parse_decision(reply.text, EvidenceDecision)
         self.assertIsNone(diagnostic)
-        self.assertEqual({"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 1, "last": 20}}, decision)
+        self.assertEqual({"tool": "RECALL_EVIDENCE", "arguments": {"evidence": "e3"}}, decision)
 
         source_range = {"file": "f0", "first": 1, "last": 1}
         history.extend([
-            {"choice": {"tool": "READ_SOURCE"}, "receipt": {"id": "e5", "status": "OK",
-             "sourceRanges": [source_range], "data": {"lines": ["page.locator(V1Selectors.LOGIN_FORM);"]}}},
+            {"choice": {"tool": "RECALL_EVIDENCE", "arguments": {"evidence": "e3"}},
+             "receipt": {"id": "e5", "status": "OK", "data": {"recalledEvidence": "e3"}}},
+        ])
+        context["evidenceOverview"]["recalledEvidence"] = [{"evidence": "e3", "tool": "READ_SOURCE",
+            "status": "OK", "data": {"file": source, "range": {"file": "f0", "first": 1, "last": 20},
+                                     "lines": ["page.locator(V1Selectors.LOGIN_FORM);"]},
+            "sourceRanges": [{"file": "f0", "first": 1, "last": 20}]}]
+        reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps(context), InvestigationDecision, 1400))
+        decision, diagnostic = parse_decision(reply.text, EvidenceDecision)
+        self.assertIsNone(diagnostic)
+        self.assertEqual("SNAPSHOT", decision["tool"])
+        history.extend([
             {"choice": {"tool": "SNAPSHOT"}, "receipt": {"id": "e6", "status": "OK",
              "data": {"sanitizedHtml": '<form method="post" id="sign-in-form"></form>', "selectorTokens": [
                  {"tag": "form", "attribute": "id", "token": "sign-in-form", "provenance": "TRUSTED_LITERAL"}]}}},
@@ -266,8 +301,18 @@ class DemoTest(unittest.TestCase):
         history[-1]["receipt"]["data"]["selectorTokens"][0]["provenance"] = "UNKNOWN"
         reply = asyncio.run(InvestigationFixture().complete(
             "fake", "", json.dumps(context), InvestigationDecision, 1400))
-        self.assertEqual("PROVIDER_FAILED", reply.outcome)
-        self.assertEqual("OFFLINE_SCENARIO_UNSUPPORTED", reply.diagnostic)
+        self.assertEqual("SUCCESS", reply.outcome)
+        decision, diagnostic = parse_decision(reply.text, InvestigationDecision)
+        self.assertIsNone(diagnostic)
+        self.assertEqual("RECALL_EVIDENCE", decision["tool"])
+        history.append({"choice": {"tool": "RECALL_EVIDENCE", "arguments": {"evidence": "e5"}},
+                        "receipt": {"id": "e6", "status": "OK", "data": {"recalledEvidence": "e5"}}})
+        context["evidenceOverview"]["recalledEvidence"] = [{"evidence": "e5", "tool": "SNAPSHOT", "status": "OK",
+            "data": {"selectorTokens": [{"tag": "form", "attribute": "id", "token": "sign-in-form",
+                                         "provenance": "UNKNOWN"}]}}]
+        reply = asyncio.run(InvestigationFixture().complete(
+            "fake", "", json.dumps(context), InvestigationDecision, 1400))
+        self.assertEqual(("PROVIDER_FAILED", "OFFLINE_SCENARIO_UNSUPPORTED"), (reply.outcome, reply.diagnostic))
 
     def test_failure_skips_downstream_stages_and_restores_layout_before_shutdown(self):
         calls = []

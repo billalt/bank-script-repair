@@ -227,8 +227,8 @@ class Meter:
             matches = context.get("untrustedHistoricalRepairs", [])
             if matches:
                 require(HISTORICAL_GUIDANCE in instructions, "Historical guidance is absent from the actual model request")
-                guide = context["citationGuide"]
-                require(all(item["id"] not in guide["evidenceIds"] for item in matches),
+                current_evidence = current_evidence_ids(context)
+                require(all(item["id"] not in current_evidence for item in matches),
                         "A historical identifier appeared in the current citation guide")
                 self.report.setdefault("historicalMatches", {item["id"]: item["similarity"] for item in matches})
         try:
@@ -247,6 +247,28 @@ class Meter:
                                   reply.cache_write_input_tokens or 0)
                 self.report["usageUsd"] = str(Decimal(self.report["usageUsd"] or 0) + price)
         return reply
+
+
+def current_evidence_ids(context):
+    """Collect current receipt references without requiring a redundant citation index."""
+    identifiers = set()
+
+    def visit(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in {"evidence", "evidenceId", "receiptId"}:
+                    if isinstance(child, str):
+                        identifiers.add(child)
+                    elif isinstance(child, list):
+                        identifiers.update(item for item in child if isinstance(item, str))
+                visit(child)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    for key in ("evidenceOverview", "untrustedToolHistory", "untrustedEvidence"):
+        visit(context.get(key))
+    return identifiers
 
 
 async def agent(stack, repair, job, details, live, embedding=None):

@@ -87,12 +87,15 @@ class PromptTest(unittest.TestCase):
                     "receipt": {"id": "e2", "status": "OK", "data": {}, "sourceRanges": []}}]
         result = json.loads(java_repair.prompt({"findings": summary, "evidence": history}, [], 0, None, [MATCH]))
         self.assertEqual(summary, result["acceptedInvestigation"])
-        self.assertEqual(receipt["data"]["sourceFiles"], result["evidenceOverview"]["sourceFiles"])
-        self.assertEqual(["INCIDENT"], [turn["choice"]["tool"] for turn in result["untrustedEvidence"]])
-        self.assertEqual({}, result["untrustedEvidence"][0]["receipt"]["data"])
+        overview = result["evidenceOverview"]
+        decoded_files = [{key: value for key, value in zip(overview["sourceFileFields"], row, strict=True)
+                          if value is not None} for row in overview["sourceFiles"]]
+        self.assertEqual(receipt["data"]["sourceFiles"], decoded_files)
+        self.assertEqual(["INCIDENT"], [turn["tool"] for turn in result["untrustedEvidence"]])
+        self.assertNotIn("data", result["untrustedEvidence"][0])
         self.assertEqual([MATCH], result["untrustedHistoricalRepairs"])
 
-    def test_both_prompt_builders_put_history_outside_the_current_evidence_and_citation_guide(self):
+    def test_both_prompt_builders_put_history_after_current_evidence(self):
         repair = {"findings": {}, "evidence": []}
         for model_input, instruction, schema in (
                 (investigation.prompt([], historical=[MATCH]), investigation.INSTRUCTIONS,
@@ -101,7 +104,8 @@ class PromptTest(unittest.TestCase):
                  java_repair.RepairDecision)):
             context = json.loads(model_input)
             self.assertEqual([MATCH], context["untrustedHistoricalRepairs"])
-            self.assertNotIn(HISTORY_ID, json.dumps(context["citationGuide"]))
+            self.assertNotIn(HISTORY_ID, json.dumps({key: value for key, value in context.items()
+                                                     if key != "untrustedHistoricalRepairs"}))
             self.assertNotIn(MATCH["hypotheses"][0], instruction + HISTORICAL_GUIDANCE)
             self.assertLessEqual(input_cap(instruction + " " + HISTORICAL_GUIDANCE, model_input, schema),
                                  investigation.INPUT_CAP)

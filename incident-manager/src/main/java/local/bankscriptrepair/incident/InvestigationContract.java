@@ -47,7 +47,7 @@ final class InvestigationContract {
     }
 
     enum Tool {
-        INCIDENT, RUN_EVIDENCE, OBSERVATIONS, SNAPSHOT, COMPARE, SEARCH_SOURCE, READ_SOURCE, READ_SDK,
+        INCIDENT, RUN_EVIDENCE, OBSERVATIONS, SNAPSHOT, COMPARE, SEARCH_SOURCE, READ_SOURCE, READ_SDK, RECALL_EVIDENCE,
         REQUEST_EVIDENCE, SUBMIT_FINDINGS, EDIT_SOURCE, SUBMIT_PATCH
     }
     enum RequestKind { RUN_OBSERVATIONS, BASELINE, SOURCE, BEHAVIORAL_ORACLE }
@@ -108,6 +108,7 @@ final class InvestigationContract {
     record Snapshot(String id, int offset) {}
     record Search(String text, int offset) {}
     record Read(String file, int first, int last) {}
+    record EvidenceRecall(String evidence) {}
     record Request(RequestKind kind, String question) {}
     record SourceRange(String file, int first, int last) {}
     record SourceCitation(String evidence, String file, int first, int last) {}
@@ -138,6 +139,8 @@ final class InvestigationContract {
                     require(a.file() != null && a.file().matches("f[0-7]") && a.first() >= 1
                             && a.last() >= a.first() && a.last() <= 65535 && a.last() - a.first() < 20);
                 }
+                case RECALL_EVIDENCE -> require(args(EvidenceRecall.class).evidence() != null
+                        && args(EvidenceRecall.class).evidence().matches("(?:r-)?e(?:[1-9]|10)"));
                 case REQUEST_EVIDENCE -> {
                     var a = args(Request.class);
                     require(a.kind() != null);

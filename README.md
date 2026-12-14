@@ -54,7 +54,7 @@ Default `./run.sh demo` uses deterministic embeddings and needs no model downloa
 
 For an isolated interactive live OpenAI run, use the exact model-directory and private key setup in the [dashboard runbook](dashboard/README.md#isolated-interactive-openai-test). `INCIDENT_EMBEDDING_DIR` must point directly to the pinned model revision directory; the default offline mode continues to use deterministic fake embeddings.
 
-`./run.sh investigation test` runs focused investigation and coding context-compaction tests, deterministic fixture compatibility checks, Java source-discovery and diagnostic contract tests, and the isolated retry integration. It does not contact a model provider. The retry integration requires Docker resource-list access; if the local Docker daemon denies that access, the command reports a failure rather than treating the database-backed gate as passed.
+`./run.sh investigation test` runs focused investigation and coding context-compaction tests, demo/orchestration and adaptive-fixture checks, Java source-discovery and diagnostic contract tests, and the isolated retry integration. Both agents share the priority-first context allocator, preserve full receipts in PostgreSQL, and can recall authorized omitted evidence without reexecuting its tool. The 16,000-unit context cap, ten-turn limit, and budgets are unchanged. This command does not contact a model provider. The retry integration requires Docker resource-list access; if the local Docker daemon denies that access, the command reports a failure rather than treating the database-backed gate as passed.
 
 ## Component 2 · Mock Bank
 

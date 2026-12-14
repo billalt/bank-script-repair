@@ -67,6 +67,16 @@ class InvestigationContractTest {
                 """).validate());
     }
 
+    @Test void recallAcceptsOnlyBoundedExistingReceiptIdentifiers() throws Exception {
+        assertDoesNotThrow(() -> action(Tool.RECALL_EVIDENCE, "{\"evidence\":\"e1\"}").validate());
+        assertDoesNotThrow(() -> action(Tool.RECALL_EVIDENCE, "{\"evidence\":\"r-e10\"}").validate());
+        for (var id : List.of("e0", "e11", "arbitrary", "../e1", "")) {
+            assertThrows(ResponseStatusException.class,
+                    () -> action(Tool.RECALL_EVIDENCE, FailureEvent.JSON.writeValueAsString(
+                            java.util.Map.of("evidence", id))).validate(), id);
+        }
+    }
+
     @Test void findingsNeedSuccessfulEvidenceAndActuallyReadSourceRanges() {
         var source = new SourceCitation("e1", "f0", 2, 3);
         var valid = new Findings(Disposition.FINDINGS, List.of(new Fact("Fact", List.of("e1"))),

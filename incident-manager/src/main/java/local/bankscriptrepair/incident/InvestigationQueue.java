@@ -322,6 +322,14 @@ class InvestigationQueue {
             if (action.tool() == Tool.EDIT_SOURCE)
                 JavaRepairWorkspace.validateEdit(action.args(JavaRepairWorkspace.Edit.class), parentHistory(job),
                         history(job.id()), job.pin(), evidence);
+            if (action.tool() == Tool.RECALL_EVIDENCE) {
+                var requested = action.args(EvidenceRecall.class).evidence().replaceFirst("^r-", "");
+                boolean authorized = java.util.stream.Stream.concat(history(job.id()).stream(),
+                                job.parent() == null ? java.util.stream.Stream.empty() : parentHistory(job).stream())
+                        .anyMatch(turn -> turn.receipt() != null && "OK".equals(turn.receipt().status())
+                                && requested.equals(turn.receipt().id()));
+                if (!authorized) throw new DecisionRejected(Diagnostic.TOOL_DECISION_INVALID);
+            }
             if (action.tool() == Tool.SUBMIT_PATCH)
                 candidate(job, action.args(JavaRepairWorkspace.Submission.class), history(job.id()));
             if (action.tool() == Tool.SUBMIT_FINDINGS) {
