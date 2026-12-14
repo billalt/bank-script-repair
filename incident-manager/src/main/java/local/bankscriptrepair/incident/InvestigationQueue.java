@@ -85,12 +85,12 @@ class InvestigationQueue {
     }
 
     @Transactional
-    public Admission retry(UUID expiredId, UUID requestId) {
+    public Admission retry(UUID priorId, UUID requestId) {
         if (requestId == null) throw RepairQueue.invalid();
-        var expired = job(expiredId, true);
-        if (expired.parent() != null || !"EXPIRED".equals(expired.state())) throw RepairQueue.conflict();
-        var binding = binding(expired.diagnosis());
-        if (!active(binding) || !pinMatches(expired, binding)) throw RepairQueue.conflict();
+        var prior = job(priorId, true);
+        if (prior.parent() != null || !retryableRootInvestigation(prior.state())) throw RepairQueue.conflict();
+        var binding = binding(prior.diagnosis());
+        if (!active(binding) || !pinMatches(prior, binding)) throw RepairQueue.conflict();
 
         lockQuota();
         var repeated = jdbc.sql("""
@@ -99,11 +99,11 @@ class InvestigationQueue {
                 row.getObject(1, UUID.class), row.getObject(2, UUID.class)}).optional();
         if (repeated.isPresent()) {
             var value = repeated.orElseThrow();
-            if (!expiredId.equals(value[0])) throw RepairQueue.conflict();
-            return new Admission(expired.diagnosis(), value[1], VERSION);
+            if (!priorId.equals(value[0])) throw RepairQueue.conflict();
+            return new Admission(prior.diagnosis(), value[1], VERSION);
         }
         var priorRetry = jdbc.sql("SELECT job_id FROM investigation_job WHERE retry_of=:job")
-                .param("job", expiredId).query(UUID.class).optional();
+                .param("job", priorId).query(UUID.class).optional();
         if (priorRetry.isPresent()) throw RepairQueue.conflict();
         boolean activeAttempt = jdbc.sql("""
                 SELECT EXISTS(SELECT 1 FROM investigation_job WHERE incident_id=:incident
@@ -119,10 +119,10 @@ class InvestigationQueue {
         UUID retry = jdbc.sql("""
                 INSERT INTO investigation_job(incident_id,diagnosis_id,pin,model,retry_of,retry_request_id)
                 VALUES (:incident,:diagnosis,CAST(:pin AS jsonb),:model,:prior,:request) RETURNING job_id
-                """).param("incident", binding.incident()).param("diagnosis", expired.diagnosis())
-                .param("pin", json(expired.pin())).param("model", model).param("prior", expiredId)
+                """).param("incident", binding.incident()).param("diagnosis", prior.diagnosis())
+                .param("pin", json(prior.pin())).param("model", model).param("prior", priorId)
                 .param("request", requestId).query(UUID.class).single();
-        return new Admission(expired.diagnosis(), retry, VERSION);
+        return new Admission(prior.diagnosis(), retry, VERSION);
     }
 
     @Transactional

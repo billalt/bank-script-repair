@@ -783,9 +783,10 @@ class IncidentIT {
         }
     }
 
-    @Test @EnabledIfEnvironmentVariable(named="COMPONENT11_PYTHON", matches=".+")
-    void expiredInvestigationRetryCreatesIdempotentAttemptWithSameEvidenceAndZeroOfflineReservation(
-            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"EXPIRED", "ABSTAINED"})
+    void terminalInvestigationRetryCreatesIdempotentAttemptWithSameEvidenceAndZeroOfflineReservation(
+            String terminalState, @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
         try (var snapshot=repairSnapshots(); var app=investigationApp(root,snapshot,280000,false,true)) {
             activate("bank",0,"r1",A);
             db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
@@ -796,23 +797,55 @@ class IncidentIT {
             var originalResponse=investigationRequest(base,"admit/"+diagnosis,INVESTIGATION_OPERATOR,null,null);
             assertEquals(200,originalResponse.statusCode(),originalResponse.body());
             UUID original=FailureEvent.JSON.readValue(originalResponse.body(),InvestigationQueue.Admission.class).job();
-            db.sql("UPDATE investigation_job SET state='EXPIRED',fence=5 WHERE job_id=:id").param("id",original).update();
+            String priorResult = terminalState.equals("ABSTAINED")
+                    ? "{\"disposition\":\"ABSTAIN\",\"facts\":[],\"hypotheses\":[],"
+                        + "\"unresolved\":[\"Persisted abstention before retry\"],\"plan\":[]}"
+                    : "{\"terminalFixture\":\"expired result remains immutable\"}";
+            db.sql("UPDATE investigation_job SET state=:state,fence=5,result=CAST(:result AS jsonb) WHERE job_id=:id")
+                    .param("state",terminalState).param("result",priorResult).param("id",original).update();
+            String storedResult = db.sql("SELECT result::text FROM investigation_job WHERE job_id=:id")
+                    .param("id",original).query(String.class).single();
 
-            UUID request=UUID.randomUUID();
-            var body=new InvestigationController.Retry(request);
-            assertEquals(401,investigationRequest(base,"retry/"+original,INVESTIGATOR,null,body).statusCode());
-            var retried=investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,body);
-            assertEquals(200,retried.statusCode(),retried.body());
-            var repeated=investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,body);
+            UUID requestA=UUID.randomUUID(), requestB=UUID.randomUUID();
+            assertEquals(401,investigationRequest(base,"retry/"+original,INVESTIGATOR,null,
+                    new InvestigationController.Retry(requestA)).statusCode());
+            java.net.http.HttpResponse<String> retriedA, retriedB;
+            var ready = new CountDownLatch(1);
+            try (var callers = Executors.newFixedThreadPool(2)) {
+                var first = callers.submit(() -> {
+                    ready.await();
+                    return investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
+                            new InvestigationController.Retry(requestA));
+                });
+                var second = callers.submit(() -> {
+                    ready.await();
+                    return investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
+                            new InvestigationController.Retry(requestB));
+                });
+                ready.countDown();
+                retriedA = first.get(8, TimeUnit.SECONDS);
+                retriedB = second.get(8, TimeUnit.SECONDS);
+            }
+            assertTrue((retriedA.statusCode()==200 && retriedB.statusCode()==409)
+                    || (retriedA.statusCode()==409 && retriedB.statusCode()==200),
+                    retriedA.statusCode()+" / "+retriedB.statusCode());
+            var retried = retriedA.statusCode()==200 ? retriedA : retriedB;
+            UUID request = retriedA.statusCode()==200 ? requestA : requestB;
+            var repeated=investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
+                    new InvestigationController.Retry(request));
+            assertEquals(200,repeated.statusCode(),repeated.body());
             assertEquals(retried.body(),repeated.body());
             UUID attempt=FailureEvent.JSON.readValue(retried.body(),InvestigationQueue.Admission.class).job();
             assertNotEquals(original,attempt);
+            UUID otherRequest = request.equals(requestA) ? requestB : requestA;
             assertEquals(409,investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
-                    new InvestigationController.Retry(UUID.randomUUID())).statusCode());
-            assertEquals("EXPIRED",db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",original).query(String.class).single());
-            assertEquals("QUEUED",db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",attempt).query(String.class).single());
-            assertEquals("true",db.sql("SELECT old.pin=new.pin FROM investigation_job old JOIN investigation_job new ON new.retry_of=old.job_id WHERE old.job_id=:id")
+                    new InvestigationController.Retry(otherRequest)).statusCode());
+            assertEquals(terminalState,db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",original).query(String.class).single());
+            assertEquals(storedResult,db.sql("SELECT result::text FROM investigation_job WHERE job_id=:id")
                     .param("id",original).query(String.class).single());
+            assertEquals("QUEUED",db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",attempt).query(String.class).single());
+            assertTrue(db.sql("SELECT old.pin=new.pin FROM investigation_job old JOIN investigation_job new ON new.retry_of=old.job_id WHERE old.job_id=:id")
+                    .param("id",original).query(Boolean.class).single());
 
             var claim=claimInvestigation(base);
             assertEquals(attempt,claim.job());

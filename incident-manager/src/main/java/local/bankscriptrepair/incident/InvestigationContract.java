@@ -20,6 +20,10 @@ final class InvestigationContract {
     static final int INPUT_CAP = 16000;
     static final int OUTPUT_CAP = 1600;
 
+    static boolean retryableRootInvestigation(String state) {
+        return "EXPIRED".equals(state) || "ABSTAINED".equals(state);
+    }
+
     static int reservationMicro(String model) {
         return switch (model) {
             case "gpt-5.4-mini" -> INPUT_CAP + OUTPUT_CAP * 5;

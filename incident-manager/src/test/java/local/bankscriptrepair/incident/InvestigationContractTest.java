@@ -10,6 +10,15 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.springframework.web.server.ResponseStatusException;
 
 class InvestigationContractTest {
+    @Test void onlyAbstainedOrExpiredRootAttemptsAreRetryable() {
+        assertTrue(retryableRootInvestigation("ABSTAINED"));
+        assertTrue(retryableRootInvestigation("EXPIRED"));
+        for (var state : List.of("COMPLETED", "QUEUED", "RUNNING", "BLOCKED", "CANCELLED", "unknown")) {
+            assertFalse(retryableRootInvestigation(state), state);
+        }
+        assertFalse(retryableRootInvestigation(null));
+    }
+
     @Test void acceptsTheOfflineFixtureUnsupportedDiagnosticAsAProviderFailure() {
         var decision = assertDoesNotThrow(() -> FailureEvent.JSON.readValue("""
                 {"ticket":"00000000-0000-0000-0000-000000000001","outcome":"PROVIDER_FAILED",

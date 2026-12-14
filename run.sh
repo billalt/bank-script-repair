@@ -42,8 +42,9 @@ case "${1:-help}" in
           (cd ai-platform && uv run --locked --no-dev python -B -m unittest discover -s tests -p test_java_repair.py)
           PYTHONPATH=ai-platform/src:infrastructure/local uv run --project ai-platform --locked --no-dev python -B -m unittest discover -s infrastructure/local -p test_demo_models.py
         fi
-        exec ./mvnw -B -pl incident-manager -am -Dtest=InvestigationSourceDiscoveryTest,InvestigationContractTest \
+        ./mvnw -B -pl incident-manager -am -Dtest=InvestigationSourceDiscoveryTest,InvestigationContractTest \
           -Dsurefire.failIfNoSpecifiedTests=false test
+        exec python3 -B infrastructure/local/investigation_retry_test.py
         ;;
       *) echo "Usage: ./run.sh investigation test" >&2; exit 2 ;;
     esac
