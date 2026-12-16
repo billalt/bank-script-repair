@@ -1,12 +1,16 @@
-"""Run only the retry-lineage integration cases in an isolated PostgreSQL/Kafka stack."""
+"""Run focused reservation and retry integration cases in isolated PostgreSQL/Kafka."""
 
 import fcntl
 import secrets
+import sys
 
 from dev import ROOT, Stack
 
 
 def main():
+    if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] != "--budget-only"):
+        raise SystemExit("Usage: investigation_retry_test.py [--budget-only]")
+    budget_only = len(sys.argv) == 2
     project = "ngwi-test-" + secrets.token_hex(5)
     state = ROOT / ".local" / project
     state.parent.mkdir(mode=0o700, exist_ok=True)
@@ -52,15 +56,26 @@ def main():
                 FAILURE_RELEASE_CATALOG=str(catalog),
                 INCIDENT_INVESTIGATION_REPOSITORY="",
             )
-            method = "IncidentIT#terminalInvestigationRetryCreatesIdempotentAttemptWithSameEvidenceAndZeroOfflineReservation"
+            if not budget_only:
+                method = "IncidentIT#terminalInvestigationRetryCreatesIdempotentAttemptWithSameEvidenceAndZeroOfflineReservation"
+                stack.cmd(
+                    ["./mvnw", "-B", "-pl", "incident-manager", "-am", "-Pdocker-it",
+                     f"-Dit.test={method}", "-Dfailsafe.failIfNoSpecifiedTests=false", "verify"],
+                    env=env,
+                    timeout=240,
+                )
             stack.cmd(
                 ["./mvnw", "-B", "-pl", "incident-manager", "-am", "-Pdocker-it",
-                 f"-Dit.test={method}", "-Dfailsafe.failIfNoSpecifiedTests=false", "verify"],
+                 "-Dit.test=IncidentIT#sharedBudgetSerializesConcurrentReservationsAcrossBothLedgers",
+                 "-Dfailsafe.failIfNoSpecifiedTests=false", "verify"],
                 env=env,
                 timeout=240,
             )
-            print("Investigation retry integration passed: EXPIRED, ABSTAINED, CONTEXT_LIMIT, bounded legacy WORKER_LIMIT, "
-                  "multi-generation lineage, concurrency, idempotency, authorization, pinned history, zero-cost reservation")
+            print("Shared budget integration passed: concurrent coding and investigation reservations serialize "
+                  "on PostgreSQL and the combined rolling ceiling is not exceeded")
+            if not budget_only:
+                print("Investigation retry integration passed: EXPIRED, ABSTAINED, CONTEXT_LIMIT, bounded legacy WORKER_LIMIT, "
+                      "multi-generation lineage, concurrency, idempotency, authorization, pinned history, zero-cost reservation")
         finally:
             stack.down()
 

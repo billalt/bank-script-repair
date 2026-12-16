@@ -34,15 +34,15 @@ Use `"v1"` to restore the V1 layout. The dashboard action is preferred because i
 
 ## Live OpenAI mode (opt in)
 
-Live mode requires a privately supplied `OPENAI_API_KEY` and a positive explicit daily reservation ceiling. The maximum accepted POC ceiling is USD 1.12 per 24 hours. Configure the key through the user's private shell or secret manager; do not put it in source, `.env.example`, dashboard settings, or command arguments.
+Live mode requires a privately supplied `OPENAI_API_KEY` and a positive daily reservation ceiling. The maximum accepted POC ceiling is USD 1.12 per 24 hours. Configure the key through the user's private shell or secret manager; do not put it in source, `.env.example`, dashboard settings, or command arguments.
 
 ```sh
 LOCAL_AI_BUDGET_MICRO=1120000 ./run.sh up --live-ai
 ```
 
-The command prints the selected mode and reservation ceiling before services start. The default investigation and coding model is GPT-6.2 Sol with low reasoning effort; approved existing models can be selected with `AI_INVESTIGATION_MODEL` and `AI_JAVA_REPAIR_MODEL`. Existing per-job limits and durable reservations remain active. Live workers never fall back to the offline fixture. The embedding model remains local and is used only when its prepared directory is configured with `INCIDENT_EMBEDDING_DIR`. Git publication remains simulated.
+The command prints the selected mode and combined reservation ceiling before services start. The default investigation and coding model is GPT-6.2 Sol with low reasoning effort; approved existing models can be selected with `AI_INVESTIGATION_MODEL` and `AI_JAVA_REPAIR_MODEL`. Both managed agents use the same durable InvestigationQueue quota and allow up to ten model turns per job. A database-level shared ceiling also checks the optional legacy repair ledger so enabling it cannot raise combined reservations above the configured amount. The selected ceiling is stored in the private managed environment file and reused on subsequent restarts; the API key must still be supplied privately whenever live processes start. Live workers never fall back to the offline fixture. The embedding model remains local and is used only when its prepared directory is configured with `INCIDENT_EMBEDDING_DIR`. Git publication remains simulated.
 
-An existing stack never changes modes in place. Run `./run.sh down`, then explicitly start again in the desired mode. A live restart requires the key and budget configuration to remain present in the invoking shell.
+An existing stack never changes modes in place. Run `./run.sh down`, then explicitly start again in the desired mode. Keep `OPENAI_API_KEY` available privately for each live start or restart. The budget ceiling is persisted after successful live preflight, so a restart does not require resupplying `LOCAL_AI_BUDGET_MICRO`.
 
 ## Lifecycle and logs
 

@@ -43,6 +43,8 @@ import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -97,7 +99,7 @@ class IncidentIT {
 
     @BeforeEach void clean() {
         db.sql("TRUNCATE script_registration, incident_inbox CASCADE").update();
-        db.sql("TRUNCATE repair_quota, repair_bank_gate, investigation_quota").update();
+        db.sql("TRUNCATE ai_reservation_quota, repair_quota, repair_bank_gate, investigation_quota").update();
     }
 
     @AfterAll void close() {
@@ -684,6 +686,96 @@ class IncidentIT {
                 assertEquals(1, db.sql("SELECT claims FROM repair_job").query(Integer.class).single());
                 assertEquals("RETRY_WAIT", db.sql("SELECT state FROM repair_job").query(String.class).single());
             }
+        }
+    }
+
+    @Test void sharedBudgetSerializesConcurrentReservationsAcrossBothLedgers(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        long combinedLimit = 100_000;
+        long attemptedReservation = 70_000;
+        activate("bank", 0, "r1", A);
+        UUID incident = UUID.randomUUID();
+        UUID diagnosis = UUID.randomUUID();
+        UUID repairJob = UUID.randomUUID();
+        UUID investigationJob = UUID.randomUUID();
+        UUID run = UUID.randomUUID();
+        var detected = now();
+        db.sql("""
+                INSERT INTO incident(incident_id,bank_id,script_version,epoch,fingerprint_version,fingerprint,
+                    operation,page_role,structural_sha256,state,failure_count,first_second,first_nano,last_second,
+                    last_nano,anchor_run_id,anchor_observation_no)
+                VALUES (:incident,'bank','v1',1,1,:fingerprint,'LOGIN','LOGIN_FORM',:hash,'OPEN',1,
+                    :second,:nano,:second,:nano,:run,0)
+                """).param("incident", incident).param("fingerprint", "b".repeat(64)).param("hash", A)
+                .param("second", detected.getEpochSecond()).param("nano", detected.getNano()).param("run", run).update();
+        db.sql("""
+                INSERT INTO diagnosis_job(job_id,incident_id,generation,state,anchor_run_id,anchor_observation_no,
+                    preparation_status,diagnosis_input)
+                VALUES (:job,:incident,1,'COMPLETED',:run,0,'READY',CAST('{}' AS jsonb))
+                """).param("job", diagnosis).param("incident", incident).param("run", run).update();
+        db.sql("""
+                INSERT INTO repair_job(job_id,diagnosis_id,bank_id,input_digest,policy_digest,model)
+                VALUES (:job,:diagnosis,'bank',:digest,:digest,'gpt-6.2-sol')
+                """).param("job", repairJob).param("diagnosis", diagnosis).param("digest", A).update();
+        db.sql("""
+                INSERT INTO investigation_job(job_id,incident_id,diagnosis_id,pin,model)
+                VALUES (:job,:incident,:diagnosis,CAST('{}' AS jsonb),'gpt-6.2-sol')
+                """).param("job", investigationJob).param("incident", incident).param("diagnosis", diagnosis).update();
+
+        try (var app = new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.NONE)
+                .run("--incident.kafka.enabled=false", "--incident.diagnosis.enabled=true",
+                        "--incident.workflow.automatic=false",
+                        "--incident.investigation.enabled=true", "--incident.java-repair.enabled=false",
+                        "--incident.repair.enabled=false",
+                        "--incident.ai.global-daily-micro=" + combinedLimit)) {
+            var budgetDb = app.getBean(JdbcClient.class);
+            var budget = app.getBean(SharedAiBudget.class);
+            var transactions = new TransactionTemplate(app.getBean(PlatformTransactionManager.class));
+            var reserved = new CountDownLatch(1);
+            var secondStarted = new CountDownLatch(1);
+            var releaseFirst = new CountDownLatch(1);
+            try (var callers = Executors.newFixedThreadPool(2)) {
+                var coding = callers.submit(() -> transactions.execute(status -> {
+                    assertTrue(budget.allows(attemptedReservation));
+                    budgetDb.sql("""
+                            INSERT INTO repair_send(job_id,fence,stage,input_cap,output_cap,cost_micro)
+                            VALUES (:job,1,'ROOT',8192,1000,:cost)
+                            """).param("job", repairJob).param("cost", attemptedReservation).update();
+                    reserved.countDown();
+                    try {
+                        if (!releaseFirst.await(8, TimeUnit.SECONDS)) throw new AssertionError("reservation lock was not released");
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(error);
+                    }
+                    return true;
+                }));
+                assertTrue(reserved.await(5, TimeUnit.SECONDS));
+                var investigation = callers.submit(() -> {
+                    secondStarted.countDown();
+                    return transactions.execute(status -> {
+                        if (!budget.allows(attemptedReservation)) return false;
+                        budgetDb.sql("""
+                                INSERT INTO investigation_turn(job_id,fence,step,cost_micro)
+                                VALUES (:job,1,1,:cost)
+                                """).param("job", investigationJob).param("cost", attemptedReservation).update();
+                        return true;
+                    });
+                });
+                assertTrue(secondStarted.await(5, TimeUnit.SECONDS));
+                try {
+                    await(() -> db.sql("""
+                            SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid()
+                                AND wait_event_type='Lock' AND query LIKE '%ai_reservation_quota%')
+                            """).query(Boolean.class).single());
+                } finally {
+                    releaseFirst.countDown();
+                }
+                assertTrue(coding.get(8, TimeUnit.SECONDS));
+                assertFalse(investigation.get(8, TimeUnit.SECONDS));
+            }
+            assertEquals(attemptedReservation, budgetDb.sql("SELECT sum(cost_micro) FROM repair_send").query(Long.class).single());
+            assertEquals(0, budgetDb.sql("SELECT count(*) FROM investigation_turn").query(Integer.class).single());
         }
     }
 
@@ -1351,6 +1443,7 @@ class IncidentIT {
                         "--incident.investigation.operator-token=" + INVESTIGATION_OPERATOR,
                         "--incident.investigation.synthetic-scope=bank:" + A, "--incident.investigation.blobs=" + blobs,
                         "--incident.investigation.daily-micro=" + budget, "--incident.investigation.requests-per-minute=20",
+                        "--incident.ai.global-daily-micro=" + budget,
                         "--incident.investigation.offline=" + offline,
                         "--failure.release-catalog=" + catalog, "--failure.source-manifests=" + root);
     }
@@ -1400,6 +1493,7 @@ class IncidentIT {
                         "--incident.repair.policy=" + policyFile, "--incident.repair.signature=" + signatureFile,
                         "--incident.repair.public-key=" + java.util.Base64.getEncoder().encodeToString(keys.getPublic().getEncoded()),
                         "--incident.repair.daily-micro=" + budget, "--incident.repair.blobs=" + files,
+                        "--incident.ai.global-daily-micro=" + budget,
                         "--failure.release-catalog=" + catalog, "--failure.source-manifests=" + root);
     }
 

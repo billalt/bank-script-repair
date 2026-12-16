@@ -18,6 +18,7 @@ class RepairQueue {
     private final JdbcClient jdbc;
     private final ActivationLedger ledger;
     private final RepairEvidence evidence;
+    private final SharedAiBudget sharedBudget;
     private final boolean enabled;
     private final String model;
     private final long daily;
@@ -66,11 +67,16 @@ class RepairQueue {
     enum Stage { ROOT, PATCH }
     enum Outcome { SUCCESS, RETRYABLE, REFUSAL, INVALID_OUTPUT, PROVIDER_FAILED }
     private static final int INPUT_CAP = 8192;
+    static final int MAX_SENDS_PER_JOB = 10;
+    static final int MAX_SENDS_PER_STAGE = 5;
+    static final int MAX_CLAIMS_PER_JOB = MAX_SENDS_PER_JOB;
+    static final int MAX_JOB_INPUT_TOKENS = MAX_SENDS_PER_JOB * INPUT_CAP;
+    static final int MAX_JOB_OUTPUT_TOKENS = 5 * (1000 + 2000);
     record Ticket(UUID ticket, int inputCap, int outputCap) {}
     record ModelResult(UUID ticket, Outcome outcome, Assessment assessment, Suggestion suggestion,
                        String requestId, Integer inputUsed, Integer outputUsed, Integer retryAfter) {}
 
-    RepairQueue(JdbcClient jdbc, ActivationLedger ledger, RepairEvidence evidence,
+    RepairQueue(JdbcClient jdbc, ActivationLedger ledger, RepairEvidence evidence, SharedAiBudget sharedBudget,
                 @Value("${incident.repair.enabled:false}") boolean enabled,
                 @Value("${incident.repair.model:gpt-5.4-mini}") String model,
                 @Value("${incident.repair.daily-micro:0}") long daily,
@@ -79,6 +85,7 @@ class RepairQueue {
         this.jdbc = jdbc;
         this.ledger = ledger;
         this.evidence = evidence;
+        this.sharedBudget = sharedBudget;
         this.enabled = enabled;
         this.model = model;
         this.daily = daily;
@@ -129,12 +136,12 @@ class RepairQueue {
                     JOIN incident i ON i.incident_id=j.incident_id LEFT JOIN script_registration r
                         ON (r.bank_id,r.script_version,r.epoch)=(i.bank_id,i.script_version,i.epoch)
                     WHERE x.state IN ('QUEUED','RETRY_WAIT') AND
-                       (x.created_at<=clock_timestamp()-interval '24 hours' OR x.claims>=4
+                       (x.created_at<=clock_timestamp()-interval '24 hours' OR x.claims>=:maxClaims
                         OR r.epoch IS NULL OR r.state='RETIRED' OR i.state NOT IN ('OPEN','NEEDS_REVIEW'))
                     LIMIT 32 FOR UPDATE OF x SKIP LOCKED
                 ) UPDATE repair_job x SET state=CASE WHEN expired.cancelled THEN 'CANCELLED' ELSE 'EXPIRED' END,
                     terminal_reason='NO_LONGER_RUNNABLE' FROM expired WHERE x.job_id=expired.job_id
-                """).update();
+                """).param("maxClaims", MAX_CLAIMS_PER_JOB).update();
         return jdbc.sql("""
                 SELECT x.job_id FROM repair_job x JOIN diagnosis_job j ON j.job_id=x.diagnosis_id
                 JOIN incident i ON i.incident_id=j.incident_id JOIN script_registration r
@@ -151,11 +158,11 @@ class RepairQueue {
                     WHERE active.artifact_digest=a.artifact_digest AND pending.state='WAITING'
                       AND registration.state='ACTIVE' AND affected.state IN ('OPEN','NEEDS_REVIEW')
                       AND pending.available_at<=clock_timestamp()-interval '15 seconds')
-                  AND x.model=:model AND x.claims<4 AND x.created_at>clock_timestamp()-interval '24 hours'
+                  AND x.model=:model AND x.claims<:maxClaims AND x.created_at>clock_timestamp()-interval '24 hours'
                   AND (x.state IN ('QUEUED','RETRY_WAIT') AND x.available_at<=clock_timestamp()
                     OR x.state='RUNNING' AND x.lease_until<=clock_timestamp())
                 ORDER BY x.available_at, x.job_id LIMIT 8
-                """).param("model", model).query(UUID.class).list();
+                """).param("model", model).param("maxClaims", MAX_CLAIMS_PER_JOB).query(UUID.class).list();
     }
 
     @Transactional
@@ -175,9 +182,10 @@ class RepairQueue {
                     view_digest=NULL,
                     attempt_until=clock_timestamp()+interval '150 seconds',
                     lease_until=clock_timestamp()+interval '60 seconds'
-                WHERE job_id=:job AND state IN ('QUEUED','RETRY_WAIT') AND claims<4 AND model=:model
+                WHERE job_id=:job AND state IN ('QUEUED','RETRY_WAIT') AND claims<:maxClaims AND model=:model
                     AND available_at<=clock_timestamp() AND created_at>clock_timestamp()-interval '24 hours'
-                """).param("job", id).param("key", key).param("fence", fence).param("model", model).update();
+                """).param("job", id).param("key", key).param("fence", fence).param("model", model)
+                .param("maxClaims", MAX_CLAIMS_PER_JOB).update();
         if (updated == 0) return null;
         jdbc.sql("UPDATE artifact_work_slot SET repair_id=:job,fence=:fence WHERE artifact_digest=:digest")
                 .param("job", id).param("fence", fence).param("digest", location.artifact()).update();
@@ -195,14 +203,14 @@ class RepairQueue {
     /** Caller owns the artifact row. A repair only has an external read/model call to abandon. */
     static void recoverSlot(JdbcClient jdbc, String digest) {
         var expired = jdbc.sql("""
-                UPDATE repair_job x SET state=CASE WHEN x.claims>=4 OR x.created_at<=clock_timestamp()-interval '24 hours'
+                UPDATE repair_job x SET state=CASE WHEN x.claims>=:maxClaims OR x.created_at<=clock_timestamp()-interval '24 hours'
                         THEN 'EXPIRED' ELSE 'RETRY_WAIT' END,
-                    terminal_reason=CASE WHEN x.claims>=4 THEN 'ATTEMPTS_EXHAUSTED' ELSE NULL END,
+                    terminal_reason=CASE WHEN x.claims>=:maxClaims THEN 'ATTEMPTS_EXHAUSTED' ELSE NULL END,
                     lease_until=NULL,claim_key=NULL,available_at=clock_timestamp()
                 FROM artifact_work_slot s WHERE s.artifact_digest=:digest AND x.job_id=s.repair_id
                     AND x.fence=s.fence AND x.state='RUNNING' AND x.lease_until<=clock_timestamp()
                 RETURNING x.job_id
-                """).param("digest", digest).query(UUID.class).optional();
+                """).param("digest", digest).param("maxClaims", MAX_CLAIMS_PER_JOB).query(UUID.class).optional();
         expired.ifPresent(id -> jdbc.sql("UPDATE artifact_work_slot SET repair_id=NULL WHERE repair_id=:job")
                 .param("job", id).update());
     }
@@ -252,18 +260,19 @@ class RepairQueue {
         int output = stage == Stage.ROOT ? 1000 : 2000;
         int cost = job.model().equals("gpt-5.4-mini") ? inputCap + 5 * output : 2 * inputCap + 10 * output;
         lockQuota();
-        boolean allowed = jdbc.sql("""
-                SELECT count(*)<3 AND count(*) FILTER(WHERE stage=:stage)<2
-                  AND coalesce(sum(input_cap),0)+:input<=32000 AND coalesce(sum(output_cap),0)+:output<=4000
+        var sent = jdbc.sql("""
+                SELECT count(*),count(*) FILTER(WHERE stage=:stage),
+                       coalesce(sum(input_cap),0),coalesce(sum(output_cap),0)
                 FROM repair_send WHERE job_id=:job
-                """).param("job", id).param("stage", stage.name()).param("input", inputCap).param("output", output)
-                .query(Boolean.class).single();
+                """).param("job", id).param("stage", stage.name())
+                .query((row, n) -> new long[]{row.getLong(1), row.getLong(2), row.getLong(3), row.getLong(4)}).single();
+        boolean allowed = withinJobBudget(sent[0], sent[1], sent[2], sent[3], inputCap, output);
         if (!allowed) throw capacity("JOB_MODEL_BUDGET");
         if (jdbc.sql("""
                 SELECT EXISTS(SELECT 1 FROM repair_send WHERE job_id=:job AND settled_at IS NULL
                               AND created_at>clock_timestamp()-interval '65 seconds')
                 """).param("job", id).query(Boolean.class).single()) throw capacity("GLOBAL_MODEL_BUDGET");
-        boolean global = jdbc.sql("""
+        boolean global = sharedBudget.allows(cost) && jdbc.sql("""
                 SELECT coalesce(sum(cost_micro),0)+:cost<=:daily
                    AND count(*) FILTER(WHERE created_at>clock_timestamp()-interval '1 minute')<:rpm
                    AND coalesce(sum(input_cap+output_cap) FILTER(WHERE created_at>clock_timestamp()-interval '1 minute'),0)
@@ -450,6 +459,13 @@ class RepairQueue {
                 .param("settings", settings).update();
         String active = jdbc.sql("SELECT settings FROM repair_quota FOR UPDATE").query(String.class).single();
         if (!settings.equals(active)) throw capacity("GLOBAL_MODEL_BUDGET");
+    }
+
+    static boolean withinJobBudget(long sends, long stageSends, long input, long output,
+                                   int nextInput, int nextOutput) {
+        return sends < MAX_SENDS_PER_JOB && stageSends < MAX_SENDS_PER_STAGE
+                && input + nextInput <= MAX_JOB_INPUT_TOKENS
+                && output + nextOutput <= MAX_JOB_OUTPUT_TOKENS;
     }
 
     private record Send(Stage stage, String resultDigest, int inputCap, int outputCap) {}

@@ -717,7 +717,9 @@ class Stack:
             key = os.environ.get("OPENAI_API_KEY", "")
             if not key or not key.isascii() or not key.isprintable() or any(char.isspace() for char in key):
                 raise RuntimeError("--live-ai requires a privately supplied valid OPENAI_API_KEY")
-            if configured_budget is None or not configured_budget.isdecimal() or not 1 <= int(configured_budget) <= LOCAL_AI_RESERVATION_CAP:
+            if configured_budget is None:
+                configured_budget = str(getattr(self, "settings", {}).get("live_ai_budget_micro", ""))
+            if not configured_budget.isdecimal() or not 1 <= int(configured_budget) <= LOCAL_AI_RESERVATION_CAP:
                 raise RuntimeError(f"--live-ai requires LOCAL_AI_BUDGET_MICRO from 1 to {LOCAL_AI_RESERVATION_CAP}")
             reservation = int(configured_budget)
         else:
@@ -738,10 +740,13 @@ class Stack:
             "INCIDENT_INVESTIGATION_WORKER_TOKEN": settings.get("INVESTIGATION_WORKER_TOKEN", "x" * 48),
             "INCIDENT_INVESTIGATION_OPERATOR_TOKEN": settings.get("INVESTIGATION_OPERATOR_TOKEN", "y" * 48),
             "INCIDENT_INVESTIGATION_DAILY_MICRO": str(reservation),
+            "INCIDENT_REPAIR_DAILY_MICRODOLLARS": str(reservation),
+            "INCIDENT_AI_GLOBAL_DAILY_MICRODOLLARS": str(reservation),
             "INCIDENT_INVESTIGATION_REQUESTS_PER_MINUTE": "60",
             "INCIDENT_AI_OFFLINE_MODE": str(mode == "offline").lower(),
             "AI_INVESTIGATION_MODEL": os.environ.get("AI_INVESTIGATION_MODEL", "gpt-6.2-sol"),
             "AI_JAVA_REPAIR_MODEL": os.environ.get("AI_JAVA_REPAIR_MODEL", "gpt-6.2-sol"),
+            "AI_LLM_MODEL": os.environ.get("AI_JAVA_REPAIR_MODEL", "gpt-6.2-sol"),
             "INCIDENT_JAVA_REPAIR_ENABLED": "true",
             "INCIDENT_VALIDATION_ENABLED": "true",
             "INCIDENT_VALIDATION_WORKER_TOKEN": settings.get("VALIDATION_WORKER_TOKEN", "z" * 48),
@@ -1269,6 +1274,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         if self.execution_mode == "live":
             key = os.environ.get("OPENAI_API_KEY", "")
             budget = os.environ.get("LOCAL_AI_BUDGET_MICRO", "")
+            if not budget:
+                budget = str(getattr(self, "settings", {}).get("live_ai_budget_micro", ""))
             if not key or not key.isascii() or not key.isprintable() or any(char.isspace() for char in key):
                 raise RuntimeError("--live-ai requires a privately supplied valid OPENAI_API_KEY")
             if not budget.isdecimal() or not 1 <= int(budget) <= LOCAL_AI_RESERVATION_CAP:
@@ -1280,7 +1287,12 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                 raise RuntimeError("Configured live model is not approved")
             if int(budget) < max(rates[model] for model in models):
                 raise RuntimeError("LOCAL_AI_BUDGET_MICRO is below the configured model's minimum reservation")
-            print(f"Live OpenAI mode selected; durable reservation cap: {os.environ['LOCAL_AI_BUDGET_MICRO']} microdollars",
+            self.ai_budget_micro = int(budget)
+            if getattr(self, "settings", None) is not None and self.config.exists():
+                if self.settings.get("live_ai_budget_micro") != self.ai_budget_micro:
+                    self.settings["live_ai_budget_micro"] = self.ai_budget_micro
+                    save(self.config, self.settings)
+            print(f"Live OpenAI mode selected; combined durable reservation cap: {budget} microdollars",
                   flush=True)
 
     def incident_db(self, query):

@@ -23,6 +23,7 @@ class InvestigationQueue {
     private final JdbcClient jdbc;
     private final ActivationLedger ledger;
     private final InvestigationEvidence evidence;
+    private final SharedAiBudget sharedBudget;
     private final String model;
     private final String repairModel;
     private final boolean repairEnabled;
@@ -48,6 +49,7 @@ class InvestigationQueue {
     private record Send(UUID ticket, int step, long fence, boolean settled, boolean uncertainLive, String outcome) {}
 
     InvestigationQueue(JdbcClient jdbc, ActivationLedger ledger, InvestigationEvidence evidence,
+                       SharedAiBudget sharedBudget,
                        @Value("${incident.investigation.model:gpt-6.2-sol}") String model,
                        @Value("${incident.java-repair.model:gpt-6.2-sol}") String repairModel,
                        @Value("${incident.java-repair.enabled:false}") boolean repairEnabled,
@@ -58,6 +60,7 @@ class InvestigationQueue {
         this.jdbc = jdbc;
         this.ledger = ledger;
         this.evidence = evidence;
+        this.sharedBudget = sharedBudget;
         reservationMicro(repairModel);
         this.model = model;
         this.repairModel = repairModel;
@@ -228,6 +231,7 @@ class InvestigationQueue {
             throw new LimitExceeded("CORRECTION_EXHAUSTED");
         lockQuota();
         int cost = reservationMicro(job.model(), offline);
+        if (!sharedBudget.allows(cost)) throw new LimitExceeded("BUDGET_LIMIT");
         var capacity = jdbc.sql("""
                 SELECT coalesce(sum(cost_micro),0),
                        count(*) FILTER(WHERE sent_at>clock_timestamp()-interval '1 minute'),
