@@ -664,6 +664,14 @@ async def knowledge_demo(stack, base_url, operator, incident, candidate, info):
                 "The second investigation did not submit evidence-grounded findings")
         repair = parse(base_url + "java-repair/admit/" + investigation, token=operator, method="POST")["job"]
         await agent(stack, True, repair, repaired, False, embedding)
+        repair_status = parse(base_url + repair + "/status", token=operator)
+        info.update(repairState=repair_status["state"], repairReason=repair_status.get("reason"),
+                    repairDiagnostic=repair_status.get("diagnostic"),
+                    repairModelCalls=repaired.get("modelCalls"), repairTools=repaired.get("tools"),
+                    repairDiagnostics=repaired.get("diagnostics"))
+        require(repair_status["state"] == "COMPLETED",
+                f"Historical repair job ended {repair_status['state']} reason={repair_status.get('reason')} "
+                f"diagnostic={repair_status.get('diagnostic')}")
         patch = parse(base_url + "java-repair/" + repair + "/candidate", token=operator)
         require(patch["incident"] == second and patch["evidence"] and candidate not in patch["evidence"],
                 "The second patch did not cite only current incident evidence")
