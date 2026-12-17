@@ -32,14 +32,17 @@ TRUSTED_V2_LOGIN_TOKENS = [
 
 
 class DemoTest(unittest.TestCase):
-    def test_demo_http_error_reports_only_status_method_and_sanitized_route(self):
+    def test_demo_http_error_reports_only_status_and_sanitized_route(self):
         failure = HTTPError("https://localhost/internal/v1/reports/incidents/12345678-1234-1234-1234-123456789abc?token=secret",
                             409, "private response", {}, None)
-        with patch.object(demo, "http", side_effect=failure):
-            with self.assertRaisesRegex(RuntimeError, r"HTTP 409 POST /internal/v1/reports/incidents/\{id\}") as raised:
-                demo.parse("https://localhost/internal/v1/reports/incidents/12345678-1234-1234-1234-123456789abc?token=secret",
-                           method="POST")
-        self.assertNotIn("secret", str(raised.exception))
+        report = demo.Report(Path("unused"), "synthetic", False)
+        with patch.object(report, "append") as append:
+            with self.assertRaises(HTTPError):
+                with report.stage("probe"):
+                    raise failure
+        reason = append.call_args.args[3]["reason"]
+        self.assertEqual("HTTP 409 /internal/v1/reports/incidents/{id}", reason)
+        self.assertNotIn("secret", reason)
 
     def test_investigation_fixture_uses_precollected_runtime_source_and_snapshot(self):
         context = {

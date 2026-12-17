@@ -86,6 +86,9 @@ class Report:
             # Report our own bounded diagnostics; third-party errors can contain response contents.
             if type(error) is RuntimeError and len(str(error)) <= 300:
                 info["reason"] = str(error)
+            elif isinstance(error, HTTPError):
+                path = re.sub(r"/[0-9a-fA-F-]{36}(?=/|$)", "/{id}", urlsplit(error.url).path)
+                info["reason"] = f"HTTP {error.code} {path}"
             else:
                 info["reason"] = type(error).__name__
             self.append(name, "FAIL", started, info)
@@ -187,11 +190,7 @@ class DemoStack(Stack):
 
 
 def parse(url, **options):
-    try:
-        return json.loads(http(url, **options), parse_float=Decimal)
-    except HTTPError as failure:
-        path = re.sub(r"/[0-9a-fA-F-]{36}(?=/|$)", "/{id}", urlsplit(url).path)
-        raise RuntimeError(f"HTTP {failure.code} {options.get('method', 'GET')} {path}") from None
+    return json.loads(http(url, **options), parse_float=Decimal)
 
 
 def layout(stack, version=None):
