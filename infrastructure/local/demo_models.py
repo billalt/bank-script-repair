@@ -621,7 +621,7 @@ class RepairFixture:
         # Search query text is intentionally compacted from old tool history.
         # Use sequence position after the source edit to distinguish the
         # affected-test lookup from the earlier implementation search.
-        test_search = next((turn for turn in reversed(history) if turn.get("step", 0) > last_source_edit
+        test_search = next((turn for turn in history if turn.get("step", 0) > last_source_edit
                             and turn.get("choice", {}).get("tool") == "SEARCH_SOURCE"
                             and turn.get("receipt", {}).get("status") == "OK"), None)
         if not test_search and not test_reads:

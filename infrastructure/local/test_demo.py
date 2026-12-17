@@ -269,6 +269,9 @@ class DemoTest(unittest.TestCase):
         context["untrustedEvidence"].append({"step": 6,
             "choice": {"tool": "RECALL_EVIDENCE", "arguments": {"evidence": "r-e5"}},
             "receipt": {"id": "r-e6", "status": "OK", "data": {"recalledEvidence": "r-e5"}}})
+        context["untrustedEvidence"].append({"step": 7,
+            "choice": {"tool": "SEARCH_SOURCE", "arguments": {"offset": 0}},
+            "receipt": {"id": "r-e7", "status": "OK", "data": {"hits": []}}})
         test_read = decide()
         self.assertEqual("READ_SOURCE", test_read["tool"])
         self.assertEqual({"file": "f1", "first": 92, "last": 101}, test_read["arguments"])
