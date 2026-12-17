@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import subprocess
@@ -18,7 +19,8 @@ import sys
 import tarfile
 import tempfile
 from time import monotonic
-from urllib.parse import urlencode
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
 import uuid
 
 from artifact import digest, provision_release
@@ -185,7 +187,11 @@ class DemoStack(Stack):
 
 
 def parse(url, **options):
-    return json.loads(http(url, **options), parse_float=Decimal)
+    try:
+        return json.loads(http(url, **options), parse_float=Decimal)
+    except HTTPError as failure:
+        path = re.sub(r"/[0-9a-fA-F-]{36}(?=/|$)", "/{id}", urlsplit(url).path)
+        raise RuntimeError(f"HTTP {failure.code} {options.get('method', 'GET')} {path}") from None
 
 
 def layout(stack, version=None):
