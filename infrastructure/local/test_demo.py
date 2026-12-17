@@ -262,9 +262,13 @@ class DemoTest(unittest.TestCase):
         self.assertEqual("SEARCH_SOURCE", test_search["tool"])
         self.assertEqual(AFFECTED_TEST_LOOKUP, test_search["arguments"]["text"])
         context["untrustedEvidence"].append({"step": 5,
-            "choice": {"tool": "SEARCH_SOURCE", "arguments": test_search["arguments"]},
-            "receipt": {"id": "r-e5", "status": "OK", "data": {"hits": [
-                {"file": "f1", "first": 93, "last": 93}]}}})
+            "choice": {"tool": "SEARCH_SOURCE", "arguments": {"offset": 0}},
+            "receipt": {"id": "r-e5", "status": "OK", "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}})
+        context["evidenceOverview"]["recalledEvidence"] = [{"evidence": "r-e5", "tool": "SEARCH_SOURCE",
+            "status": "OK", "data": {"hits": [{"file": "f1", "first": 93, "last": 93}]}}]
+        context["untrustedEvidence"].append({"step": 6,
+            "choice": {"tool": "RECALL_EVIDENCE", "arguments": {"evidence": "r-e5"}},
+            "receipt": {"id": "r-e6", "status": "OK", "data": {"recalledEvidence": "r-e5"}}})
         test_read = decide()
         self.assertEqual("READ_SOURCE", test_read["tool"])
         self.assertEqual({"file": "f1", "first": 92, "last": 101}, test_read["arguments"])

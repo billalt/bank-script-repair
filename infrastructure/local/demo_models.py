@@ -610,12 +610,20 @@ class RepairFixture:
             if LOGIN_LOOKUP not in "\n".join(source["data"]["lines"]) or changed != set(replacements):
                 return unsupported("PINNED_LOGIN_CONTROLS_NOT_INSPECTED")
             return action("EDIT_SOURCE", **source_range, evidence=source["id"], lines=revised)
-        test_search = next((turn for turn in reversed(history) if turn["choice"]["tool"] == "SEARCH_SOURCE"
-                            and turn["choice"].get("arguments", {}).get("text") == AFFECTED_TEST_LOOKUP
-                            and turn["receipt"].get("status") == "OK"), None)
         source_file_id = source_file.get("id") if source_file else None
         test_reads = [receipt for receipt in source_reads if any(
             span.get("file") == source_file_id for span in receipt.get("sourceRanges", []))]
+        source_edit_steps = [turn.get("step", 0) for turn in history
+                             if turn.get("choice", {}).get("tool") == "EDIT_SOURCE"
+                             and turn.get("receipt", {}).get("status") == "OK"
+                             and turn.get("choice", {}).get("arguments", {}).get("file") == login_file["id"]]
+        last_source_edit = max(source_edit_steps, default=0)
+        # Search query text is intentionally compacted from old tool history.
+        # Use sequence position after the source edit to distinguish the
+        # affected-test lookup from the earlier implementation search.
+        test_search = next((turn for turn in reversed(history) if turn.get("step", 0) > last_source_edit
+                            and turn.get("choice", {}).get("tool") == "SEARCH_SOURCE"
+                            and turn.get("receipt", {}).get("status") == "OK"), None)
         if not test_search and not test_reads:
             # The bounded prompt may omit the catalog. Search remains an
             # authorized discovery path; the subsequent read supplies the
