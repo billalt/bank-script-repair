@@ -105,10 +105,12 @@ class DemoModelsTest(unittest.TestCase):
         response = asyncio.run(RepairFixture().complete(
             "offline", "instructions", json.dumps(context), None, 1600))
         decision = json.loads(response.text)["action"]
-        self.assertEqual("READ_SOURCE", decision["tool"])
-        self.assertEqual("f-test", decision["arguments"]["file"])
+        # The compact overview hit is not a receipt-backed discovery result.
+        # Search the pinned source explicitly before attempting to read a test.
+        self.assertEqual("SEARCH_SOURCE", decision["tool"])
+        self.assertEqual("v2ReportsMissingV1LoginForm", decision["arguments"]["text"])
 
-    def test_coding_fixture_recalls_compacted_search_hit_before_reading_test(self):
+    def test_coding_fixture_does_not_recall_empty_search_or_use_unrelated_hit(self):
         context = {
             "untrustedEvidence": [
                 {"step": 1, "choice": {"tool": "SNAPSHOT", "arguments": {"id": "anchor"}},
@@ -133,17 +135,11 @@ class DemoModelsTest(unittest.TestCase):
         fixture = RepairFixture()
         first = json.loads(asyncio.run(fixture.complete(
             "offline", "instructions", json.dumps(context), None, 1600)).text)["action"]
-        self.assertEqual("RECALL_EVIDENCE", first["tool"])
-        self.assertEqual("r-e4", first["arguments"]["evidence"])
-        context["untrustedEvidence"].append({"step": 5,
-            "choice": {"tool": "RECALL_EVIDENCE", "arguments": {"evidence": "r-e4"}},
-            "receipt": {"id": "r-e5", "status": "OK", "data": {"recalledEvidence": "e4"}}})
-        context["evidenceOverview"]["recalledEvidence"] = [{"evidence": "e4", "tool": "SEARCH_SOURCE",
-            "status": "OK", "data": {"hits": [{"file": "f-test", "first": 27, "last": 27}]}}]
-        second = json.loads(asyncio.run(fixture.complete(
-            "offline", "instructions", json.dumps(context), None, 1600)).text)["action"]
-        self.assertEqual("READ_SOURCE", second["tool"])
-        self.assertEqual("f-test", second["arguments"]["file"])
+        # The earlier search was a successful but empty result. An unrelated
+        # compacted hit must not cause recall of the empty result or a read of
+        # an unverified file; issue a targeted pinned-source search instead.
+        self.assertEqual("SEARCH_SOURCE", first["tool"])
+        self.assertEqual("v2ReportsMissingV1LoginForm", first["arguments"]["text"])
 
     def test_investigation_fixture_does_not_recall_an_unrelated_omitted_source(self):
         context = {
