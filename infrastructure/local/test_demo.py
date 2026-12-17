@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import demo
-from demo_models import InvestigationFixture, LOGIN_LOOKUP, RepairFixture
+from demo_models import AFFECTED_TEST_LOOKUP, InvestigationFixture, LOGIN_LOOKUP, RepairFixture
 from repair_worker.provider import Reply
 from repair_worker.investigation import EvidenceDecision, InvestigationDecision, evidence_overview, parse_decision
 from repair_worker.java_repair import RepairDecision
@@ -103,7 +103,7 @@ class DemoTest(unittest.TestCase):
             reply = asyncio.run(RepairFixture().complete("fake", "", json.dumps(context), RepairDecision, 1400))
             self.assertEqual("SUCCESS", reply.outcome, reply.diagnostic)
             value, error = parse_decision(reply.text, RepairDecision, allowed)
-            self.assertIsNone(error)
+            self.assertIsNone(error, reply.text)
             return value
 
         search_source = decision()
@@ -207,6 +207,54 @@ class DemoTest(unittest.TestCase):
         self.assertNotIn("sign-in-username", changed)
         self.assertNotIn("sign-in-password", changed)
         self.assertNotIn("submit-login", changed)
+
+    def test_offline_coding_discovers_authorized_source_when_packet_has_no_inventory(self):
+        snapshot = {"id": "r-e1", "status": "OK", "data": {
+            "sanitizedHtml": '<form method="post" id="replacement-form"></form>',
+            "selectorTokens": [{"tag": "form", "attribute": "id", "token": "replacement-form",
+                                "provenance": "TRUSTED_LITERAL"}]}}
+        context = {"untrustedEvidence": [
+            {"step": 1, "choice": {"tool": "SNAPSHOT", "arguments": {"id": "anchor"}},
+             "receipt": snapshot}],
+            "stagedEdits": [], "evidenceOverview": {"sourceFiles": [], "collectedEvidence": []}}
+        allowed = {"SNAPSHOT", "EDIT_SOURCE", "SEARCH_SOURCE", "READ_SOURCE", "RECALL_EVIDENCE", "SUBMIT_PATCH"}
+
+        def decide():
+            reply = asyncio.run(RepairFixture().complete("fake", "", json.dumps(context), RepairDecision, 1400))
+            self.assertEqual("SUCCESS", reply.outcome, reply.diagnostic)
+            value, error = parse_decision(reply.text, RepairDecision, allowed)
+            self.assertIsNone(error, reply.text)
+            return value
+
+        search = decide()
+        self.assertEqual("SEARCH_SOURCE", search["tool"])
+        context["untrustedEvidence"].append({"step": 2,
+            "choice": {"tool": "SEARCH_SOURCE", "arguments": search["arguments"]},
+            "receipt": {"id": "r-e2", "status": "OK", "data": {"hits": [
+                {"file": "f0", "first": 124, "last": 124}]}}})
+        read = decide()
+        self.assertEqual("READ_SOURCE", read["tool"])
+        self.assertEqual({"file": "f0", "first": 118, "last": 137}, read["arguments"])
+        context["untrustedEvidence"].append({"step": 3,
+            "choice": {"tool": "READ_SOURCE", "arguments": read["arguments"]},
+            "receipt": {"id": "r-e3", "status": "OK", "sourceRanges": [
+                {"file": "f0", "first": 118, "last": 126}], "data": {"lines": LOGIN_BLOCK}}})
+        edit = decide()
+        self.assertEqual("EDIT_SOURCE", edit["tool"])
+        context["stagedEdits"] = [edit["arguments"]]
+        context["untrustedEvidence"].append({"step": 4,
+            "choice": {"tool": "EDIT_SOURCE", "arguments": edit["arguments"]},
+            "receipt": {"id": "r-e4", "status": "OK", "data": {}}})
+        test_search = decide()
+        self.assertEqual("SEARCH_SOURCE", test_search["tool"])
+        self.assertEqual(AFFECTED_TEST_LOOKUP, test_search["arguments"]["text"])
+        context["untrustedEvidence"].append({"step": 5,
+            "choice": {"tool": "SEARCH_SOURCE", "arguments": test_search["arguments"]},
+            "receipt": {"id": "r-e5", "status": "OK", "data": {"hits": [
+                {"file": "f1", "first": 93, "last": 93}]}}})
+        test_read = decide()
+        self.assertEqual("READ_SOURCE", test_read["tool"])
+        self.assertEqual({"file": "f1", "first": 92, "last": 101}, test_read["arguments"])
 
     def test_offline_investigation_recalls_the_search_hit_after_bounded_source_window(self):
         source = {"id": "f0", "path": "bank/MockBankV1Login.java", "sdk": False}

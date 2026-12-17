@@ -8,6 +8,7 @@ import traceback
 from repair_worker.provider import Reply
 
 LOGIN_LOOKUP = "page.locator(V1Selectors.LOGIN_FORM)"
+AFFECTED_TEST_LOOKUP = "v2ReportsMissingV1LoginForm"
 
 
 def action(tool, **arguments):
@@ -539,6 +540,19 @@ class RepairFixture:
             if login_receipt:
                 span = (login_receipt.get("sourceRanges") or [{}])[0]
                 login_file = {"id": span.get("file")}
+        if not login_file:
+            selector_search = next((turn for turn in reversed(history)
+                                    if turn["choice"].get("tool") == "SEARCH_SOURCE"
+                                    and turn["choice"].get("arguments", {}).get("text") == LOGIN_LOOKUP
+                                    and turn["receipt"].get("status") == "OK"), None)
+            if not selector_search:
+                return action("SEARCH_SOURCE", text=LOGIN_LOOKUP, offset=0)
+            selector_hit = next((hit for hit in selector_search["receipt"].get("data", {}).get("hits", [])
+                                 if isinstance(hit.get("file"), str)), None)
+            if not selector_hit:
+                return unsupported("PINNED_LOGIN_SELECTOR_NOT_FOUND")
+            login_file = next((file for file in files if file.get("id") == selector_hit["file"]),
+                              {"id": selector_hit["file"]})
         source_edit_present = bool(login_file and login_file["id"] in staged_files)
         if not source_edit_present:
             source = next((receipt for receipt in reversed(source_reads)
@@ -547,8 +561,6 @@ class RepairFixture:
                            and all(marker in "\n".join(receipt["data"]["lines"])
                                    for marker in required_source)), None)
             if source is None:
-                if not login_file:
-                    return unsupported("PINNED_LOGIN_SOURCE_UNAVAILABLE")
                 selector_search = next((turn for turn in reversed(history)
                                         if turn["choice"].get("tool") == "SEARCH_SOURCE"
                                         and turn["choice"].get("arguments", {}).get("text") == LOGIN_LOOKUP
@@ -599,6 +611,7 @@ class RepairFixture:
                 return unsupported("PINNED_LOGIN_CONTROLS_NOT_INSPECTED")
             return action("EDIT_SOURCE", **source_range, evidence=source["id"], lines=revised)
         test_search = next((turn for turn in reversed(history) if turn["choice"]["tool"] == "SEARCH_SOURCE"
+                            and turn["choice"].get("arguments", {}).get("text") == AFFECTED_TEST_LOOKUP
                             and turn["receipt"].get("status") == "OK"), None)
         source_file_id = source_file.get("id") if source_file else None
         test_reads = [receipt for receipt in source_reads if any(
@@ -607,7 +620,7 @@ class RepairFixture:
             # The bounded prompt may omit the catalog. Search remains an
             # authorized discovery path; the subsequent read supplies the
             # pinned path and digest before any test edit is staged.
-            return action("SEARCH_SOURCE", text="v2ReportsMissingV1LoginForm", offset=0)
+            return action("SEARCH_SOURCE", text=AFFECTED_TEST_LOOKUP, offset=0)
         hits = (test_search or {}).get("receipt", {}).get("data", {}).get("hits", [])
         overview_hits = context.get("evidenceOverview", {}).get("sourceHits", [])
         if not hits and (not source_file_id or any(hit.get("file") == source_file_id for hit in overview_hits)):
@@ -618,8 +631,8 @@ class RepairFixture:
         if (not test_reads and source_file_id and hits
                 and not any(hit.get("file") == source_file_id for hit in hits)):
             if ((test_search or {}).get("choice", {}).get("arguments", {}).get("text")
-                    != "v2ReportsMissingV1LoginForm"):
-                return action("SEARCH_SOURCE", text="v2ReportsMissingV1LoginForm", offset=0)
+                    != AFFECTED_TEST_LOOKUP):
+                return action("SEARCH_SOURCE", text=AFFECTED_TEST_LOOKUP, offset=0)
             search_id = (test_search or {}).get("receipt", {}).get("id", "")
             if test_search and evidence_key(search_id) not in already_recalled:
                 return recall_action(search_id, "affected_test_search")
@@ -658,7 +671,7 @@ class RepairFixture:
             lines = test_read.get("data", {}).get("lines", [])
             contract = "\n".join(lines) if isinstance(lines, list) else ""
             if not all(marker in contract for marker in
-                       ("v2ReportsMissingV1LoginForm", 'setLayout("v2")', "assertFailure(",
+                       (AFFECTED_TEST_LOOKUP, 'setLayout("v2")', "assertFailure(",
                         "FailureReason.SELECTOR_MISMATCH", "#loginForm")):
                 return unsupported("TEST_EXPECTATION_CONTRACT_MISMATCH")
             span = complete_source_span(test_read, lines)
