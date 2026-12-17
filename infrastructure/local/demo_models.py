@@ -613,17 +613,21 @@ class RepairFixture:
         source_file_id = source_file.get("id") if source_file else None
         test_reads = [receipt for receipt in source_reads if any(
             span.get("file") == source_file_id for span in receipt.get("sourceRanges", []))]
-        source_edit_steps = [turn.get("step", 0) for turn in history
-                             if turn.get("choice", {}).get("tool") == "EDIT_SOURCE"
-                             and turn.get("receipt", {}).get("status") == "OK"
-                             and turn.get("choice", {}).get("arguments", {}).get("file") == login_file["id"]]
-        last_source_edit = max(source_edit_steps, default=0)
-        # Search query text is intentionally compacted from old tool history.
-        # Use sequence position after the source edit to distinguish the
-        # affected-test lookup from the earlier implementation search.
-        test_search = next((turn for turn in history if turn.get("step", 0) > last_source_edit
-                            and turn.get("choice", {}).get("tool") == "SEARCH_SOURCE"
-                            and turn.get("receipt", {}).get("status") == "OK"), None)
+        def affected_test_search(turn):
+            if (turn.get("choice", {}).get("tool") != "SEARCH_SOURCE"
+                    or turn.get("receipt", {}).get("status") != "OK"):
+                return False
+            hits = turn.get("receipt", {}).get("data", {}).get("hits", [])
+            if not isinstance(hits, list):
+                return False
+            return any(hit.get("file") == source_file_id if source_file_id else
+                       hit.get("file") != login_file["id"] for hit in hits if isinstance(hit, dict))
+
+        # Query text is deliberately compacted from old history. Identify the
+        # affected-test search by its distinct pinned file result, preserving
+        # the first such receipt so a later empty duplicate cannot shadow a
+        # recalled successful search.
+        test_search = next((turn for turn in history if affected_test_search(turn)), None)
         if not test_search and not test_reads:
             # The bounded prompt may omit the catalog. Search remains an
             # authorized discovery path; the subsequent read supplies the
