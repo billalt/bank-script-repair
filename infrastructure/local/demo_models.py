@@ -570,21 +570,23 @@ class RepairFixture:
             if not literal_present:
                 return unsupported("TRUSTED_LOGIN_LITERAL_MISSING")
             source_range = source["data"].get("range") or source["sourceRanges"][0]
-            required_ids = {"sign-in-username", "sign-in-password", "submit-login"}
-            if not required_ids.issubset(verified_dom_ids):
-                if evidence_key(snapshot["id"]) not in already_recalled:
-                    return recall_action(snapshot["id"], "verified_login_control_selectors")
-                return unsupported("TRUSTED_LOGIN_CONTROL_LITERALS_UNAVAILABLE")
             replacements = {
                 "page.locator(V1Selectors.LOGIN_FORM)":
                     f'page.locator(V1Selectors.LOGIN_FORM + ", #{replacement}")',
-                "form.locator(V1Selectors.LOGIN_BUTTON)":
-                    'form.locator(V1Selectors.LOGIN_BUTTON + ", #submit-login")',
-                "form.locator(V1Selectors.USERNAME)":
-                    'form.locator(V1Selectors.USERNAME + ", #sign-in-username")',
-                "form.locator(V1Selectors.PASSWORD)":
-                    'form.locator(V1Selectors.PASSWORD + ", #sign-in-password")',
             }
+            # Extend only controls whose literals are verified in the current
+            # snapshot. The selector-only fixture changes the form ID alone;
+            # the richer synthetic layout may independently change controls.
+            for token, selector, fallback in (
+                ("submit-login", "form.locator(V1Selectors.LOGIN_BUTTON)",
+                 'form.locator(V1Selectors.LOGIN_BUTTON + ", #submit-login")'),
+                ("sign-in-username", "form.locator(V1Selectors.USERNAME)",
+                 'form.locator(V1Selectors.USERNAME + ", #sign-in-username")'),
+                ("sign-in-password", "form.locator(V1Selectors.PASSWORD)",
+                 'form.locator(V1Selectors.PASSWORD + ", #sign-in-password")'),
+            ):
+                if token in verified_dom_ids:
+                    replacements[selector] = fallback
             revised, changed = [], set()
             for line in source["data"]["lines"]:
                 updated = line

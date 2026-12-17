@@ -184,20 +184,29 @@ class DemoTest(unittest.TestCase):
         self.assertIn("r-e7", final["arguments"]["evidence"])
 
     def test_offline_selector_repair_does_not_require_test_inventory_before_source_edit(self):
+        form_only = TRUSTED_V2_LOGIN_TOKENS[:1]
         context = {"untrustedEvidence": [
             {"step": 1, "choice": {"tool": "SNAPSHOT", "arguments": {}}, "receipt": {
                 "id": "r-e1", "status": "OK", "data": {"sanitizedHtml": '<form method="post" id="sign-in-form"></form>',
-                    "selectorTokens": TRUSTED_V2_LOGIN_TOKENS}}},
+                    "selectorTokens": form_only}}},
             {"step": 2, "choice": {"tool": "READ_SOURCE", "arguments": {}}, "receipt": {
                 "id": "r-e2", "status": "OK", "sourceRanges": [{"file": "f0", "first": 73, "last": 81}],
                 "data": {"lines": LOGIN_BLOCK}}}],
             "stagedEdits": [], "evidenceOverview": {"sourceFiles": [], "trustedSelectorTokens": [
-                {"evidence": "r-e1", **item} for item in TRUSTED_V2_LOGIN_TOKENS]}}
+                {"evidence": "r-e1", **item} for item in form_only]}}
         allowed = {"SNAPSHOT", "EDIT_SOURCE", "SEARCH_SOURCE", "READ_SOURCE", "RECALL_EVIDENCE", "SUBMIT_PATCH"}
         reply = asyncio.run(RepairFixture().complete("fake", "", json.dumps(context), RepairDecision, 1400))
         decision, error = parse_decision(reply.text, RepairDecision, allowed)
         self.assertIsNone(error)
         self.assertEqual("EDIT_SOURCE", decision["tool"])
+        changed = "\n".join(decision["arguments"]["lines"])
+        self.assertIn('page.locator(V1Selectors.LOGIN_FORM + ", #sign-in-form")', changed)
+        self.assertIn('form.locator(V1Selectors.LOGIN_BUTTON), V1Selectors.LOGIN_BUTTON', changed)
+        self.assertIn('form.locator(V1Selectors.USERNAME), V1Selectors.USERNAME', changed)
+        self.assertIn('form.locator(V1Selectors.PASSWORD), V1Selectors.PASSWORD', changed)
+        self.assertNotIn("sign-in-username", changed)
+        self.assertNotIn("sign-in-password", changed)
+        self.assertNotIn("submit-login", changed)
 
     def test_offline_investigation_recalls_the_search_hit_after_bounded_source_window(self):
         source = {"id": "f0", "path": "bank/MockBankV1Login.java", "sdk": False}
