@@ -96,6 +96,20 @@ class ArtifactTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected digest"):
             publish(revision, self.root / "artifacts", self.catalog, expected="0" * 64)
 
+    def test_candidate_publish_can_preserve_catalog_selection(self):
+        first = prepare(self.bundle)
+        active = publish(self.bundle, self.root / "artifacts", self.catalog)
+        before = self.catalog.read_bytes()
+        self.write_script("platform-upgrade")
+        candidate = prepare(self.bundle)
+        staged = publish(self.bundle, self.root / "artifacts", self.catalog,
+                         expected=candidate, select_catalog=False)
+        self.assertNotEqual(first, candidate)
+        self.assertEqual(candidate, verify(staged))
+        self.assertEqual(before, self.catalog.read_bytes())
+        bank = next(item for item in json.loads(before)["banks"] if item["bankId"] == "mock-bank")
+        self.assertEqual(active.name, bank["scripts"][0]["artifactRevision"])
+
     def test_rejects_tampered_bundle_without_publishing(self):
         prepare(self.bundle)
         self.write_script("tampered")
@@ -120,6 +134,115 @@ class ArtifactTest(unittest.TestCase):
 
 
 class LifecycleTest(unittest.TestCase):
+    def _managed_artifact_fixture(self, state):
+        bundle = state / "bundle"
+        (bundle / "lib").mkdir(parents=True)
+        with ZipFile(bundle / "mock-bank-v1.jar", "w") as jar:
+            jar.writestr(SCRIPT.replace(".", "/") + ".class", "synthetic")
+        digest_value = prepare(bundle)
+        revision = publish(bundle, state / "artifacts", state / "catalog.json")
+        return bundle, revision, digest_value
+
+    def test_platform_selects_active_ledger_artifact_not_new_build_candidate(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            stack = Stack(state, "ngwi-dev-test")
+            _, active, active_digest = self._managed_artifact_fixture(state)
+            (state / "catalog.json").write_text(json.dumps({"banks": [{"bankId": "mock-bank", "defaultVersion": "v1",
+                "scripts": [{"scriptVersion": "v1", "artifactRevision": "b" * 64, "artifactDigest": "b" * 64,
+                             "implementationClass": SCRIPT, "bundleLocation": "mock-bank/v1/" + "b" * 64}]}]}))
+            stack.incident_db = Mock(return_value=f"ACTIVE|1||{active_digest}|{active_digest}")
+            source = {"repository": "bank-script-repair", "commit": "a" * 40, "files": []}
+            with patch.object(dev, "existing_release_source", return_value=source) as attestation:
+                stack.select_managed_artifact()
+            self.assertEqual(active, stack.revision)
+            self.assertEqual(active_digest, json.loads(stack.catalog.read_text())["banks"][0]["scripts"][0]["artifactDigest"])
+            attestation.assert_called_once()
+
+    def test_managed_selection_fails_closed_for_digest_mismatch_tampering_or_missing_attestation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            stack = Stack(state, "ngwi-dev-test")
+            _, active, active_digest = self._managed_artifact_fixture(state)
+            original_catalog = stack.catalog.read_bytes()
+            stack.incident_db = Mock(return_value=f"ACTIVE|1||{active_digest}|{'f' * 64}")
+            with self.assertRaisesRegex(RuntimeError, "revision and digest"):
+                stack.select_managed_artifact()
+            self.assertEqual(original_catalog, stack.catalog.read_bytes())
+
+            stack.incident_db.return_value = f"ACTIVE|1||{active_digest}|{active_digest}"
+            with patch.object(dev, "existing_release_source", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "source attestation"):
+                    stack.select_managed_artifact()
+            self.assertEqual(original_catalog, stack.catalog.read_bytes())
+
+            script = next(active.glob("*.jar"))
+            script.chmod(0o644)
+            script.write_bytes(b"tampered")
+            with patch.object(dev, "existing_release_source", return_value={"commit": "a" * 40}):
+                with self.assertRaisesRegex(RuntimeError, "integrity verification"):
+                    stack.select_managed_artifact()
+            self.assertEqual(original_catalog, stack.catalog.read_bytes())
+
+    def test_managed_startup_rejects_partial_activation_before_starting_services(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stack = Stack(Path(temp), "ngwi-dev-test")
+            for name in ("prerequisites", "setup", "preflight_mode", "certificates", "infrastructure", "build",
+                         "dashboard_build", "prepare_managed_release"):
+                setattr(stack, name, Mock())
+            stack.isolated = False
+            stack.prepare_normalization_policies = Mock(return_value=[])
+            stack.select_managed_artifact = Mock(side_effect=RuntimeError("transitioning"))
+            stack.ai_worker_environment = Mock(return_value={})
+            stack.start = Mock()
+            with self.assertRaisesRegex(RuntimeError, "transitioning"):
+                stack.up()
+            stack.start.assert_not_called()
+
+    def test_explicit_script_activation_is_separate_from_startup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            stack = Stack(state, "ngwi-dev-test")
+            _, active, active_digest = self._managed_artifact_fixture(state)
+            candidate_bundle = state / "candidate"
+            (candidate_bundle / "lib").mkdir(parents=True)
+            with ZipFile(candidate_bundle / "mock-bank-v1.jar", "w") as jar:
+                jar.writestr(SCRIPT.replace(".", "/") + ".class", "candidate")
+            candidate_digest = prepare(candidate_bundle)
+            candidate = publish(candidate_bundle, state / "artifacts", state / "catalog.json", select_catalog=False)
+            stack.incident_db = Mock(return_value=f"ACTIVE|1||{active_digest}|{active_digest}")
+            stack.app_jars = {"incident-manager": state / "incident-manager.jar"}
+            stack.settings = {key: "x" * 48 for key in dev.SECRETS}
+            stack.settings[dev.OPERATOR_TOKEN] = "o" * 64
+            stack.env = {key: "x" * 48 for key in dev.SECRETS}
+            stack.env.update(SNAPSHOT_DB_PASSWORD="db", SNAPSHOT_API_TOKEN="token")
+            stack.ports = {name: default for name, (default, _) in dev.PORTS.items()}
+            stack.select_managed_artifact = Mock()
+            stack.cmd = Mock()
+            source = {"repository": "bank-script-repair", "commit": "a" * 40, "files": []}
+            with patch.object(dev, "existing_release_source", return_value=source):
+                stack.activate_managed_script(candidate_digest)
+            self.assertEqual(["begin", "confirm"], [call.args[0][4] for call in stack.cmd.call_args_list])
+            self.assertEqual(candidate_digest, json.loads(stack.catalog.read_text())["banks"][0]["scripts"][0]["artifactDigest"])
+            self.assertEqual(active_digest, verify(active))
+            self.assertEqual(candidate_digest, verify(candidate))
+
+    def test_explicit_activation_rejects_candidate_without_existing_source_attestation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            stack = Stack(state, "ngwi-dev-test")
+            _, _, _ = self._managed_artifact_fixture(state)
+            candidate_bundle = state / "candidate"
+            (candidate_bundle / "lib").mkdir(parents=True)
+            with ZipFile(candidate_bundle / "mock-bank-v1.jar", "w") as jar:
+                jar.writestr(SCRIPT.replace(".", "/") + ".class", "candidate")
+            candidate_digest = prepare(candidate_bundle)
+            publish(candidate_bundle, state / "artifacts", state / "catalog.json", select_catalog=False)
+            stack.incident_db = Mock(return_value="ACTIVE|1||" + "a" * 64 + "|" + "a" * 64)
+            with patch.object(dev, "existing_release_source", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "pre-existing verified source attestation"):
+                    stack.activate_managed_script(candidate_digest)
+
     def test_snapshot_policy_trusts_only_reviewed_synthetic_v2_login_selector_literals(self):
         self.assertTrue({"loginForm", "sign-in-form", "sign-in-username", "sign-in-password", "submit-login"}
                         .issubset(set(dev.SELECTORS.split(","))))
@@ -150,6 +273,29 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual("local", environment["INCIDENT_KNOWLEDGE_PROVIDER"])
             self.assertEqual(str(model.resolve()), environment["INCIDENT_EMBEDDING_DIR"])
             self.assertEqual("true", environment["AI_INVESTIGATION_OPENAI_ENABLED"])
+            self.assertEqual("true", environment["AI_REPAIR_OPENAI_ENABLED"])
+            self.assertEqual("gpt-6.2-sol", environment["AI_INVESTIGATION_MODEL"])
+            self.assertEqual("gpt-6.2-sol", environment["AI_LLM_MODEL"])
+
+    def test_live_workers_reuse_prepared_embedding_directory_and_persist_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp) / "state"
+            state.mkdir(mode=0o700)
+            model = Path(temp) / "pinned-revision"
+            model.mkdir()
+            (model / "config.json").write_text("{}")
+            (model / "model.safetensors").write_bytes(b"fixture")
+            stack = Stack(state, "ngwi-test", requested_mode="live")
+            stack.settings = {"INVESTIGATION_WORKER_TOKEN": "t" * 48}
+            stack.ports = {"incident": 18083}
+            dev.save(stack.config, {"embedding_model_dir": ""})
+            dev.save(state / "knowledge.launch", {"environment": {
+                "INCIDENT_EMBEDDING_DIR": str(model), "OPENAI_API_KEY": "fixture-secret-must-not-be-logged"}})
+            with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test-not-real"}, clear=True):
+                environment = stack.ai_worker_environment()
+            self.assertEqual(str(model.resolve()), environment["INCIDENT_EMBEDDING_DIR"])
+            self.assertEqual(str(model.resolve()), dev.read(stack.config)["embedding_model_dir"])
+            self.assertEqual("local", environment["INCIDENT_KNOWLEDGE_PROVIDER"])
 
     def test_offline_workers_keep_fake_embeddings_even_with_local_path_configured(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -161,6 +307,7 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual("fake", environment["INCIDENT_KNOWLEDGE_PROVIDER"])
             self.assertNotIn("INCIDENT_EMBEDDING_DIR", environment)
             self.assertNotIn("OPENAI_API_KEY", environment)
+            self.assertNotIn("AI_REPAIR_OPENAI_ENABLED", environment)
 
     def test_pinned_archive_extraction_is_safe_and_python_311_compatible(self):
         archive = io.BytesIO()

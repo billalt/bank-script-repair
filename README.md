@@ -331,7 +331,7 @@ For full regression coverage, enable the storage tests and worker-to-storage cas
 
 ## Interactive local workflow
 
-`./run.sh up` starts the complete local stack and returns once its services and durable workers are ready. It enables Kafka-backed ordered evidence, activates only the verified synthetic `mock-bank/v1` artifact idempotently, and continuously runs the existing investigation, Java repair, C12 validation, C15 knowledge reconciliation, and simulated C13 publisher workers. Startup does not run the script, change Mock Bank layout, execute the automated demo, approve a candidate, or activate a repair.
+`./run.sh up` starts the complete local stack and returns once its services and durable workers are ready. It enables Kafka-backed ordered evidence, reuses the synthetic `mock-bank/v1` artifact authorized by the Activation Ledger, and continuously runs the existing investigation, Java repair, C12 validation, C15 knowledge reconciliation, and simulated C13 publisher workers. Platform rebuilds store a new immutable artifact candidate without selecting or activating it. Startup does not run the script, change Mock Bank layout, execute the automated demo, approve a candidate, or activate a bank script.
 
 The default is deterministic **offline** mode with zero paid LLM or embedding calls and no durable inference reservations for fake dispatches. The dashboard operator can run the registered script against V1, switch the synthetic layout to V2, and run it again. Persisted failure evidence then flows through incident creation and the workers until a validated candidate appears for an explicit reviewer decision. The offline model fixture supports the documented login-selector scenario, including the verified form children, and reports bounded unsupported outcomes for other conditions instead of fabricating patches.
 
@@ -344,6 +344,8 @@ An operator can explicitly retry the latest eligible investigation attempt from 
 ./run.sh logs knowledge
 ./run.sh down
 ```
+
+Changing the active bank artifact is a separate operator action. Inspect the candidate digest in the managed artifact store, then run `./run.sh script activate --revision <full-sha256-digest>`. The command verifies the artifact, its source attestation and current activation epoch before staging and confirming the ledger transition. Normal startup and restart never perform that transition.
 
 Open the dashboard URL printed by startup (default `http://127.0.0.1:18084`). For a paid, explicit OpenAI mode, privately configure `OPENAI_API_KEY` and a bounded `LOCAL_AI_BUDGET_MICRO`, then run `LOCAL_AI_BUDGET_MICRO=1120000 ./run.sh up --live-ai`. Live mode preserves the existing provider, default GPT-6.2 Sol low-reasoning configuration, and durable spend controls; it never falls back to fake mode. Git publication remains local and simulated in both modes. See the [interactive runbook](docs/local-interactive-runbook.md) for layout switching, review, operation and limitations.
 

@@ -775,14 +775,33 @@ class Stack:
             "INCIDENT_INVESTIGATION_URL": self.url("incident"),
             "INCIDENT_INVESTIGATION_WORKER_TOKEN": self.settings["INVESTIGATION_WORKER_TOKEN"],
             "INCIDENT_KNOWLEDGE_PROVIDER": "fake" if self.execution_mode == "offline" else "disabled",
+            "AI_INVESTIGATION_MODEL": os.environ.get("AI_INVESTIGATION_MODEL", "gpt-6.2-sol"),
+            "AI_JAVA_REPAIR_MODEL": os.environ.get("AI_JAVA_REPAIR_MODEL", "gpt-6.2-sol"),
+            "AI_LLM_MODEL": os.environ.get("AI_JAVA_REPAIR_MODEL", "gpt-6.2-sol"),
+            "AI_LLM_PROVIDER": "openai",
             "PYTHONPATH": str(LOCAL),
         }
         if self.execution_mode == "live":
-            environment.update(AI_INVESTIGATION_OPENAI_ENABLED="true", OPENAI_API_KEY=os.environ["OPENAI_API_KEY"])
+            environment.update(AI_INVESTIGATION_OPENAI_ENABLED="true", AI_REPAIR_OPENAI_ENABLED="true",
+                               OPENAI_API_KEY=os.environ["OPENAI_API_KEY"])
             embedding_dir = os.environ.get("INCIDENT_EMBEDDING_DIR")
+            if not embedding_dir:
+                embedding_dir = self.settings.get("embedding_model_dir")
+            if not embedding_dir:
+                # Reuse the verified model directory from the prior managed
+                # worker launch on upgraded local environments.
+                try:
+                    previous = read(self.state / "knowledge.launch")
+                    embedding_dir = previous.get("environment", {}).get("INCIDENT_EMBEDDING_DIR")
+                except (OSError, ValueError, AttributeError):
+                    embedding_dir = None
             if embedding_dir:
                 path = resolve_embedding_model_dir(embedding_dir)
                 environment.update(INCIDENT_KNOWLEDGE_PROVIDER="local", INCIDENT_EMBEDDING_DIR=str(path))
+                if self.settings.get("embedding_model_dir") != str(path):
+                    self.settings["embedding_model_dir"] = str(path)
+                    if self.config.exists():
+                        save(self.config, self.settings)
         return environment
 
     def prepare_incident_database(self):
@@ -918,7 +937,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                     continue
                 # Verify the immutable revision once, including when the catalog
                 # needs repair. Only a missing revision can be rebuilt in place.
-                self.revision = publish(revision, self.artifacts, self.catalog, expected=value)
+                self.revision = publish(revision, self.artifacts, self.catalog, expected=value,
+                                        select_catalog=self.isolated)
                 continue
             try:
                 if group in APPS:
@@ -963,7 +983,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                             context.rename(Path(temp) / "previous")
                         staged.rename(context)
                 else:
-                    self.revision = publish(BUNDLE, self.artifacts, self.catalog)
+                    self.revision = publish(BUNDLE, self.artifacts, self.catalog,
+                                            select_catalog=self.isolated)
                     value = self.revision.name
                 groups[group] = {"input": keys[group], "output": value}
             cache["groups"] = groups
@@ -1205,7 +1226,15 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         self.build(rebuild)
         self.dashboard_build()
         policy_inputs = self.prepare_normalization_policies()
-        release_inputs = self.prepare_classified_smoke_release() if self.isolated else self.prepare_managed_release()
+        if self.isolated:
+            release_inputs = self.prepare_classified_smoke_release()
+        else:
+            # Preserve an attestation for a newly built candidate, then run the
+            # platform against the artifact already authorized by the ledger.
+            self.prepare_managed_release()
+            self.select_managed_artifact()
+            release_inputs = self.prepare_managed_release()
+        base_environment = self.ai_worker_environment() if not self.isolated else None
         self.start("bank", [self.venv / "bin/python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
                             "--port", self.ports["bank"], "--ssl-certfile", self.cert / "server.crt",
                             "--ssl-keyfile", self.cert / "server.key", "--no-proxy-headers"],
@@ -1238,11 +1267,9 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                                 f'--server.port={self.ports["incident"]}'],
                    self.incident_environment(), [self.app_jars["incident-manager"], *policy_inputs, *release_inputs])
         if not self.isolated:
-            self.activate_managed_script()
             bank_image, java_image = self.validation_images()
             publisher_remote = self.publisher_remote()
             manifest = self.manifests
-            base_environment = self.ai_worker_environment()
             ai_inputs = [ROOT / "ai-platform/pyproject.toml", ROOT / "ai-platform/uv.lock",
                      *sorted((ROOT / "ai-platform/src/repair_worker").glob("*.py")), LOCAL / "demo_models.py"]
             python = ROOT / "ai-platform/.venv/bin/python"
@@ -1303,39 +1330,93 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                             "-U", self.env["SNAPSHOT_DB_USER"], "-d", "incidents", "-c", query,
                             capture=True, timeout=15)
 
-    def activate_managed_script(self):
-        scripts = json.loads(http(self.url("ngwi") + "/api/v1/scripts"))
-        matches = [script for script in scripts if script.get("bankId") == "mock-bank"
-                   and script.get("scriptVersion") == "v1" and script.get("isDefault")]
-        if len(matches) != 1:
-            raise RuntimeError("Expected exactly one registered synthetic Mock Bank V1 artifact")
-        script, = matches
-        bank, version = script["bankId"], script["scriptVersion"]
-        revision, artifact = script["artifactRevision"], script["artifactDigest"]
-        if revision != self.revision.name or artifact != verify(self.revision):
-            raise RuntimeError("Effective synthetic script identity differs from the verified artifact")
-        row = self.incident_db("SELECT state||'|'||epoch||'|'||coalesce(pending_change::text,'')||'|'||"
-                               "coalesce((SELECT artifact_digest||'|'||artifact_revision FROM script_activation a "
-                               "WHERE a.bank_id=r.bank_id AND a.script_version=r.script_version AND a.epoch=r.epoch),'') "
-                               "FROM script_registration r WHERE bank_id='mock-bank' AND script_version='v1'")
-        if row:
+    def managed_activation(self):
+        return self.incident_db("SELECT r.state||'|'||r.epoch||'|'||coalesce(r.pending_change::text,'')||'|'||"
+                                "coalesce(a.artifact_revision,'')||'|'||coalesce(a.artifact_digest,'') "
+                                "FROM script_registration r LEFT JOIN script_activation a "
+                                "ON (a.bank_id,a.script_version,a.epoch)=(r.bank_id,r.script_version,r.epoch) "
+                                "WHERE r.bank_id='mock-bank' AND r.script_version='v1'")
+
+    def select_managed_artifact(self):
+        """Bind platform processes to the immutable artifact currently authorized by Activation Ledger."""
+        row = self.managed_activation()
+        if not row:
+            raise RuntimeError("No active mock-bank/v1 registration; explicitly activate a verified artifact first")
+        fields = row.split("|")
+        if len(fields) != 5 or fields[0] != "ACTIVE" or fields[2]:
+            raise RuntimeError("Mock Bank activation is not in a stable ACTIVE state")
+        _, epoch, _, revision, digest_value = fields
+        if not epoch.isdecimal() or int(epoch) < 1 or not re.fullmatch(r"[a-f0-9]{64}", digest_value):
+            raise RuntimeError("Mock Bank activation ledger identity is invalid")
+        if revision != digest_value:
+            raise RuntimeError("Mock Bank activation revision and digest do not match")
+        active = revision_path(self.artifacts, revision)
+        try:
+            valid = not active.is_symlink() and active.is_dir() and verify(active) == digest_value
+        except (OSError, ValueError):
+            valid = False
+        if not valid:
+            raise RuntimeError("Ledger-authorized Mock Bank artifact is missing or failed integrity verification")
+        release = self.state / "repair-release"
+        source = existing_release_source(active, release, digest_value, RELEASE_FAILURE_POLICIES)
+        if source is None:
+            raise RuntimeError("Ledger-authorized artifact has no previously verified source attestation")
+        self.revision = active
+        self.revision = publish(active, self.artifacts, self.catalog, expected=digest_value)
+        print(f"Using Activation Ledger artifact epoch {epoch}: {digest_value}", flush=True)
+
+    def activate_managed_script(self, revision=None):
+        """Explicitly activate a previously built and verified artifact; never called by startup."""
+        if self.isolated:
+            raise RuntimeError("Explicit managed activation is unavailable in isolated test environments")
+        if not revision or not re.fullmatch(r"[a-f0-9]{64}", revision):
+            raise RuntimeError("Explicit activation requires a full artifact digest")
+        target = revision_path(self.artifacts, revision)
+        if target.is_symlink() or not target.is_dir() or verify(target) != revision:
+            raise RuntimeError("Requested activation artifact is missing or failed integrity verification")
+        row = self.managed_activation()
+        if not row:
+            expected_epoch, active_digest = 0, None
+        else:
             fields = row.split("|")
-            if fields[0] == "ACTIVE" and len(fields) == 5 and fields[3] == artifact and fields[4] == revision:
-                print("Synthetic mock-bank/v1 activation already matches; no new epoch", flush=True)
+            if len(fields) != 5 or fields[0] != "ACTIVE" or fields[2]:
+                raise RuntimeError("Cannot activate while the existing activation is not stable")
+            expected_epoch = int(fields[1])
+            active_digest = fields[4]
+            if active_digest == revision:
+                self.select_managed_artifact()
+                print("Requested artifact is already active; no epoch change", flush=True)
                 return
-            if fields[0] == "TRANSITIONING":
-                raise RuntimeError("Synthetic script activation is incomplete; resolve the pending ledger transition manually")
-            if fields[0] == "ACTIVE" or int(fields[1]) != 0:
-                raise RuntimeError("Synthetic artifact differs from its activation ledger; explicit artifact change handling is required")
+        source = existing_release_source(target, self.state / "repair-release", revision, RELEASE_FAILURE_POLICIES)
+        if source is None:
+            raise RuntimeError("Requested activation artifact has no pre-existing verified source attestation")
+        self.revision = target
+        self.manifests = self.state / "repair-release"
+        self.source_commit = existing_release_source(target, self.manifests, revision,
+                                                     RELEASE_FAILURE_POLICIES)["commit"]
         change = str(uuid.uuid4())
         activation = ["java", "-jar", self.app_jars["incident-manager"], "activation"]
-        env = self.incident_environment()
+        # The one-shot Activation Ledger CLI only needs operator database
+        # connectivity; keep this path independent of paid worker credentials.
+        mode = self.execution_mode
+        self.execution_mode = "offline"
+        try:
+            env = self.incident_environment()
+        finally:
+            self.execution_mode = mode
         for feature in ("INVESTIGATION", "JAVA_REPAIR", "VALIDATION", "REVIEW", "KNOWLEDGE"):
             env[f"INCIDENT_{feature}_ENABLED"] = "false"
         env["INCIDENT_WORKFLOW_AUTOMATIC"] = "false"
-        self.cmd(activation + ["begin", bank, version, "0", change, revision, artifact], env=env, timeout=30)
-        self.cmd(activation + ["confirm", bank, version, change, revision, artifact], env=env, timeout=30)
-        print("Activated verified synthetic mock-bank/v1 artifact", flush=True)
+        if active_digest is not None:
+            # Validate the current active artifact and its attestation before staging a change.
+            self.select_managed_artifact()
+            self.revision = target
+        self.cmd(activation + ["begin", "mock-bank", "v1", str(expected_epoch), change, revision, revision],
+                 env=env, timeout=30)
+        publish(target, self.artifacts, self.catalog, expected=revision)
+        self.cmd(activation + ["confirm", "mock-bank", "v1", change, revision, revision],
+                 env=env, timeout=30)
+        print("Explicitly activated verified synthetic mock-bank/v1 artifact", flush=True)
 
     def validation_images(self):
         from pathlib import Path as _Path
@@ -1724,14 +1805,17 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
 
 def main():
     parser = argparse.ArgumentParser(prog="./dev.sh")
-    parser.add_argument("command", choices=("up", "down", "restart", "status", "logs", "test"))
+    parser.add_argument("command", choices=("up", "down", "restart", "status", "logs", "test", "activate"))
     parser.add_argument("service", choices=("setup", *SERVICES, *HOST_SERVICES), nargs="?")
     parser.add_argument("--rebuild", action="store_true")
     parser.add_argument("--live-ai", action="store_true", help="Explicitly enable bounded OpenAI worker execution")
+    parser.add_argument("--revision", help="Full immutable artifact digest for explicit script activation")
     args = parser.parse_args()
     if (args.service and args.command != "logs" or args.rebuild and args.command != "up"
-            or args.live_ai and args.command != "up"):
-        parser.error("A service is valid for logs; --rebuild and --live-ai are valid only for up")
+            or args.live_ai and args.command != "up"
+            or args.revision and args.command != "activate"
+            or args.command == "activate" and not args.revision):
+        parser.error("Use --revision with activate, a service with logs, or --rebuild/--live-ai with up")
     os.umask(0o077)
     base = Path(os.environ.get("DEV_STATE_DIR", ROOT / ".local/dev")).resolve()
     local_state = (ROOT / ".local").resolve()
@@ -1771,6 +1855,13 @@ def main():
                 stack.up()
             elif args.command == "up":
                 stack.up(args.rebuild)
+            elif args.command == "activate":
+                if not stack.setup(create=False):
+                    raise RuntimeError("Managed environment is not initialized; start it before explicit activation")
+                stack.prerequisites()
+                stack.infrastructure()
+                stack.build(False)
+                stack.activate_managed_script(args.revision)
             else:
                 getattr(stack, args.command)()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

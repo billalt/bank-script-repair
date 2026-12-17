@@ -3,6 +3,13 @@ set -eu
 cd "$(dirname "$0")"
 case "${1:-help}" in
   up|down|restart|status|logs|test) exec ./dev.sh "$@" ;;
+  script)
+    case "${2:-}" in
+      activate) [ "$#" -eq 4 ] && [ "${3:-}" = "--revision" ] || { echo "Usage: ./run.sh script activate --revision <64-character-artifact-digest>" >&2; exit 2; }
+             exec ./dev.sh activate --revision "$4" ;;
+      *) echo "Usage: ./run.sh script activate --revision <64-character-artifact-digest>" >&2; exit 2 ;;
+    esac
+    ;;
   dashboard)
     case "${2:-up}" in
       up) case "${3:-}" in "") ./dev.sh up ;; --live-ai) ./dev.sh up --live-ai ;; *) echo "Usage: ./run.sh dashboard up [--live-ai]" >&2; exit 2 ;; esac
@@ -38,12 +45,14 @@ case "${1:-help}" in
           ai-platform/.venv/bin/python -B -m unittest discover -s ai-platform/tests -p test_java_repair.py
           PYTHONPATH=ai-platform/src:infrastructure/local:ai-platform/tests ai-platform/.venv/bin/python -B -m unittest discover -s infrastructure/local -p test_demo.py
           PYTHONPATH=ai-platform/src:infrastructure/local ai-platform/.venv/bin/python -B -m unittest discover -s infrastructure/local -p test_demo_models.py
+          PYTHONPATH=infrastructure/local python3 -B -m unittest infrastructure.local.test_dev.ArtifactTest.test_candidate_publish_can_preserve_catalog_selection infrastructure.local.test_dev.LifecycleTest.test_platform_selects_active_ledger_artifact_not_new_build_candidate infrastructure.local.test_dev.LifecycleTest.test_managed_selection_fails_closed_for_digest_mismatch_tampering_or_missing_attestation infrastructure.local.test_dev.LifecycleTest.test_managed_startup_rejects_partial_activation_before_starting_services infrastructure.local.test_dev.LifecycleTest.test_explicit_script_activation_is_separate_from_startup infrastructure.local.test_dev.LifecycleTest.test_explicit_activation_rejects_candidate_without_existing_source_attestation infrastructure.local.test_dev.LifecycleTest.test_live_ai_workers_share_the_explicit_local_embedding_configuration infrastructure.local.test_dev.LifecycleTest.test_live_workers_reuse_prepared_embedding_directory_and_persist_it infrastructure.local.test_dev.LifecycleTest.test_offline_workers_keep_fake_embeddings_even_with_local_path_configured infrastructure.local.test_dev.LifecycleTest.test_embedding_directory_is_the_prepared_model_directory
           PYTHONPATH=infrastructure/local python3 -B -m unittest infrastructure.local.test_dev.LifecycleTest.test_live_budget_is_persisted_and_applied_to_both_agents_and_shared_ledger infrastructure.local.test_dev.LifecycleTest.test_live_budget_configuration_survives_restart_from_managed_state
         else
           (cd ai-platform && uv run --locked --no-dev python -B -m unittest discover -s tests -p test_investigation.py)
           (cd ai-platform && uv run --locked --no-dev python -B -m unittest discover -s tests -p test_java_repair.py)
           PYTHONPATH=ai-platform/src:infrastructure/local:ai-platform/tests uv run --project ai-platform --locked --no-dev python -B -m unittest discover -s infrastructure/local -p test_demo.py
           PYTHONPATH=ai-platform/src:infrastructure/local uv run --project ai-platform --locked --no-dev python -B -m unittest discover -s infrastructure/local -p test_demo_models.py
+          PYTHONPATH=infrastructure/local python3 -B -m unittest infrastructure.local.test_dev.ArtifactTest.test_candidate_publish_can_preserve_catalog_selection infrastructure.local.test_dev.LifecycleTest.test_platform_selects_active_ledger_artifact_not_new_build_candidate infrastructure.local.test_dev.LifecycleTest.test_managed_selection_fails_closed_for_digest_mismatch_tampering_or_missing_attestation infrastructure.local.test_dev.LifecycleTest.test_managed_startup_rejects_partial_activation_before_starting_services infrastructure.local.test_dev.LifecycleTest.test_explicit_script_activation_is_separate_from_startup infrastructure.local.test_dev.LifecycleTest.test_explicit_activation_rejects_candidate_without_existing_source_attestation infrastructure.local.test_dev.LifecycleTest.test_live_ai_workers_share_the_explicit_local_embedding_configuration infrastructure.local.test_dev.LifecycleTest.test_live_workers_reuse_prepared_embedding_directory_and_persist_it infrastructure.local.test_dev.LifecycleTest.test_offline_workers_keep_fake_embeddings_even_with_local_path_configured infrastructure.local.test_dev.LifecycleTest.test_embedding_directory_is_the_prepared_model_directory
           PYTHONPATH=infrastructure/local python3 -B -m unittest infrastructure.local.test_dev.LifecycleTest.test_live_budget_is_persisted_and_applied_to_both_agents_and_shared_ledger infrastructure.local.test_dev.LifecycleTest.test_live_budget_configuration_survives_restart_from_managed_state
         fi
         ./mvnw -B -pl incident-manager -am -Dtest=InvestigationSourceDiscoveryTest,InvestigationContractTest,InvestigationReviewTest,SharedAiBudgetTest,RepairQueueBudgetTest \
@@ -54,7 +63,7 @@ case "${1:-help}" in
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|knowledge prepare|smoke|index|test|investigation test|help"
+    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|knowledge prepare|smoke|index|test|investigation test|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

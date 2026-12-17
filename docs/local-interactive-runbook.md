@@ -2,6 +2,8 @@
 
 This runbook operates the normal owner-managed stack. It does not run the automated demo, change a bank layout, run a script, or approve a candidate during startup.
 
+Platform restarts reuse the currently active, digest-verified `mock-bank/v1` artifact and its existing source attestation. A rebuild may store an additional immutable candidate, but it does not change the NGWI catalog selection or activation epoch. To intentionally activate a candidate, inspect its complete artifact digest and run `./run.sh script activate --revision <full-sha256-digest>` as an explicit separate operation. If the ledger, artifact integrity, or source attestation cannot be verified, startup and activation stop without weakening the integrity checks.
+
 ## Start, sign in, and inspect
 
 ```sh

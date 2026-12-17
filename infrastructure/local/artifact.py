@@ -131,7 +131,7 @@ def revision_path(root, value):
     return root / "mock-bank/v1" / value
 
 
-def publish(bundle, root, catalog, expected=None):
+def publish(bundle, root, catalog, expected=None, select_catalog=True):
     value = hashlib.sha256(read_manifest(bundle)).hexdigest()
     if expected is not None and value != expected:
         raise ValueError("Published revision does not match its expected digest")
@@ -166,6 +166,8 @@ def publish(bundle, root, catalog, expected=None):
             for directory in (revision, revision / "lib")
         ):
             raise ValueError("Existing revision failed verification")
+        if not select_catalog:
+            return revision
         document = json.loads(catalog.read_text()) if catalog.exists() else {"banks": []}
         banks = document["banks"]
         bank = next((entry for entry in banks if entry["bankId"] == "mock-bank"), None)
