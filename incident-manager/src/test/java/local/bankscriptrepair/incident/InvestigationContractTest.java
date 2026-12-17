@@ -77,6 +77,39 @@ class InvestigationContractTest {
         }
     }
 
+    @Test void sourceResolverRequestsAreBoundedAndPacketCitationsRequireExactProvenance() {
+        assertDoesNotThrow(() -> action(Tool.RESOLVE_SOURCE, """
+                {"symbol":"LoginSelectors.FORM","fromFile":"f31"}
+                """).validate());
+        for (var args : List.of("""
+                {"symbol":"../../secret","fromFile":"f0"}
+                """, """
+                {"symbol":"Selector.FORM","fromFile":"f32"}
+                """))
+            assertThrows(ResponseStatusException.class, () -> action(Tool.RESOLVE_SOURCE, args).validate());
+
+        var runtime = new InvestigationEvidence.Collected("c1", "RUNTIME", "OK", "a".repeat(40), "b".repeat(64), null,
+                null, 0, 0, FailureEvent.JSON.readTree("{}"));
+        var source = new InvestigationEvidence.Collected("c2", "SOURCE", "OK", "a".repeat(40), "b".repeat(64), "c".repeat(64),
+                "f31", 9, 10, FailureEvent.JSON.readTree("{}"));
+        var packet = new InvestigationEvidence.Packet("READY", "a".repeat(40), "b".repeat(64), "d".repeat(64),
+                List.of(runtime, source));
+        var citation = new SourceCitation("c2", "f31", 9, 10);
+        var findings = new Findings(Disposition.FINDINGS, List.of(new Fact("A verified runtime observation", List.of("c1"))),
+                List.of(new Hypothesis("A supported cause", "A bounded impact", List.of("c1"), List.of(), List.of(citation))),
+                List.of(), List.of(new RepairStep("Inspect the verified call site", "Run the fixture", List.of(citation))));
+        assertDoesNotThrow(() -> validateFindings(findings, List.of(), packet));
+        var fabricated = new Findings(Disposition.FINDINGS, List.of(new Fact("A verified runtime observation", List.of("c9"))),
+                findings.hypotheses(), List.of(), findings.plan());
+        var rejected = assertThrows(DecisionRejected.class, () -> validateFindings(fabricated, List.of(), packet));
+        assertEquals(Diagnostic.FINDINGS_REFERENCE_INVALID, rejected.diagnostic);
+        var wrongRange = new Findings(Disposition.FINDINGS, findings.facts(),
+                List.of(new Hypothesis("A supported cause", "A bounded impact", List.of("c1"), List.of(),
+                        List.of(new SourceCitation("c2", "f31", 8, 10)))), List.of(), findings.plan());
+        assertEquals(Diagnostic.FINDINGS_REFERENCE_INVALID,
+                assertThrows(DecisionRejected.class, () -> validateFindings(wrongRange, List.of(), packet)).diagnostic);
+    }
+
     @Test void findingsNeedSuccessfulEvidenceAndActuallyReadSourceRanges() {
         var source = new SourceCitation("e1", "f0", 2, 3);
         var valid = new Findings(Disposition.FINDINGS, List.of(new Fact("Fact", List.of("e1"))),

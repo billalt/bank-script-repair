@@ -47,7 +47,7 @@ final class InvestigationContract {
     }
 
     enum Tool {
-        INCIDENT, RUN_EVIDENCE, OBSERVATIONS, SNAPSHOT, COMPARE, SEARCH_SOURCE, READ_SOURCE, READ_SDK, RECALL_EVIDENCE,
+        INCIDENT, RUN_EVIDENCE, OBSERVATIONS, SNAPSHOT, COMPARE, SEARCH_SOURCE, RESOLVE_SOURCE, READ_SOURCE, READ_SDK, RECALL_EVIDENCE,
         REQUEST_EVIDENCE, SUBMIT_FINDINGS, EDIT_SOURCE, SUBMIT_PATCH
     }
     enum RequestKind { RUN_OBSERVATIONS, BASELINE, SOURCE, BEHAVIORAL_ORACLE }
@@ -92,7 +92,7 @@ final class InvestigationContract {
                FailureContext classification, ReleaseEvidence.Source source) {}
     record Lease(UUID key, long fence) {}
     record Claim(int version, UUID job, Lease lease, String model, int lastStep, List<Turn> turns,
-                 Correction correction) {}
+                 Correction correction, InvestigationEvidence.Packet collectedEvidence) {}
     record RepairClaim(Claim claim, RepairContext repair) {}
     record RepairContext(UUID investigation, Findings findings, List<Turn> evidence) {}
     record Correction(Diagnostic diagnostic, int remainingAttempts) {}
@@ -107,6 +107,7 @@ final class InvestigationContract {
     record Page(int offset) {}
     record Snapshot(String id, int offset) {}
     record Search(String text, int offset) {}
+    record Resolve(String symbol, String fromFile) {}
     record Read(String file, int first, int last) {}
     record EvidenceRecall(String evidence) {}
     record Request(RequestKind kind, String question) {}
@@ -134,9 +135,15 @@ final class InvestigationContract {
                     require(a.offset() >= 0 && a.offset() < 128);
                     text(a.text(), 100);
                 }
+                case RESOLVE_SOURCE -> {
+                    var a = args(Resolve.class);
+                    require(a.symbol() != null && a.symbol().matches("[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*){0,3}")
+                            && a.symbol().length() <= 100
+                            && (a.fromFile() == null || a.fromFile().matches("f(?:[0-9]|[12][0-9]|3[01])")));
+                }
                 case READ_SOURCE, READ_SDK -> {
                     var a = args(Read.class);
-                    require(a.file() != null && a.file().matches("f[0-7]") && a.first() >= 1
+                    require(a.file() != null && a.file().matches("f(?:[0-9]|[12][0-9]|3[01])") && a.first() >= 1
                             && a.last() >= a.first() && a.last() <= 65535 && a.last() - a.first() < 20);
                 }
                 case RECALL_EVIDENCE -> require(args(EvidenceRecall.class).evidence() != null
@@ -161,6 +168,10 @@ final class InvestigationContract {
     }
 
     static void validateFindings(Findings f, List<Turn> history) {
+        validateFindings(f, history, null);
+    }
+
+    static void validateFindings(Findings f, List<Turn> history, InvestigationEvidence.Packet packet) {
         require(f.disposition() != null);
         list(f.facts(), 5);
         list(f.hypotheses(), 3);
@@ -177,6 +188,8 @@ final class InvestigationContract {
             var receipt = turn.receipt();
             if (receipt != null && "OK".equals(receipt.status())) admissible.add(receipt.id());
         }
+        if (packet != null) packet.items().stream().filter(item -> "OK".equals(item.status()))
+                .map(InvestigationEvidence.Collected::id).forEach(admissible::add);
         for (var fact : f.facts()) {
             findingText(fact.statement());
             refs(fact.evidence(), admissible, history != null, true);
@@ -188,11 +201,13 @@ final class InvestigationContract {
             refs(h.counterEvidence(), admissible, history != null, false);
             requireFinding(h.counterEvidence().stream().noneMatch(h.evidence()::contains),
                     Diagnostic.FINDINGS_REFERENCE_INVALID);
-            source(h.source(), history, f.disposition() == Disposition.FINDINGS);
+            source(h.source(), history, packet, f.disposition() == Disposition.FINDINGS);
             if (history != null && f.disposition() == Disposition.FINDINGS)
                 requireFinding(history.stream().anyMatch(turn -> turn.receipt() != null
                         && h.evidence().contains(turn.receipt().id())
-                        && List.of(Tool.SNAPSHOT, Tool.COMPARE, Tool.RUN_EVIDENCE).contains(turn.action().tool())),
+                        && List.of(Tool.SNAPSHOT, Tool.COMPARE, Tool.RUN_EVIDENCE).contains(turn.action().tool()))
+                        || packet != null && packet.items().stream().anyMatch(item -> h.evidence().contains(item.id())
+                        && "OK".equals(item.status()) && Set.of("RUNTIME", "SNAPSHOT", "BASELINE").contains(item.kind())),
                         Diagnostic.FINDINGS_RUNTIME_REQUIRED);
         }
         for (String q : f.unresolved()) findingText(q);
@@ -201,7 +216,7 @@ final class InvestigationContract {
             requireFinding(!step.change().contains("ngwi-alias-") && !step.change().contains("```"),
                     Diagnostic.FINDINGS_TEXT_UNSAFE);
             findingText(step.test());
-            source(step.source(), history, true);
+            source(step.source(), history, packet, true);
         }
     }
 
@@ -210,22 +225,30 @@ final class InvestigationContract {
         requireFinding((!required || !ids.isEmpty()) && new HashSet<>(ids).size() == ids.size(),
                 Diagnostic.FINDINGS_REFERENCE_INVALID);
         for (String id : ids)
-            requireFinding(id.matches("e(?:[1-9]|10)") && (!verify || admissible.contains(id)),
+            requireFinding(id.matches("e(?:[1-9]|10)|c(?:[1-9]|1[0-6])") && (!verify || admissible.contains(id)),
                     Diagnostic.FINDINGS_REFERENCE_INVALID);
     }
 
     private static void source(List<SourceCitation> refs, List<Turn> history, boolean required) {
+        source(refs, history, null, required);
+    }
+
+    private static void source(List<SourceCitation> refs, List<Turn> history, InvestigationEvidence.Packet packet, boolean required) {
         list(refs, 3);
         requireFinding(!required || !refs.isEmpty(), Diagnostic.FINDINGS_REFERENCE_INVALID);
         for (var ref : refs) {
-            requireFinding(ref.evidence() != null && ref.evidence().matches("e(?:[1-9]|10)")
-                    && ref.file() != null && ref.file().matches("f[0-7]")
+            requireFinding(ref.evidence() != null && ref.evidence().matches("e(?:[1-9]|10)|c(?:[1-9]|1[0-6])")
+                    && ref.file() != null && ref.file().matches("f(?:[0-9]|[12][0-9]|3[01])")
                     && ref.first() > 0 && ref.last() >= ref.first() && ref.last() <= 65535,
                     Diagnostic.FINDINGS_REFERENCE_INVALID);
-            if (history != null) requireFinding(history.stream().map(Turn::receipt).anyMatch(r -> r != null
+            boolean found = history != null && history.stream().map(Turn::receipt).anyMatch(r -> r != null
                     && r.id().equals(ref.evidence()) && "OK".equals(r.status())
                     && r.sourceRanges().stream().anyMatch(range -> range.file().equals(ref.file())
-                    && range.first() <= ref.first() && range.last() >= ref.last())),
+                    && range.first() <= ref.first() && range.last() >= ref.last()));
+            if (!found && packet != null) found = packet.items().stream().anyMatch(item -> item.id().equals(ref.evidence())
+                    && "OK".equals(item.status()) && item.file() != null && item.file().equals(ref.file())
+                    && item.first() <= ref.first() && item.last() >= ref.last());
+            if (history != null || packet != null) requireFinding(found,
                     Diagnostic.FINDINGS_REFERENCE_INVALID);
         }
     }

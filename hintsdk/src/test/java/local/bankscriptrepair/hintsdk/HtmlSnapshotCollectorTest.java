@@ -45,6 +45,21 @@ class HtmlSnapshotCollectorTest {
                 "An incomplete, paginated tag must not reveal any selector tokens");
     }
 
+    @Test void trustedLiteralsSurviveReceiptCapAfterManyEarlyAliases() {
+        var projection = new StringBuilder(BODY);
+        for (int i = 0; i < 32; i++) {
+            String hex = Integer.toHexString(i);
+            projection.append("\n1\tdiv\t\tngwi-alias-").append("0".repeat(32 - hex.length())).append(hex).append("\t");
+        }
+        projection.append("\n1\tinput\tnew-form\t\t");
+        String html = DomSanitizer.render(projection.toString(), DEFAULT);
+        var tokens = DomSanitizer.selectorTokens(html, true);
+
+        assertEquals(24, tokens.size());
+        assertEquals("new-form", tokens.get(0).token());
+        assertEquals(DomSanitizer.SelectorKind.TRUSTED_LITERAL, tokens.get(0).provenance());
+    }
+
     @Test void keepsNavigationAndCaptureOrderAfterLocatorDetailIsTruncated() {
         var collector = new HtmlSnapshotCollector(RUN, DEFAULT, () -> PLENTY, () -> 0);
         collector.enableTimeline();

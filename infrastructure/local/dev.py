@@ -78,7 +78,10 @@ SECRETS = ("SNAPSHOT_DB_USER", "SNAPSHOT_DB_PASSWORD", "SNAPSHOT_MINIO_ROOT_USER
            "REVIEW_PUBLISHER_TOKEN")
 OPERATOR_TOKEN = "INCIDENT_INVESTIGATION_OPERATOR_TOKEN"
 LABEL = "local.ngwi.owner"
-SELECTORS = "loginForm,sign-in-form,accountsList,transactionsTable"
+# Reviewed synthetic Mock Bank selector literals. V2 retains different IDs for
+# all login controls; only these identifiers may survive DOM sanitization as
+# executable-selector evidence.
+SELECTORS = "loginForm,sign-in-form,sign-in-username,sign-in-password,submit-login,accountsList,transactionsTable"
 NORMALIZATION_SELECTORS = (
     "totalBalance,amount,transaction-row,transaction-id,transaction-date,transaction-description,"
     "transaction-amount,transaction-type,transaction-currency,account-item,account-type,number,"

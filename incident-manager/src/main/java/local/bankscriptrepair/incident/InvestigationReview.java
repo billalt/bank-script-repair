@@ -16,6 +16,11 @@ final class InvestigationReview {
     private record SourceLead(String file, int line) {}
 
     static void requireReviewed(FailureContext context, Disposition disposition, List<Turn> history, int step) {
+        requireReviewed(context, disposition, history, step, null);
+    }
+
+    static void requireReviewed(FailureContext context, Disposition disposition, List<Turn> history, int step,
+                               InvestigationEvidence.Packet packet) {
         // An abstention must remain available when there is no room for a read followed by another submission.
         if (disposition == Disposition.ABSTAIN && step > MAX_TURNS - 2) return;
         if (context != null && switch (context.category()) {
@@ -24,16 +29,41 @@ final class InvestigationReview {
         }) return;
 
         var completed = history.stream().filter(t -> t.receipt() != null).toList();
-        if (completed.stream().noneMatch(InvestigationReview::attemptedRuntime)) {
+        boolean collectedRuntime = packet != null && packet.items().stream()
+                .anyMatch(item -> "RUNTIME".equals(item.kind()) && "OK".equals(item.status()));
+        if (!collectedRuntime && completed.stream().noneMatch(InvestigationReview::attemptedRuntime)) {
             throw new DecisionRejected(Diagnostic.INVESTIGATION_RUNTIME_PENDING);
         }
         var runs = completed.stream().filter(t -> t.action().tool() == Tool.RUN_EVIDENCE && ok(t)).toList();
-        if (hasCapturedMiss(runs) && completed.stream().noneMatch(InvestigationReview::attemptedCurrentCapture)) {
+        boolean collectedCurrentCapture = packet != null && packet.items().stream().anyMatch(item ->
+                "SNAPSHOT".equals(item.kind()) && Set.of("OK", "UNAVAILABLE").contains(item.status()));
+        if (hasCapturedMiss(runs) && !collectedCurrentCapture
+                && completed.stream().noneMatch(InvestigationReview::attemptedCurrentCapture)) {
             throw new DecisionRejected(Diagnostic.INVESTIGATION_CAPTURE_PENDING);
         }
-        if (sourceLeads(runs).stream().anyMatch(lead -> completed.stream().noneMatch(t -> addressed(t, lead)))) {
+        var leads = sourceLeads(runs);
+        if (packet != null) {
+            var entry = packet.items().stream().filter(item -> "SOURCE".equals(item.kind())
+                    && "OK".equals(item.status()) && "ENTRY".equals(item.data().path("role").asText())).toList();
+            var runtime = packet.items().stream().filter(item -> "RUNTIME".equals(item.kind())
+                    && "OK".equals(item.status())).findFirst().orElse(null);
+            if (runtime != null) for (JsonNode frame : runtime.data().path("frames")) {
+                if (!"SCRIPT_ENTRY".equals(frame.path("site").asText())) continue;
+                int line = frame.path("line").asInt(-1);
+                var entryFiles = entry.stream().map(InvestigationEvidence.Collected::file).distinct().toList();
+                if (line > 0 && entryFiles.size() == 1) leads.add(new SourceLead(entryFiles.getFirst(), line));
+            }
+        }
+        if (leads.stream().anyMatch(lead -> !addressed(lead, completed, packet))) {
             throw new DecisionRejected(Diagnostic.INVESTIGATION_SOURCE_PENDING);
         }
+    }
+
+    private static boolean addressed(SourceLead lead, List<Turn> completed, InvestigationEvidence.Packet packet) {
+        if (completed.stream().anyMatch(turn -> addressed(turn, lead))) return true;
+        return packet != null && packet.items().stream().anyMatch(item -> "SOURCE".equals(item.kind())
+                && "OK".equals(item.status()) && item.file() != null && item.file().equals(lead.file())
+                && item.first() <= lead.line() && item.last() >= lead.line());
     }
 
     private static boolean attemptedRuntime(Turn turn) {

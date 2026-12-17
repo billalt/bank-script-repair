@@ -45,6 +45,26 @@ class InvestigationReviewTest {
         assertDoesNotThrow(() -> InvestigationReview.requireReviewed(null, Disposition.ABSTAIN, List.of(unavailable), 2));
     }
 
+    @Test void acceptsCollectorEvidenceOnlyWhenItCoversThePinnedEntryFrame() {
+        var runtime = new InvestigationEvidence.Collected("c1", "RUNTIME", "OK", "a".repeat(40),
+                "b".repeat(64), "c".repeat(64), null, 0, 0,
+                FailureEvent.JSON.readTree("{\"frames\":[{\"site\":\"SCRIPT_ENTRY\",\"line\":7}]}"));
+        var entry = new InvestigationEvidence.Collected("c2", "SOURCE", "OK", "a".repeat(40),
+                "b".repeat(64), "d".repeat(64), "f0", 5, 9,
+                FailureEvent.JSON.readTree("{\"role\":\"ENTRY\"}"));
+        var packet = new InvestigationEvidence.Packet("READY", "a".repeat(40), "b".repeat(64),
+                "e".repeat(64), List.of(runtime, entry));
+
+        assertDoesNotThrow(() -> InvestigationReview.requireReviewed(null, Disposition.FINDINGS, List.of(), 3, packet));
+        var missingFrame = new InvestigationEvidence.Collected("c2", "SOURCE", "OK", "a".repeat(40),
+                "b".repeat(64), "d".repeat(64), "f0", 8, 12,
+                FailureEvent.JSON.readTree("{\"role\":\"ENTRY\"}"));
+        var incomplete = new InvestigationEvidence.Packet("READY", "a".repeat(40), "b".repeat(64),
+                "f".repeat(64), List.of(runtime, missingFrame));
+        assertEquals(Diagnostic.INVESTIGATION_SOURCE_PENDING, assertThrows(DecisionRejected.class,
+                () -> InvestigationReview.requireReviewed(null, Disposition.FINDINGS, List.of(), 3, incomplete)).diagnostic);
+    }
+
     @Test void reservesTheSolCacheWriteCeiling() {
         assertEquals(24_000, reservationMicro("gpt-5.4-mini"));
         assertEquals(56_000, reservationMicro("gpt-6.2-sol"));

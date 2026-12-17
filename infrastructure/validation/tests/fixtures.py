@@ -26,10 +26,10 @@ LOGIN_EDIT = ('''            Locator form = reader.read(page.locator(V1Selectors
                     || !matchesTarget(form.getAttribute("action"), loginUrl, loginUrl)) {
                 throw failure(FailureReason.SELECTOR_MISMATCH, V1Selectors.LOGIN_FORM, LOGIN_PATH);
             }
-            Locator submit = reader.read(form.locator("button"), V1Selectors.LOGIN_BUTTON,
+            Locator submit = reader.read(form.locator(V1Selectors.LOGIN_BUTTON + ", #submit-login"), V1Selectors.LOGIN_BUTTON,
                     Function.identity());
-            reader.fill(form.locator("input").nth(0), V1Selectors.USERNAME, config.username());
-            reader.fill(form.locator("input").nth(1), V1Selectors.PASSWORD, config.password());''')
+            reader.fill(form.locator(V1Selectors.USERNAME + ", #sign-in-username"), V1Selectors.USERNAME, config.username());
+            reader.fill(form.locator(V1Selectors.PASSWORD + ", #sign-in-password"), V1Selectors.PASSWORD, config.password());''')
 LOGIN_TEST_EDIT = ('''    @Test
     void v2ReportsMissingV1LoginForm() throws Exception {
         setLayout("v2");

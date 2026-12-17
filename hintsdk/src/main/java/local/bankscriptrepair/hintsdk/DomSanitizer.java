@@ -3,6 +3,7 @@ package local.bankscriptrepair.hintsdk;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -135,11 +136,17 @@ public final class DomSanitizer {
                             kind = SelectorKind.TRUSTED_LITERAL;
                     }
                     tokens.add(new SelectorToken(tags.group(1), attrs.group(1), token, kind));
-                    if (tokens.size() == MAX_RECEIPT_SELECTORS) return List.copyOf(tokens);
                 }
             }
         }
-        return List.copyOf(tokens);
+        // The receipt limit is small by design. Keep trusted executable
+        // literals visible even when early page chrome contains many aliases;
+        // stable sorting preserves DOM order within each provenance class.
+        return tokens.stream().sorted(Comparator.comparingInt(token -> switch (token.provenance()) {
+            case TRUSTED_LITERAL -> 0;
+            case SANITIZED_ALIAS -> 1;
+            case UNKNOWN -> 2;
+        })).limit(MAX_RECEIPT_SELECTORS).toList();
     }
 
     private static boolean allowedToken(String token, Set<String> trustedSelectors) {

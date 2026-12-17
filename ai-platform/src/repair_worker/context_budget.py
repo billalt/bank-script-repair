@@ -108,6 +108,7 @@ def action_arguments(tool: str, arguments: dict | None) -> dict:
         "RUN_EVIDENCE": ("offset",), "OBSERVATIONS": ("offset",),
         "SNAPSHOT": ("id", "offset"), "COMPARE": (),
         "SEARCH_SOURCE": ("text", "offset"),
+        "RESOLVE_SOURCE": ("symbol", "fromFile"),
         "READ_SOURCE": ("file", "first", "last", "lineCount"),
         "READ_SDK": ("file", "first", "last", "lineCount"),
         "RECALL_EVIDENCE": ("evidence",),

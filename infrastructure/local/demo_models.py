@@ -57,6 +57,30 @@ def evidence_key(value):
     return value.removeprefix("r-") if isinstance(value, str) else value
 
 
+def complete_source_span(receipt, lines):
+    """Return a single fully evidenced edit span, merging adjacent citation lines."""
+    ranges = receipt.get("sourceRanges", [])
+    if not isinstance(lines, list) or not lines or not ranges:
+        return None
+    files = {span.get("file") for span in ranges if isinstance(span, dict)}
+    if len(files) != 1 or len(ranges) != len([span for span in ranges if isinstance(span, dict)]):
+        return None
+    ordered = sorted(ranges, key=lambda span: (span.get("first", 0), span.get("last", 0)))
+    first, last = ordered[0].get("first"), ordered[0].get("last")
+    if type(first) is not int or type(last) is not int or last < first:
+        return None
+    for span in ordered[1:]:
+        next_first, next_last = span.get("first"), span.get("last")
+        if type(next_first) is not int or type(next_last) is not int or next_last < next_first:
+            return None
+        if next_first > last + 1:
+            return None
+        last = max(last, next_last)
+    if last - first + 1 != len(lines):
+        return None
+    return {"file": next(iter(files)), "first": first, "last": last}
+
+
 def restore_compacted_history(context, history_key="untrustedToolHistory"):
     """Restore the small receipt view needed by deterministic fixtures after prompt compaction."""
     history = context.get(history_key, [])
@@ -107,6 +131,13 @@ def restore_compacted_history(context, history_key="untrustedToolHistory"):
                     data = {"files": files, "hits": overview.get("sourceHits", [])}
             elif tool == "COMPARE" and comparison:
                 data = {key: comparison[key] for key in ("exactEqual", "normalized") if key in comparison}
+            if (tool in ("READ_SOURCE", "READ_SDK") and recalled_item
+                    and recalled_item.get("tool") in ("READ_SOURCE", "READ_SDK")
+                    and isinstance(recalled_item.get("data", {}).get("lines"), list)):
+                # A durable recall supersedes the clipped context projection,
+                # including its narrower citation ranges.
+                data = recalled_item["data"]
+                source_ranges = recalled_item.get("sourceRanges", source_ranges)
             if (tool in ("READ_SOURCE", "READ_SDK") and not isinstance(data.get("lines"), list)
                     and (evidence not in excerpts or "excerpt" not in excerpts[evidence][0]
                          or excerpts[evidence][0].get("excerptOmittedForContext"))):
@@ -232,6 +263,21 @@ class InvestigationFixture:
             return action("INCIDENT")
         if "RUN_EVIDENCE" not in evidence:
             return action("RUN_EVIDENCE", offset=0)
+        overview = context.get("evidenceOverview", {})
+        packet = overview.get("collectedEvidence", [])
+        source_identities = overview.get("collectedEvidenceProvenance", {}).get("sourceFiles", {})
+        packet_sources = []
+        for item in packet:
+            if item.get("kind") != "SOURCE" or item.get("status") != "OK":
+                continue
+            span = {key: item.get(key) for key in ("file", "first", "last") if key in item}
+            identity = source_identities.get(item.get("file"), {})
+            if not isinstance(span.get("file"), str) or not isinstance(item.get("lines"), list):
+                continue
+            packet_sources.append({"id": item.get("evidence"), "status": "OK",
+                                   "data": {"lines": item["lines"], "file": identity,
+                                            "range": span}, "sourceRanges": [span],
+                                   "role": item.get("role")})
         already_recalled = {evidence_key(turn["choice"].get("arguments", {}).get("evidence", ""))
                             for turn in history if turn["choice"]["tool"] == "RECALL_EVIDENCE"}
         reads = {}
@@ -247,25 +293,40 @@ class InvestigationFixture:
                 reads[span["file"]] = receipt
             if span or isinstance(arguments.get("file"), str):
                 read_history.append((receipt, spans, arguments))
-        overview = context.get("evidenceOverview", {})
         files = source_files(overview)
         frames = [frame for run in overview.get("runSignals", [])
                   for frame in run.get("failureFrames", []) if isinstance(frame, dict)]
+        frames.extend(frame for item in packet if item.get("kind") == "RUNTIME"
+                      for frame in (item.get("runtime") or {}).get("frames", []) if isinstance(frame, dict))
+        files.extend(item.get("data", {}).get("file", {}) for item in packet_sources
+                     if isinstance(item.get("data", {}).get("file"), dict))
+        for receipt in packet_sources:
+            span = receipt["sourceRanges"][0]
+            reads.setdefault(span["file"], receipt)
         frame = next((frame for frame in frames if frame.get("site") == "SCRIPT_ENTRY"
                       and type(frame.get("line")) is int), None)
         if frame:
-            entry = next((file["id"] for file in files
-                          if isinstance(file.get("path"), str)
-                          and file["path"].endswith("/MockBankV1Script.java")), None)
+            entry = next((receipt["sourceRanges"][0]["file"] for receipt in packet_sources
+                          if receipt.get("role") == "ENTRY"), None)
             if entry and entry not in reads:
                 return action("READ_SOURCE", file=entry, first=frame["line"], lineCount=1)
-        if "SEARCH_SOURCE" not in evidence:
-            return action("SEARCH_SOURCE", text=LOGIN_LOOKUP, offset=0)
-        hits = evidence["SEARCH_SOURCE"]["data"].get("hits", [])
-        if not hits:
-            hits = context.get("evidenceOverview", {}).get("sourceHits", [])
         query_identifiers = [token for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", LOGIN_LOOKUP)
                              if token not in {"page", "locator"}]
+        packet_hits = []
+        exact_packet_hits = []
+        for receipt in packet_sources:
+            span = receipt["sourceRanges"][0]
+            lines = receipt["data"].get("lines", [])
+            if any(LOGIN_LOOKUP in line for line in lines if isinstance(line, str)):
+                exact_packet_hits.append({"file": span["file"], "first": span["first"], "last": span["last"]})
+            elif any(any(token in line for token in query_identifiers)
+                     for line in lines if isinstance(line, str)):
+                packet_hits.append({"file": span["file"], "first": span["first"], "last": span["last"]})
+        if "SEARCH_SOURCE" not in evidence and not packet_hits and not exact_packet_hits:
+            return action("SEARCH_SOURCE", text=LOGIN_LOOKUP, offset=0)
+        hits = exact_packet_hits or packet_hits or evidence.get("SEARCH_SOURCE", {}).get("data", {}).get("hits", [])
+        if not hits:
+            hits = context.get("evidenceOverview", {}).get("sourceHits", [])
         matching_reads = [span for read in reads.values()
                           for span in read.get("sourceRanges", [])
                           if any(LOGIN_LOOKUP in line or any(token in line for token in query_identifiers)
@@ -294,7 +355,11 @@ class InvestigationFixture:
             if candidate:
                 return action("READ_SOURCE", file=candidate["id"], first=1, lineCount=20)
             return unsupported()
-        source = reads.get(hit["file"])
+        source = next((receipt for receipt in packet_sources
+                       if receipt["sourceRanges"][0].get("file") == hit["file"]
+                       and receipt["sourceRanges"][0].get("first", 0) <= hit.get("first", 0)
+                       and receipt["sourceRanges"][0].get("last", -1) >= hit.get("last", hit.get("first", 0))), None)
+        source = source or reads.get(hit["file"])
         source_ranges = (source.get("sourceRanges") or [source.get("data", {}).get("range", {})]) if source else []
         covers_hit = (source and isinstance(source.get("data", {}).get("lines"), list)
                       and any(span.get("file") == hit["file"]
@@ -318,8 +383,17 @@ class InvestigationFixture:
             return action("READ_SOURCE", file=hit["file"], first=hit["first"],
                           lineCount=min(20, hit["last"] - hit["first"] + 1))
         if "SNAPSHOT" not in evidence:
-            return action("SNAPSHOT", id="anchor", offset=0)
-        snapshot = evidence["SNAPSHOT"]
+            packet_snapshot = next((item for item in packet if item.get("kind") == "SNAPSHOT"
+                                    and item.get("status") == "OK"), None)
+            if packet_snapshot:
+                snapshot = {"id": packet_snapshot["evidence"], "status": "OK",
+                            "data": {key: packet_snapshot[key] for key in
+                                     ("sanitizedHtml", "selectorTokens", "contentSha256", "observation")
+                                     if key in packet_snapshot}}
+            else:
+                return action("SNAPSHOT", id="anchor", offset=0)
+        else:
+            snapshot = evidence["SNAPSHOT"]
         verified_literals = [entry.get("token", "") for entry in snapshot["data"].get("selectorTokens", [])
                              if (entry.get("tag"), entry.get("attribute"), entry.get("provenance")) ==
                              ("form", "id", "TRUSTED_LITERAL")]
@@ -370,8 +444,12 @@ class RepairFixture:
         already_recalled = {evidence_key(turn["choice"].get("arguments", {}).get("evidence", ""))
                             for turn in history if turn["choice"]["tool"] == "RECALL_EVIDENCE"}
         form_evidence = {}
+        verified_dom_ids = set()
         def add_forms(entries, evidence):
             for entry in entries:
+                if (isinstance(entry.get("token"), str) and entry.get("attribute") == "id"
+                        and entry.get("provenance") == "TRUSTED_LITERAL"):
+                    verified_dom_ids.add(entry["token"])
                 if (isinstance(entry.get("token"), str)
                         and (entry.get("tag"), entry.get("attribute"), entry.get("provenance")) ==
                         ("form", "id", "TRUSTED_LITERAL")):
@@ -469,13 +547,20 @@ class RepairFixture:
                            and all(marker in "\n".join(receipt["data"]["lines"])
                                    for marker in required_source)), None)
             if source is None:
-                selector_read = next((receipt for receipt in reversed(source_reads)
-                                      if login_file and receipt.get("sourceRanges")
-                                      and receipt["sourceRanges"][0].get("file") == login_file["id"]), None)
                 if not login_file:
                     return unsupported("PINNED_LOGIN_SOURCE_UNAVAILABLE")
-                first = selector_read["sourceRanges"][0]["first"] if selector_read else 1
-                return action("READ_SOURCE", file=login_file["id"], first=first, lineCount=9)
+                selector_search = next((turn for turn in reversed(history)
+                                        if turn["choice"].get("tool") == "SEARCH_SOURCE"
+                                        and turn["choice"].get("arguments", {}).get("text") == LOGIN_LOOKUP
+                                        and turn["receipt"].get("status") == "OK"), None)
+                if not selector_search:
+                    return action("SEARCH_SOURCE", text=LOGIN_LOOKUP, offset=0)
+                selector_hits = selector_search["receipt"].get("data", {}).get("hits", [])
+                selector_hit = next((hit for hit in selector_hits if hit.get("file") == login_file["id"]), None)
+                if not selector_hit:
+                    return unsupported("PINNED_LOGIN_SELECTOR_NOT_FOUND")
+                first = max(1, selector_hit["first"] - 6)
+                return action("READ_SOURCE", file=login_file["id"], first=first, lineCount=20)
             original = source["data"].get("lines", [])
             block = "\n".join(original)
             if LOGIN_LOOKUP not in block:
@@ -485,26 +570,58 @@ class RepairFixture:
             if not literal_present:
                 return unsupported("TRUSTED_LOGIN_LITERAL_MISSING")
             source_range = source["data"].get("range") or source["sourceRanges"][0]
-            selector_index = next((index for index, line in enumerate(source["data"]["lines"])
-                                   if LOGIN_LOOKUP in line), None)
-            if selector_index is None:
-                return unsupported("PINNED_LOGIN_SELECTOR_NOT_PRESENT")
-            selector_line = source_range["first"] + selector_index
-            revised = (f'            Locator form = reader.read(page.locator(V1Selectors.LOGIN_FORM + ", #{replacement}"), '
-                       'V1Selectors.LOGIN_FORM, Function.identity());')
-            return action("EDIT_SOURCE", file=source_range["file"], first=selector_line,
-                          last=selector_line, evidence=source["id"], lines=[revised])
+            required_ids = {"sign-in-username", "sign-in-password", "submit-login"}
+            if not required_ids.issubset(verified_dom_ids):
+                if evidence_key(snapshot["id"]) not in already_recalled:
+                    return recall_action(snapshot["id"], "verified_login_control_selectors")
+                return unsupported("TRUSTED_LOGIN_CONTROL_LITERALS_UNAVAILABLE")
+            replacements = {
+                "page.locator(V1Selectors.LOGIN_FORM)":
+                    f'page.locator(V1Selectors.LOGIN_FORM + ", #{replacement}")',
+                "form.locator(V1Selectors.LOGIN_BUTTON)":
+                    'form.locator(V1Selectors.LOGIN_BUTTON + ", #submit-login")',
+                "form.locator(V1Selectors.USERNAME)":
+                    'form.locator(V1Selectors.USERNAME + ", #sign-in-username")',
+                "form.locator(V1Selectors.PASSWORD)":
+                    'form.locator(V1Selectors.PASSWORD + ", #sign-in-password")',
+            }
+            revised, changed = [], set()
+            for line in source["data"]["lines"]:
+                updated = line
+                for original, alternate in replacements.items():
+                    if original in updated:
+                        updated = updated.replace(original, alternate)
+                        changed.add(original)
+                revised.append(updated)
+            if LOGIN_LOOKUP not in "\n".join(source["data"]["lines"]) or changed != set(replacements):
+                return unsupported("PINNED_LOGIN_CONTROLS_NOT_INSPECTED")
+            return action("EDIT_SOURCE", **source_range, evidence=source["id"], lines=revised)
         test_search = next((turn for turn in reversed(history) if turn["choice"]["tool"] == "SEARCH_SOURCE"
-                            and turn["choice"].get("arguments", {}).get("text") ==
-                            "v2ReportsMissingV1LoginForm" and turn["receipt"]["status"] == "OK"), None)
-        if not test_search:
+                            and turn["receipt"].get("status") == "OK"), None)
+        source_file_id = source_file.get("id") if source_file else None
+        test_reads = [receipt for receipt in source_reads if any(
+            span.get("file") == source_file_id for span in receipt.get("sourceRanges", []))]
+        if not test_search and not test_reads:
             # The bounded prompt may omit the catalog. Search remains an
             # authorized discovery path; the subsequent read supplies the
             # pinned path and digest before any test edit is staged.
             return action("SEARCH_SOURCE", text="v2ReportsMissingV1LoginForm", offset=0)
         hits = (test_search or {}).get("receipt", {}).get("data", {}).get("hits", [])
-        if not hits:
-            hits = context.get("evidenceOverview", {}).get("sourceHits", [])
+        overview_hits = context.get("evidenceOverview", {}).get("sourceHits", [])
+        if not hits and (not source_file_id or any(hit.get("file") == source_file_id for hit in overview_hits)):
+            # When the catalog was compacted, a cited overview hit remains a
+            # valid discovery result. Do not substitute a different file's hit
+            # for a known affected test file.
+            hits = overview_hits
+        if (not test_reads and source_file_id and hits
+                and not any(hit.get("file") == source_file_id for hit in hits)):
+            if ((test_search or {}).get("choice", {}).get("arguments", {}).get("text")
+                    != "v2ReportsMissingV1LoginForm"):
+                return action("SEARCH_SOURCE", text="v2ReportsMissingV1LoginForm", offset=0)
+            search_id = (test_search or {}).get("receipt", {}).get("id", "")
+            if test_search and evidence_key(search_id) not in already_recalled:
+                return recall_action(search_id, "affected_test_search")
+            return unsupported("TEST_EXPECTATION_SEARCH_MISSING")
         if not hits and test_search:
             search_id = test_search["receipt"].get("id", "")
             if evidence_key(search_id) not in already_recalled:
@@ -514,24 +631,26 @@ class RepairFixture:
                                     == evidence_key(search_id)), None)
             hits = ((recalled_search or {}).get("receipt", {}).get("data", {})
                     .get("retrieved", {}).get("hits", []))
-        test_file_id = source_file.get("id") if source_file else next(
+        test_file_id = source_file_id or next(
+            (span.get("file") for receipt in test_reads for span in receipt.get("sourceRanges", [])), None) or next(
             (hit.get("file") for hit in hits if isinstance(hit.get("file"), str)), None)
         if not test_file_id:
             search_id = (test_search or {}).get("receipt", {}).get("id", "")
             if test_search and evidence_key(search_id) not in already_recalled:
                 return recall_action(search_id, "affected_test_search")
             return unsupported("TEST_EXPECTATION_SEARCH_MISSING")
-        test_reads = [receipt for receipt in source_reads if
-                      receipt.get("data", {}).get("file", {}).get("id") == test_file_id]
+        if not test_reads:
+            test_reads = [receipt for receipt in source_reads if any(
+                span.get("file") == test_file_id for span in receipt.get("sourceRanges", []))]
         test_edit_present = test_file_id in staged_files
         if not test_edit_present:
-            hit = next((item for item in hits if item.get("file") == test_file_id), None)
-            if not hit:
-                search_id = (test_search or {}).get("receipt", {}).get("id", "")
-                if test_search and evidence_key(search_id) not in already_recalled:
-                    return recall_action(search_id, "affected_test_search")
-                return unsupported("TEST_EXPECTATION_SEARCH_MISSING")
             if not test_reads:
+                hit = next((item for item in hits if item.get("file") == test_file_id), None)
+                if not hit:
+                    search_id = (test_search or {}).get("receipt", {}).get("id", "")
+                    if test_search and evidence_key(search_id) not in already_recalled:
+                        return recall_action(search_id, "affected_test_search")
+                    return unsupported("TEST_EXPECTATION_SEARCH_MISSING")
                 return action("READ_SOURCE", file=test_file_id, first=max(1, hit["first"] - 1), lineCount=10)
             test_read = test_reads[-1]
             lines = test_read.get("data", {}).get("lines", [])
@@ -540,6 +659,12 @@ class RepairFixture:
                        ("v2ReportsMissingV1LoginForm", 'setLayout("v2")', "assertFailure(",
                         "FailureReason.SELECTOR_MISMATCH", "#loginForm")):
                 return unsupported("TEST_EXPECTATION_CONTRACT_MISMATCH")
+            span = complete_source_span(test_read, lines)
+            if span is None:
+                test_evidence = test_read.get("id")
+                if test_evidence and evidence_key(test_evidence) not in already_recalled:
+                    return recall_action(test_evidence, "complete_affected_test_source")
+                return unsupported("COMPLETE_TEST_SOURCE_RANGE_UNAVAILABLE")
             revised = [
                 "    @Test",
                 "    void v2SupportsVerifiedReplacementLoginForm() throws Exception {",
@@ -550,7 +675,6 @@ class RepairFixture:
                 "        }",
                 "    }",
             ]
-            span = test_read["sourceRanges"][0]
             return action("EDIT_SOURCE", **span, evidence=test_read["id"], lines=revised)
         source_evidence = next((receipt for receipt in reversed(source_reads) if login_file and receipt.get("sourceRanges")
                                 and receipt["sourceRanges"][0].get("file") == login_file["id"]), None)

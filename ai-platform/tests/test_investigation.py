@@ -11,6 +11,8 @@ from repair_worker.investigation import (
     INSTRUCTIONS,
     InitialInvestigationDecision,
     InvestigationDecision,
+    Findings,
+    Abstention,
     INPUT_CAP,
     CONTEXT_HEADROOM,
     InvestigationApi,
@@ -21,6 +23,7 @@ from repair_worker.investigation import (
     prompt,
     repeated_successful_request,
     source_citations,
+    collected_context_items,
 )
 from repair_worker.context_budget import ContextItem, action_arguments, allocate_context
 from repair_worker.investigation import _shorten_source_excerpt
@@ -423,6 +426,11 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         run = completed("RUN_EVIDENCE")
         self.assertIs(EvidenceDecision, available_decision([run, completed("READ_SOURCE", "MISSING")]))
         self.assertIs(InvestigationDecision, available_decision([run, completed("READ_SOURCE")]))
+        packet = {"items": [{"kind": "RUNTIME", "status": "OK"},
+                            {"kind": "SOURCE", "status": "OK"}]}
+        self.assertIs(InvestigationDecision, available_decision([completed("INCIDENT")], packet))
+        self.assertIs(EvidenceDecision, available_decision([completed("INCIDENT")], {"items": [
+            {"kind": "SOURCE", "status": "OK"}, {"kind": "RUNTIME", "status": "UNAVAILABLE"}]}))
         action = {"tool": "SUBMIT_FINDINGS", "arguments": {
             "disposition": "ABSTAIN", "facts": [], "hypotheses": [], "unresolved": ["Which document committed?"],
             "plan": [{"change": "Synthetic change", "test": "Synthetic test",
@@ -668,6 +676,27 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
                             for item in source_citations(frame_source)))
         self.assertIn("SELECTOR_4", frame_source["excerpt"])
 
+    def test_collected_packet_cannot_evict_the_compact_action_history(self):
+        turns = [{"step": step, "action": {"tool": "OBSERVATIONS", "arguments": {}},
+                  "receipt": {"id": f"e{step}", "status": "OK", "data": {}}}
+                 for step in range(1, 11)]
+        packet = {"status": "PARTIAL", "items": [
+            {"id": f"c{index}", "kind": "SOURCE", "status": "OK", "sourceRevision": "a" * 40,
+             "manifestSha256": "b" * 64, "digest": "c" * 64, "file": f"f{index}",
+             "first": 1, "last": 20,
+             "data": {"file": {"id": f"f{index}", "path": f"bank/Source{index}.java",
+                                "editable": True}, "range": {"file": f"f{index}", "first": 1, "last": 20},
+                      "role": "ENTRY" if index == 0 else "REFERENCED_SOURCE",
+                      "lines": [f"final String DECL_{index} = '" + "x" * 800 + "';"]}}
+            for index in range(12)]}
+        context, _ = build_prompt(turns, last_step=10, decision_schema=InvestigationDecision,
+                                  collected_evidence=packet)
+        self.assertIsNotNone(context)
+        envelope = json.loads(context)
+        self.assertEqual(list(range(1, 11)), [item["step"] for item in envelope["untrustedToolHistory"]])
+        self.assertEqual("e10", envelope["untrustedToolHistory"][-1]["evidence"])
+        self.assertLessEqual(input_cap(INSTRUCTIONS, context, InvestigationDecision), INPUT_CAP)
+
     def test_overlapping_source_reads_merge_metadata_but_keep_per_receipt_citations(self):
         turns = []
         for step, first, last in ((1, 35, 54), (2, 48, 67), (3, 68, 87)):
@@ -777,9 +806,46 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         historical_envelope = json.loads(with_historical)
         self.assertEqual(envelope["evidenceOverview"]["runSignals"],
                          historical_envelope["evidenceOverview"]["runSignals"])
-        self.assertEqual(envelope["evidenceOverview"]["sourceExcerpts"],
-                         historical_envelope["evidenceOverview"]["sourceExcerpts"])
+        self.assertTrue(any(item["file"] == "f0" and "SOURCE_0_101" in item.get("excerpt", "")
+                            for item in historical_envelope["evidenceOverview"]["sourceExcerpts"]))
         self.assertLessEqual(len(json.dumps(historical_envelope.get("untrustedHistoricalRepairs", []))), 3200)
+
+    def test_collected_failure_reference_precedes_sibling_source_ranges(self):
+        packet = {"items": [{
+            "id": f"c{index}", "kind": "SOURCE", "status": "OK",
+            "sourceRevision": "revision", "manifestSha256": "a" * 64,
+            "digest": f"{index:x}" * 64, "file": f"f{index}",
+            "first": 10, "last": 14,
+            "data": {"file": {"id": f"f{index}", "path": f"src/C{index}.java",
+                               "sdk": False, "editable": True},
+                     "range": {"file": f"f{index}", "first": 10, "last": 14},
+                     "role": role, "lines": [f"line {line}" for line in range(10, 15)]},
+        } for index, role in enumerate(("ENTRY", "REFERENCED_DECLARATION", "FAILURE_REFERENCE",
+                                        "REFERENCED_SOURCE"))]}
+        packet["items"].append({"id": "c9", "kind": "SNAPSHOT", "status": "OK",
+                                "sourceRevision": "revision", "manifestSha256": "a" * 64,
+                                "digest": "e" * 64,
+                                "data": {"selectorTokens": [{"token": "form-id",
+                                    "provenance": "TRUSTED_LITERAL"}],
+                                         "sanitizedHtml": "<form id=\"form-id\">"}})
+        items = collected_context_items(packet)
+        order = [(item.variants[0].get("kind"), item.variants[0].get("role")) for item in items]
+        self.assertEqual([("SOURCE", "ENTRY"), ("SOURCE", "FAILURE_REFERENCE"),
+                          ("SNAPSHOT", None), ("SOURCE", "REFERENCED_DECLARATION"),
+                          ("SOURCE", "REFERENCED_SOURCE")], order)
+
+        # Repeated history pushes the allocator toward its cap. The failure
+        # call-site remains ahead of noncritical sibling source ranges.
+        turns = [{"step": index, "action": {"tool": "READ_SOURCE", "arguments": {"file": "f3"}},
+                  "receipt": {"id": f"e{index}", "status": "OK",
+                              "data": {"lines": ["redundant receipt " + "x" * 2000]}}}
+                 for index in range(1, 11)]
+        content, report = build_prompt(turns, last_step=10, collected_evidence=packet)
+        self.assertIsNotNone(content)
+        self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
+        visible = json.loads(content)["evidenceOverview"]["collectedEvidence"]
+        visible_roles = [item["role"] for item in visible if "role" in item]
+        self.assertIn("FAILURE_REFERENCE", visible_roles)
 
     def test_source_excerpt_never_cites_a_line_clipped_mid_line(self):
         item = {"evidence": "e1", "file": "f1", "digest": "d" * 64, "first": 42, "last": 42,
@@ -949,3 +1015,61 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0, signals["events"][-1]["count"])
         self.assertEqual([{"site": "SCRIPT_ENTRY", "line": 4}], signals["failureFrames"])
         self.assertEqual("f0", overview["sourceFiles"][0][0])
+
+    def test_collected_packet_keeps_source_provenance_html_and_runtime_inside_context_budget(self):
+        packet = {"status": "READY", "sourceRevision": "a" * 40, "manifestSha256": "b" * 64,
+                  "digest": "c" * 64, "items": [
+            {"id": "c1", "kind": "RUNTIME", "status": "OK", "sourceRevision": "a" * 40,
+             "manifestSha256": "b" * 64, "data": {"events": [{"kind": "MATCH_COUNT", "count": 0}],
+                                                        "frames": [{"site": "SCRIPT_ENTRY", "line": 25}]}},
+            {"id": "c2", "kind": "SOURCE", "status": "OK", "sourceRevision": "a" * 40,
+             "manifestSha256": "b" * 64, "digest": "d" * 64, "file": "f12", "first": 38, "last": 40,
+             "data": {"file": {"id": "f12", "path": "bank-scripts/example/src/main/java/Selectors.java",
+                                "digest": "d" * 64, "editable": False},
+                      "role": "ENTRY",
+                      "range": {"file": "f12", "first": 38, "last": 40},
+                      "lines": ["static final String FIELD = \"#trusted\";", "// untrusted comment", "return FIELD;"]}},
+            {"id": "c3", "kind": "SNAPSHOT", "status": "OK", "sourceRevision": "a" * 40,
+             "manifestSha256": "b" * 64, "digest": "e" * 64,
+             "data": {"observation": 2, "contentSha256": "e" * 64, "sanitizedHtml": "<form id=\"safe\">",
+                      "selectorTokens": [{"token": "safe", "provenance": "SANITIZED_ALIAS"},
+                                         {"token": "login-form", "provenance": "TRUSTED_LITERAL"}]}}
+        ]}
+        context, report = build_prompt([], 0, InitialInvestigationDecision,
+                                       historical=[{"id": "h-1", "repair": "old advisory" * 30}],
+                                       collected_evidence=packet)
+        self.assertIsNotNone(context)
+        self.assertLessEqual(input_cap(INSTRUCTIONS, context, InitialInvestigationDecision),
+                             INPUT_CAP - CONTEXT_HEADROOM)
+        envelope = json.loads(context)
+        items = envelope["evidenceOverview"]["collectedEvidence"]
+        provenance = envelope["evidenceOverview"]["collectedEvidenceProvenance"]
+        self.assertEqual({"status": "READY", "sourceRevision": "a" * 40,
+                          "manifestSha256": "b" * 64, "digest": "c" * 64,
+                          "sourceFiles": {"f12": {"id": "f12", "path": "bank-scripts/example/src/main/java/Selectors.java",
+                                                    "digest": "d" * 64, "editable": False}}}, provenance)
+        self.assertEqual(["c1", "c2", "c3"], [item["evidence"] for item in items])
+        self.assertEqual({"file": "f12", "first": 38, "last": 40},
+                         {key: items[1][key] for key in ("file", "first", "last")})
+        self.assertEqual("ENTRY", items[1]["role"])
+        self.assertEqual("d" * 64, provenance["sourceFiles"][items[1]["file"]]["digest"])
+        self.assertNotIn("sourceRevision", items[1])
+        self.assertNotIn("manifestSha256", items[1])
+        self.assertEqual(3, len(items[1]["lines"]))
+        self.assertEqual(["SANITIZED_ALIAS", "TRUSTED_LITERAL"],
+                         [token["provenance"] for token in items[2]["selectorTokens"]])
+        self.assertNotIn("sanitizedHtml", items[2], "Structured selector evidence must not duplicate HTML bytes")
+        self.assertNotIn("h-1", json.dumps(items))
+
+    def test_resolve_source_action_and_collected_citations_validate(self):
+        action, error = parse_decision(json.dumps({"action": {"tool": "RESOLVE_SOURCE",
+            "arguments": {"symbol": "Selectors.LOGIN", "fromFile": "f12"}}}), InvestigationDecision)
+        self.assertIsNone(error)
+        self.assertEqual("RESOLVE_SOURCE", action["tool"])
+        invalid, error = parse_decision(json.dumps({"action": {"tool": "RESOLVE_SOURCE",
+            "arguments": {"symbol": "../secret", "fromFile": "f12"}}}), InvestigationDecision)
+        self.assertIsNone(invalid)
+        self.assertEqual("OUTPUT_SCHEMA_INVALID", error)
+        finding = Abstention.model_validate({"disposition": "ABSTAIN", "facts": [{"statement": "Observed", "evidence": ["c1"]}],
+            "hypotheses": [], "unresolved": ["Need more evidence"], "plan": []})
+        self.assertEqual("c1", finding.facts[0].evidence[0])

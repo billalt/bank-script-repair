@@ -120,6 +120,10 @@ class ArtifactTest(unittest.TestCase):
 
 
 class LifecycleTest(unittest.TestCase):
+    def test_snapshot_policy_trusts_only_reviewed_synthetic_v2_login_selector_literals(self):
+        self.assertTrue({"loginForm", "sign-in-form", "sign-in-username", "sign-in-password", "submit-login"}
+                        .issubset(set(dev.SELECTORS.split(","))))
+
     def test_embedding_directory_is_the_prepared_model_directory(self):
         with tempfile.TemporaryDirectory() as temp:
             model = Path(temp) / "pinned-revision"

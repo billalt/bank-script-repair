@@ -213,13 +213,79 @@ def lookup_baseline(stack):
 
 
 class Meter:
-    def __init__(self, provider, report, live):
+    def __init__(self, provider, report, live, repair=False, require_collector=False):
         self.provider, self.report, self.live = provider, report, live
+        self.repair = repair
+        self.require_collector = require_collector
         self.report.update(modelCalls=0, paidCalls=0, usageUsd="0" if not live else None,
                            usageFullyReported=True, usageIsEstimate=live)
 
     async def complete(self, model, instructions, data, schema, output_cap):
         self.report["modelCalls"] += 1
+        try:
+            from repair_worker.provider import input_cap
+            self.report.setdefault("inputUnitsByTurn", []).append({
+                "turn": self.report["modelCalls"],
+                "units": input_cap(instructions, data, schema),
+                "serializedInputBytes": len(data.encode("ascii")),
+            })
+        except (AttributeError, TypeError, ValueError):
+            self.report.setdefault("inputUnitsByTurn", []).append({
+                "turn": self.report["modelCalls"], "units": None,
+                "serializedInputBytes": len(data.encode("ascii")),
+            })
+        if not self.repair and self.require_collector:
+            envelope = json.loads(data)
+            packet = envelope.get("evidenceOverview", {}).get("collectedEvidence", [])
+            sources = [item for item in packet if item.get("kind") == "SOURCE" and item.get("status") == "OK"]
+            runtime = next((item.get("runtime", {}) for item in packet if item.get("kind") == "RUNTIME"
+                            and item.get("status") == "OK"), {})
+            frame_lines = {frame.get("line") for frame in runtime.get("frames", [])
+                           if frame.get("site") == "SCRIPT_ENTRY" and type(frame.get("line")) is int}
+            entry_sources = [item for item in sources if item.get("role") == "ENTRY"
+                             and any(item.get("first", 0) <= line <= item.get("last", -1) for line in frame_lines)]
+            selector_sources = [item["evidence"] for item in sources
+                                if any("LOGIN_FORM" in line for line in item.get("lines", []))]
+            source_file_index = envelope.get("evidenceOverview", {}).get(
+                "collectedEvidenceProvenance", {}).get("sourceFiles", {})
+            source_ranges = [{"path": source_file_index.get(item.get("file"), {}).get("path"),
+                              "first": item.get("first"), "last": item.get("last"),
+                              "role": item.get("role"), "lineCount": len(item.get("lines", []))}
+                             for item in sources]
+            trusted_selector_evidence = [item["evidence"] for item in packet
+                                         if item.get("kind") == "SNAPSHOT" and any(
+                                             token.get("provenance") == "TRUSTED_LITERAL"
+                                             for token in item.get("selectorTokens", []))]
+            selector_provenance = [{"evidence": item.get("evidence"), "status": item.get("status"),
+                                    "provenance": sorted({token.get("provenance", "UNKNOWN")
+                                                          for token in item.get("selectorTokens", [])
+                                                          if isinstance(token, dict)})}
+                                   for item in packet if item.get("kind") in {"SNAPSHOT", "BASELINE"}]
+            self.report.setdefault("collectorSelectorProvenanceByTurn", []).append({
+                "turn": self.report["modelCalls"], "items": selector_provenance})
+            if self.report["modelCalls"] == 1:
+                provenance = envelope.get("evidenceOverview", {}).get("collectedEvidenceProvenance", {})
+                require(packet and sources and provenance.get("sourceRevision")
+                        and provenance.get("manifestSha256") and provenance.get("digest"),
+                        "The deterministic collector packet was not visible to the first investigation dispatch")
+                require(runtime and frame_lines and entry_sources,
+                        "The collector context omitted the pinned Java source range covering the runtime entry frame")
+            self.report.setdefault("collectorVisibilityByTurn", []).append({
+                "turn": self.report["modelCalls"], "items": len(packet),
+                "sourceEvidenceIds": [item.get("evidence") for item in sources],
+                "selectorSourceEvidence": selector_sources})
+            self.report["collectorContext"] = {"items": len(packet), "sourceItems": len(sources),
+                                               "sourceEvidenceIds": [item["evidence"] for item in sources],
+                                               "sourceRanges": source_ranges,
+                                               "selectorSourceEvidence": selector_sources,
+                                               "trustedSelectorEvidence": trusted_selector_evidence,
+                                               "trustedSelectorTokens": [token.get("token") for item in packet
+                                                   if item.get("kind") == "SNAPSHOT" for token in item.get("selectorTokens", [])
+                                                   if token.get("provenance") == "TRUSTED_LITERAL"],
+                                               "entryFrameEvidence": entry_sources[0]["evidence"],
+                                               "entryFrameLines": sorted(frame_lines)}
+            require(selector_sources and trusted_selector_evidence,
+                    "The collector context omitted source defining a selector supported by trusted snapshot literals")
         if self.live:
             self.report["paidCalls"] += 1
         if "untrustedHistoricalRepairs" in data:
@@ -237,6 +303,32 @@ class Meter:
             if self.live:
                 self.report["usageFullyReported"] = False
             raise
+        if not self.live:
+            try:
+                context_value = json.loads(data)
+                history = context_value.get("untrustedToolHistory", [])
+                history_key = "untrustedEvidence" if self.repair else "untrustedToolHistory"
+                history = context_value.get(history_key, history)
+                self.report.setdefault("offlineModelContext", []).append([
+                    {"tool": item.get("tool"), "status": item.get("status")}
+                    for item in history if isinstance(item, dict)])
+                decision = json.loads(reply.text).get("action", {})
+                tool = decision.get("tool") if isinstance(decision, dict) else None
+                if isinstance(tool, str):
+                    arguments = decision.get("arguments", {}) if isinstance(decision, dict) else {}
+                    safe_fields = ("file", "first", "last", "lineCount", "evidence", "symbol", "fromFile", "id", "offset")
+                    field_name = "offlineCodingDecisions" if self.repair else "offlineInvestigationDecisions"
+                    self.report.setdefault(field_name, []).append({
+                        "tool": tool[:48], "arguments": {key: arguments[key] for key in safe_fields
+                                                           if isinstance(arguments, dict) and key in arguments}})
+                if not self.repair:
+                    self.report.setdefault("offlineInvestigationContext", []).append([
+                        {"tool": item.get("tool"), "status": item.get("status")}
+                        for item in history if isinstance(item, dict)])
+                if getattr(reply, "diagnostic", None):
+                    self.report.setdefault("offlineDiagnostics", []).append(str(reply.diagnostic)[:64])
+            except (TypeError, ValueError):
+                pass
         if self.live:
             if reply.input_tokens is None or reply.output_tokens is None:
                 self.report["usageFullyReported"] = False
@@ -276,7 +368,8 @@ async def agent(stack, repair, job, details, live, embedding=None):
     api = InvestigationApi(stack.url("incident"), stack.workflow["INCIDENT_INVESTIGATION_WORKER_TOKEN"],
                            repair=repair)
     try:
-        result = await asyncio.wait_for(investigate_once(api, Meter(provider, details, live), repair=repair,
+        result = await asyncio.wait_for(investigate_once(api, Meter(provider, details, live, repair,
+                                                                      require_collector=not repair), repair=repair,
                                                          embedding=embedding), 530)
         require(result is not None and result["claim"]["job"] == job, "The worker did not claim the expected demo job")
         if result.get("knowledgeDiagnostic"):
@@ -301,6 +394,14 @@ def agent_stage(stack, repair, job, details, live, embedding=None):
         reserved, tools, diagnostics = stack.db(query).split("|")
         details.update(reservedMicrodollars=int(reserved), tools=tools.split(",") if tools else [],
                        diagnostics=diagnostics.split(",") if diagnostics else [])
+        if not repair:
+            packet = stack.db("SELECT packet->>'status',packet->>'digest',packet_sha256,"
+                              "jsonb_array_length(packet->'items') FROM investigation_collected_evidence "
+                              f"WHERE job_id='{uuid.UUID(job)}'")
+            status, digest, stored_digest, count = packet.split("|")
+            require(status in {"READY", "PARTIAL"} and digest == stored_digest and int(count) > 0,
+                    "The durable investigation evidence packet is missing or failed its digest check")
+            details["collectedEvidencePersistence"] = {"status": status, "items": int(count), "digestVerified": True}
 
 
 def validation_images(stack):

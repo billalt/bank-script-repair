@@ -214,8 +214,9 @@ class InvestigationQueue {
         var last = last(id);
         int lastStep = last == null ? 0 : last.step();
         var repair = job.parent() == null ? null : new RepairContext(job.parent(), findings(job.parent()), parentHistory(job));
+        var collected = collectedEvidence(id, job.pin());
         return new RepairClaim(new Claim(VERSION, id, new Lease(key, fence), job.model(), lastStep,
-                history(id), correction(id, lastStep)), repair);
+                history(id), correction(id, lastStep), collected), repair);
     }
 
     @Transactional
@@ -339,8 +340,9 @@ class InvestigationQueue {
             if (action.tool() == Tool.SUBMIT_FINDINGS) {
                 var findings = action.args(Findings.class);
                 var history = history(job.id());
-                validateFindings(findings, history);
-                InvestigationReview.requireReviewed(job.pin().classification(), findings.disposition(), history, step);
+                var collected = collectedEvidence(job.id(), job.pin());
+                validateFindings(findings, history, collected);
+                InvestigationReview.requireReviewed(job.pin().classification(), findings.disposition(), history, step, collected);
             }
             if (action.tool() == Tool.REQUEST_EVIDENCE)
                 require(history(job.id()).stream().filter(t -> t.action().tool() == Tool.REQUEST_EVIDENCE).count() < 2);
@@ -564,6 +566,28 @@ class InvestigationQueue {
                 SELECT ticket,step,action::text,receipt::text FROM investigation_turn WHERE job_id=:id AND action IS NOT NULL ORDER BY step
                 """).param("id", id).query((r,n) -> new Turn(r.getObject(1, UUID.class), r.getInt(2),
                         decode(r.getString(3), Action.class), decode(r.getString(4), Receipt.class))).list();
+    }
+
+    private InvestigationEvidence.Packet collectedEvidence(UUID id, Pin pin) {
+        var stored = jdbc.sql("SELECT packet::text,packet_sha256 FROM investigation_collected_evidence WHERE job_id=:id")
+                .param("id", id).query((row, index) -> new String[]{row.getString(1), row.getString(2)}).optional();
+        if (stored.isPresent()) {
+            var value = stored.orElseThrow();
+            var packet = decode(value[0], InvestigationEvidence.Packet.class);
+            if (!packet.sourceRevision().equals(pin.source().commit())
+                    || !packet.manifestSha256().equals(pin.source().manifestSha256())
+                    || !packet.digest().equals(value[1])
+                    || !packet.digest().equals(InvestigationEvidence.packetDigest(packet))) throw RepairQueue.conflict();
+            return packet;
+        }
+        var packet = evidence.collect(pin);
+        String encoded = FailureEvent.JSON.writeValueAsString(packet);
+        if (encoded.getBytes(StandardCharsets.UTF_8).length > 12_000)
+            throw new IllegalStateException("Evidence packet exceeds durable bound");
+        jdbc.sql("INSERT INTO investigation_collected_evidence(job_id,packet,packet_sha256) "
+                        + "VALUES (:id,CAST(:packet AS jsonb),:digest)")
+                .param("id", id).param("packet", encoded).param("digest", packet.digest()).update();
+        return packet;
     }
 
     private Send last(UUID id) {

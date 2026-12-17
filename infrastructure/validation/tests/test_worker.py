@@ -82,6 +82,11 @@ class WorkerTest(unittest.TestCase):
         self.assertIn('REPLACEMENT_FORM = "sign-in-form"', layout)
         self.assertIn('<form id="sign-in-form"', template)
         self.assertIn(", #sign-in-form", LOGIN_EDIT[1])
+        self.assertIn('V1Selectors.LOGIN_BUTTON + ", #submit-login"', LOGIN_EDIT[1])
+        self.assertIn('V1Selectors.USERNAME + ", #sign-in-username"', LOGIN_EDIT[1])
+        self.assertIn('V1Selectors.PASSWORD + ", #sign-in-password"', LOGIN_EDIT[1])
+        self.assertNotIn(".nth(", LOGIN_EDIT[1])
+        self.assertNotIn('form.locator("button")', LOGIN_EDIT[1])
 
     def test_nonroot_validation_image_makes_private_context_code_readable(self):
         dockerfile = (ROOT / "infrastructure/validation/MockBank.Dockerfile").read_text()

@@ -4,6 +4,13 @@ import unittest
 
 from demo_models import InvestigationFixture, RepairFixture, restore_compacted_history
 
+TRUSTED_V2_IDS = [
+    {"token": "signin", "tag": "form", "attribute": "id", "provenance": "TRUSTED_LITERAL"},
+    {"token": "sign-in-username", "tag": "input", "attribute": "id", "provenance": "TRUSTED_LITERAL"},
+    {"token": "sign-in-password", "tag": "input", "attribute": "id", "provenance": "TRUSTED_LITERAL"},
+    {"token": "submit-login", "tag": "button", "attribute": "id", "provenance": "TRUSTED_LITERAL"},
+]
+
 
 class DemoModelsTest(unittest.TestCase):
     def test_coding_fixture_recalls_snapshot_when_selector_provenance_was_compacted(self):
@@ -27,16 +34,18 @@ class DemoModelsTest(unittest.TestCase):
                 {"step": 1, "choice": {"tool": "SNAPSHOT", "arguments": {"id": "anchor"}},
                  "receipt": {"id": "r-e2", "status": "OK", "data": {"selectorTokens": []}}},
                 {"step": 2, "choice": {"tool": "READ_SOURCE", "arguments": {"file": "f-login", "first": 20}},
-                 "receipt": {"id": "r-e3", "status": "OK", "sourceRanges": [{"file": "f-login", "first": 20, "last": 20}],
-                             "data": {"lines": ["Locator form = page.locator(V1Selectors.LOGIN_FORM); V1Selectors.LOGIN_BUTTON V1Selectors.USERNAME V1Selectors.PASSWORD"]}}},
+                 "receipt": {"id": "r-e3", "status": "OK", "sourceRanges": [{"file": "f-login", "first": 20, "last": 23}],
+                             "data": {"lines": [
+                                 "Locator form = reader.read(page.locator(V1Selectors.LOGIN_FORM), V1Selectors.LOGIN_FORM, Function.identity());",
+                                 "Locator submit = reader.read(form.locator(V1Selectors.LOGIN_BUTTON), V1Selectors.LOGIN_BUTTON, Function.identity());",
+                                 "reader.fill(form.locator(V1Selectors.USERNAME), V1Selectors.USERNAME, config.username());",
+                                 "reader.fill(form.locator(V1Selectors.PASSWORD), V1Selectors.PASSWORD, config.password());"]}}},
             ],
             "evidenceOverview": {
                 "snapshots": [{"evidence": "e1", "observation": "LOGIN_FORM", "alsoReturnedBy": ["r-e2"]}],
                 "trustedSelectorTokens": [],
                 "recalledEvidence": [{"evidence": "e1", "tool": "SNAPSHOT", "status": "OK",
-                                      "data": {"selectorTokens": [{"token": "signin", "tag": "form",
-                                                                      "attribute": "id",
-                                                                      "provenance": "TRUSTED_LITERAL"}]}}],
+                                      "data": {"selectorTokens": TRUSTED_V2_IDS}}],
                 "sourceFiles": [{"id": "f-login", "path": "bank/MockBankV1Login.java"}],
             },
             "stagedEdits": [],
@@ -76,8 +85,7 @@ class DemoModelsTest(unittest.TestCase):
         context = {
             "untrustedEvidence": [
                 {"step": 1, "choice": {"tool": "SNAPSHOT", "arguments": {"id": "anchor"}},
-                 "receipt": {"id": "r-e1", "status": "OK", "data": {"selectorTokens": [
-                     {"token": "signin", "tag": "form", "attribute": "id", "provenance": "TRUSTED_LITERAL"}]}}},
+                 "receipt": {"id": "r-e1", "status": "OK", "data": {"selectorTokens": TRUSTED_V2_IDS}}},
                 {"step": 2, "choice": {"tool": "READ_SOURCE", "arguments": {"file": "f-login", "first": 20}},
                  "receipt": {"id": "r-e2", "status": "OK", "sourceRanges": [{"file": "f-login", "first": 20, "last": 20}],
                              "data": {"file": {}, "lines": ["Locator form = page.locator(V1Selectors.LOGIN_FORM); V1Selectors.LOGIN_BUTTON V1Selectors.USERNAME V1Selectors.PASSWORD"]}}},
@@ -88,8 +96,7 @@ class DemoModelsTest(unittest.TestCase):
             ],
             "evidenceOverview": {
                 "snapshots": [{"evidence": "e1", "alsoReturnedBy": ["r-e1"]}],
-                "trustedSelectorTokens": [{"evidence": "e1", "token": "signin", "tag": "form",
-                                           "attribute": "id", "provenance": "TRUSTED_LITERAL"}],
+                "trustedSelectorTokens": [{"evidence": "e1", **item} for item in TRUSTED_V2_IDS],
                 "sourceFiles": [],
                 "sourceHits": [{"file": "f-test", "first": 27, "last": 27}],
             },
@@ -105,8 +112,7 @@ class DemoModelsTest(unittest.TestCase):
         context = {
             "untrustedEvidence": [
                 {"step": 1, "choice": {"tool": "SNAPSHOT", "arguments": {"id": "anchor"}},
-                 "receipt": {"id": "r-e1", "status": "OK", "data": {"selectorTokens": [
-                     {"token": "signin", "tag": "form", "attribute": "id", "provenance": "TRUSTED_LITERAL"}]}}},
+                 "receipt": {"id": "r-e1", "status": "OK", "data": {"selectorTokens": TRUSTED_V2_IDS}}},
                 {"step": 2, "choice": {"tool": "READ_SOURCE", "arguments": {"file": "f-login", "first": 20}},
                  "receipt": {"id": "r-e2", "status": "OK", "sourceRanges": [{"file": "f-login", "first": 20, "last": 20}],
                              "data": {"file": {}, "lines": ["Locator form = page.locator(V1Selectors.LOGIN_FORM); V1Selectors.LOGIN_BUTTON V1Selectors.USERNAME V1Selectors.PASSWORD"]}}},

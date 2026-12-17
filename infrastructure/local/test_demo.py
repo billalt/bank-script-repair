@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import demo
-from demo_models import InvestigationFixture, RepairFixture
+from demo_models import InvestigationFixture, LOGIN_LOOKUP, RepairFixture
 from repair_worker.provider import Reply
 from repair_worker.investigation import EvidenceDecision, InvestigationDecision, evidence_overview, parse_decision
 from repair_worker.java_repair import RepairDecision
@@ -22,9 +22,44 @@ LOGIN_BLOCK = [
     '            reader.fill(form.locator(V1Selectors.USERNAME), V1Selectors.USERNAME, config.username());',
     '            reader.fill(form.locator(V1Selectors.PASSWORD), V1Selectors.PASSWORD, config.password());',
 ]
+TRUSTED_V2_LOGIN_TOKENS = [
+    {"tag": "form", "attribute": "id", "token": "sign-in-form", "provenance": "TRUSTED_LITERAL"},
+    {"tag": "input", "attribute": "id", "token": "sign-in-username", "provenance": "TRUSTED_LITERAL"},
+    {"tag": "input", "attribute": "id", "token": "sign-in-password", "provenance": "TRUSTED_LITERAL"},
+    {"tag": "button", "attribute": "id", "token": "submit-login", "provenance": "TRUSTED_LITERAL"},
+]
 
 
 class DemoTest(unittest.TestCase):
+    def test_investigation_fixture_uses_precollected_runtime_source_and_snapshot(self):
+        context = {
+            "evidenceOverview": {"sourceFiles": [], "runSignals": [],
+                "collectedEvidenceProvenance": {"sourceFiles": {"f0": {
+                    "id": "f0", "path": "bank/Entry.java", "digest": "d" * 64, "editable": True}}},
+                "collectedEvidence": [
+                {"kind": "RUNTIME", "status": "OK", "evidence": "c1",
+                 "runtime": {"frames": [{"site": "SCRIPT_ENTRY", "line": 25}]}},
+                {"kind": "SOURCE", "status": "OK", "evidence": "c2", "role": "ENTRY",
+                 "file": "f0", "first": 25, "last": 25,
+                 "lines": [LOGIN_LOOKUP]},
+                {"kind": "SNAPSHOT", "status": "OK", "evidence": "c3",
+                 "selectorTokens": [{"tag": "form", "attribute": "id", "token": "sign-in",
+                                     "provenance": "TRUSTED_LITERAL"}],
+                 "sanitizedHtml": '<form id="sign-in">'},
+            ]},
+            "untrustedToolHistory": [
+                {"step": 1, "choice": {"tool": "INCIDENT", "arguments": {}},
+                 "receipt": {"id": "e1", "status": "OK", "data": {}}},
+                {"step": 2, "choice": {"tool": "RUN_EVIDENCE", "arguments": {"offset": 0}},
+                 "receipt": {"id": "e2", "status": "OK", "data": {}}},
+            ],
+        }
+        reply = asyncio.run(InvestigationFixture().complete("fake", "", json.dumps(context), None, 1400))
+        self.assertEqual("SUCCESS", reply.outcome)
+        decision = json.loads(reply.text)["action"]
+        self.assertEqual("SUBMIT_FINDINGS", decision["tool"])
+        self.assertEqual(["c3", "c2"], decision["arguments"]["facts"][0]["evidence"])
+
     def test_historical_meter_uses_current_evidence_without_duplicate_citation_index(self):
         class Provider:
             async def complete(self, *args):
@@ -52,8 +87,7 @@ class DemoTest(unittest.TestCase):
         source = {"id": "f0", "path": "bank/MockBankV1Login.java", "sdk": False}
         test = {"id": "f1", "path": "bank/MockBankV1LoginIT.java", "sdk": False}
         snapshot = {"id": "r-e1", "status": "OK", "data": {"sanitizedHtml": '<form method="post" id="sign-in-form"></form>',
-            "selectorTokens": [{"tag": "form", "attribute": "id", "token": "sign-in-form",
-                                "provenance": "TRUSTED_LITERAL"}]}}
+            "selectorTokens": TRUSTED_V2_LOGIN_TOKENS}}
         source_read = {"id": "r-e2", "status": "OK", "sourceRanges": [{"file": "f0", "first": 73, "last": 73}],
                        "data": {"excerpt": "OMITTED_FOR_CONTEXT_LIMIT"}}
         history = [
@@ -62,9 +96,9 @@ class DemoTest(unittest.TestCase):
         ]
         context = {"untrustedEvidence": history, "stagedEdits": [],
                    "evidenceOverview": {"sourceFiles": [source, test],
-                       "trustedSelectorTokens": [{"evidence": "r-e1", "token": "sign-in-form", "tag": "form",
-                                                   "attribute": "id", "provenance": "TRUSTED_LITERAL"}]}}
-        allowed = {"SNAPSHOT", "EDIT_SOURCE", "SEARCH_SOURCE", "READ_SOURCE", "SUBMIT_PATCH"}
+                       "trustedSelectorTokens": [{"evidence": "r-e1", **item}
+                                                   for item in TRUSTED_V2_LOGIN_TOKENS]}}
+        allowed = {"SNAPSHOT", "EDIT_SOURCE", "SEARCH_SOURCE", "READ_SOURCE", "RECALL_EVIDENCE", "SUBMIT_PATCH"}
         def decision():
             reply = asyncio.run(RepairFixture().complete("fake", "", json.dumps(context), RepairDecision, 1400))
             self.assertEqual("SUCCESS", reply.outcome, reply.diagnostic)
@@ -72,29 +106,39 @@ class DemoTest(unittest.TestCase):
             self.assertIsNone(error)
             return value
 
+        search_source = decision()
+        self.assertEqual("SEARCH_SOURCE", search_source["tool"])
+        self.assertEqual(LOGIN_LOOKUP, search_source["arguments"]["text"])
+        history.append({"step": 3, "choice": {"tool": "SEARCH_SOURCE", "arguments": search_source["arguments"]},
+                        "receipt": {"id": "r-e3", "status": "OK", "data": {"hits": [
+                            {"file": "f0", "first": 73, "last": 73}]}}})
         reread = decision()
         self.assertEqual("READ_SOURCE", reread["tool"])
-        self.assertEqual({"file": "f0", "first": 73, "last": 81}, reread["arguments"])
-        history.append({"step": 3, "choice": {"tool": "READ_SOURCE", "arguments": reread["arguments"]},
-                        "receipt": {"id": "r-e3", "status": "OK", "sourceRanges": [
-                            {"file": "f0", "first": 73, "last": 81}],
-                            "data": {"lines": LOGIN_BLOCK}}})
+        self.assertEqual({"file": "f0", "first": 67, "last": 86}, reread["arguments"])
+        source_lines = ["// pinned source context"] * 6 + LOGIN_BLOCK
+        history.append({"step": 4, "choice": {"tool": "READ_SOURCE", "arguments": reread["arguments"]},
+                        "receipt": {"id": "r-e4", "status": "OK", "sourceRanges": [
+                            {"file": "f0", "first": 67, "last": 81}],
+                            "data": {"lines": source_lines}}})
         first = decision()
         self.assertEqual("EDIT_SOURCE", first["tool"])
-        self.assertEqual(("f0", 73, 73), (first["arguments"]["file"], first["arguments"]["first"],
+        self.assertEqual(("f0", 67, 81), (first["arguments"]["file"], first["arguments"]["first"],
                                            first["arguments"]["last"]))
         edited = "\n".join(first["arguments"]["lines"])
-        self.assertEqual(1, len(first["arguments"]["lines"]))
+        self.assertEqual(len(source_lines), len(first["arguments"]["lines"]))
         self.assertIn('page.locator(V1Selectors.LOGIN_FORM + ", #sign-in-form")', edited)
+        self.assertIn('form.locator(V1Selectors.LOGIN_BUTTON + ", #submit-login")', edited)
+        self.assertIn('form.locator(V1Selectors.USERNAME + ", #sign-in-username")', edited)
+        self.assertIn('form.locator(V1Selectors.PASSWORD + ", #sign-in-password")', edited)
         self.assertNotIn("ngwi-alias-", edited)
         context["stagedEdits"] = [first["arguments"]]
-        history.append({"step": 4, "choice": {"tool": "EDIT_SOURCE", "arguments": first["arguments"]},
-                        "receipt": {"id": "r-e4", "status": "OK", "data": {}}})
+        history.append({"step": 5, "choice": {"tool": "EDIT_SOURCE", "arguments": first["arguments"]},
+                        "receipt": {"id": "r-e5", "status": "OK", "data": {}}})
         context["stagedEdits"] = []  # Simulate a compacted prompt; successful tool history remains durable.
         search = decision()
         self.assertEqual("SEARCH_SOURCE", search["tool"])
-        history.append({"step": 5, "choice": {"tool": "SEARCH_SOURCE", "arguments": search["arguments"]},
-                        "receipt": {"id": "r-e5", "status": "OK", "data": {"hits": [
+        history.append({"step": 6, "choice": {"tool": "SEARCH_SOURCE", "arguments": search["arguments"]},
+                        "receipt": {"id": "r-e6", "status": "OK", "data": {"hits": [
                             {"file": "f1", "first": 93, "last": 93}]}}})
         read = decision()
         self.assertEqual("READ_SOURCE", read["tool"])
@@ -104,34 +148,52 @@ class DemoTest(unittest.TestCase):
             "                () -> login.login(config(DEMO_PASSWORD)));", "",
             '        assertFailure(failure, FailureReason.SELECTOR_MISMATCH, "#loginForm");', "    }",
         ]
-        history.append({"step": 6, "choice": {"tool": "READ_SOURCE", "arguments": read["arguments"]},
-                        "receipt": {"id": "r-e6", "status": "OK", "sourceRanges": [
+        history.append({"step": 7, "choice": {"tool": "READ_SOURCE", "arguments": read["arguments"]},
+                        "receipt": {"id": "r-e7", "status": "OK", "sourceRanges": [
                             {"file": "f1", "first": 93, "last": 100}],
                             "data": {"file": test, "lines": test_lines}}})
         updated = decision()
         self.assertEqual("EDIT_SOURCE", updated["tool"])
+        self.assertEqual((93, 100), (updated["arguments"]["first"], updated["arguments"]["last"]))
         self.assertIn("v2SupportsVerifiedReplacementLoginForm", "\n".join(updated["arguments"]["lines"]))
         self.assertIn("assertEquals", "\n".join(updated["arguments"]["lines"]))
+        # Compaction may express one complete receipt as adjacent one-line
+        # citations. Merge only when every source line is visible and contiguous.
+        history[-1]["receipt"]["sourceRanges"] = [
+            {"file": "f1", "first": line, "last": line} for line in range(93, 101)]
+        updated = decision()
+        self.assertEqual("EDIT_SOURCE", updated["tool"])
+        self.assertEqual((93, 100), (updated["arguments"]["first"], updated["arguments"]["last"]))
+        history[-1]["receipt"]["sourceRanges"] = [{"file": "f1", "first": 93, "last": 93}]
+        incomplete = decision()
+        self.assertEqual("RECALL_EVIDENCE", incomplete["tool"])
+        self.assertEqual("r-e7", incomplete["arguments"]["evidence"])
+        context["evidenceOverview"]["recalledEvidence"] = [{"evidence": "r-e7", "tool": "READ_SOURCE",
+            "status": "OK", "sourceRanges": [{"file": "f1", "first": 93, "last": 100}],
+            "data": {"lines": test_lines}}]
+        history.append({"step": 9, "choice": {"tool": "RECALL_EVIDENCE", "arguments": {"evidence": "r-e7"}},
+                        "receipt": {"id": "r-e9", "status": "OK", "data": {"recalledEvidence": "r-e7"}}})
+        updated = decision()
+        self.assertEqual("EDIT_SOURCE", updated["tool"])
+        self.assertEqual((93, 100), (updated["arguments"]["first"], updated["arguments"]["last"]))
         context["stagedEdits"].append(updated["arguments"])
-        history.append({"step": 7, "choice": {"tool": "EDIT_SOURCE", "arguments": updated["arguments"]},
-                        "receipt": {"id": "r-e7", "status": "OK", "data": {}}})
+        history.append({"step": 8, "choice": {"tool": "EDIT_SOURCE", "arguments": updated["arguments"]},
+                        "receipt": {"id": "r-e8", "status": "OK", "data": {}}})
         final = decision()
         self.assertEqual("SUBMIT_PATCH", final["tool"])
-        self.assertIn("r-e6", final["arguments"]["evidence"])
+        self.assertIn("r-e7", final["arguments"]["evidence"])
 
     def test_offline_selector_repair_does_not_require_test_inventory_before_source_edit(self):
         context = {"untrustedEvidence": [
             {"step": 1, "choice": {"tool": "SNAPSHOT", "arguments": {}}, "receipt": {
                 "id": "r-e1", "status": "OK", "data": {"sanitizedHtml": '<form method="post" id="sign-in-form"></form>',
-                    "selectorTokens": [{"tag": "form", "attribute": "id", "token": "sign-in-form",
-                                        "provenance": "TRUSTED_LITERAL"}]}}},
+                    "selectorTokens": TRUSTED_V2_LOGIN_TOKENS}}},
             {"step": 2, "choice": {"tool": "READ_SOURCE", "arguments": {}}, "receipt": {
                 "id": "r-e2", "status": "OK", "sourceRanges": [{"file": "f0", "first": 73, "last": 81}],
                 "data": {"lines": LOGIN_BLOCK}}}],
             "stagedEdits": [], "evidenceOverview": {"sourceFiles": [], "trustedSelectorTokens": [
-                {"evidence": "r-e1", "tag": "form", "attribute": "id", "token": "sign-in-form",
-                 "provenance": "TRUSTED_LITERAL"}]}}
-        allowed = {"SNAPSHOT", "EDIT_SOURCE", "SEARCH_SOURCE", "READ_SOURCE", "SUBMIT_PATCH"}
+                {"evidence": "r-e1", **item} for item in TRUSTED_V2_LOGIN_TOKENS]}}
+        allowed = {"SNAPSHOT", "EDIT_SOURCE", "SEARCH_SOURCE", "READ_SOURCE", "RECALL_EVIDENCE", "SUBMIT_PATCH"}
         reply = asyncio.run(RepairFixture().complete("fake", "", json.dumps(context), RepairDecision, 1400))
         decision, error = parse_decision(reply.text, RepairDecision, allowed)
         self.assertIsNone(error)
