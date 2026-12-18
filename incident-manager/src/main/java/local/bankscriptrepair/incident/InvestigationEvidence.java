@@ -330,7 +330,10 @@ class InvestigationEvidence {
                     boolean trustedLiteralAnchor = visit.caller().startsWith("TRUSTED_LITERAL:");
                     var anchors = visit.depth() == 0 || trustedLiteralAnchor ? visit.anchors()
                             : declarationLines(lines, visit.anchors(), visit.caller());
-                    var relevantLines = new java.util.TreeSet<>(referenceLines(lines, anchors, visit.depth() > 0));
+                    // The initial inventory anchor is often a method signature. Inspect its
+                    // bounded body too; a signature-only view misses the constructor/call
+                    // edge that leads from the script entry to the failing page object.
+                    var relevantLines = new java.util.TreeSet<>(referenceLines(lines, anchors, true));
                     List<Integer> priorityConstants = List.of();
                     if (visit.depth() > 0) {
                         var qualifiedField = Pattern.compile("\\b[A-Z][A-Za-z0-9_]*\\s*\\.\\s*[A-Z][A-Z0-9_]*\\b");
@@ -363,8 +366,23 @@ class InvestigationEvidence {
                     var excerptAnchors = new java.util.TreeSet<>(anchors);
                     var qualifiedConstant = Pattern.compile("\\b[A-Z][A-Za-z0-9_]*\\s*\\.\\s*"
                             + "[A-Z][A-Z0-9_]*\\b");
-                    for (int sourceLine : relevantLines)
-                        if (qualifiedConstant.matcher(lines.get(sourceLine - 1)).find()) excerptAnchors.add(sourceLine);
+                    var invokedObject = Pattern.compile("\\bnew\\s+[A-Z][A-Za-z0-9_]*\\s*\\([^)]*\\)\\s*\\.\\s*"
+                            + "[A-Za-z_$][A-Za-z0-9_$]*\\s*\\(");
+                    int pathAnchors = 0;
+                    for (int sourceLine : relevantLines) {
+                        String sourceLineText = lines.get(sourceLine - 1);
+                        if (pathAnchors < 2 && invokedObject.matcher(sourceLineText).find()) {
+                            excerptAnchors.add(sourceLine);
+                            pathAnchors++;
+                        }
+                    }
+                    // Emit only the declarations selected by the priority pass, rather
+                    // than every static field in a large method. This preserves bounded
+                    // packet slots for the actual failure selector/member and avoids
+                    // crowding it out with unrelated exception/status constants.
+                    if (visit.depth() > 0) priorityConstants.forEach(excerptAnchors::add);
+                    else relevantLines.stream().filter(line -> qualifiedConstant.matcher(lines.get(line - 1)).find())
+                            .limit(4).forEach(excerptAnchors::add);
                     // Keep complete anchor lines only in the pre-collected
                     // packet. The authorized resolver can retrieve adjacent
                     // lines on demand; this leaves room for independent HTML
@@ -453,6 +471,7 @@ class InvestigationEvidence {
                         queue.addFirst(trustedLiteralVisits.get(i));
                 }
             }
+            resolveCollectedDeclarations(items, pin);
         } catch (IOException | RuntimeException unavailable) {
             if (items.stream().noneMatch(item -> "SOURCE".equals(item.kind())))
                 add(items, "SOURCE", "UNAVAILABLE", sourceRevision, manifest, null, null, 0, 0, Map.of());
@@ -495,7 +514,10 @@ class InvestigationEvidence {
             items.remove(removable);
             compacted = true;
         }
-        String status = !compacted && items.stream().anyMatch(item -> "OK".equals(item.status())) ? "READY" : "PARTIAL";
+        boolean unresolvedCritical = items.stream().anyMatch(item -> "SOURCE_REFERENCE".equals(item.kind())
+                && !"RESOLVED".equals(item.status()));
+        String status = !compacted && !unresolvedCritical && items.stream().anyMatch(item -> "OK".equals(item.status()))
+                ? "READY" : "PARTIAL";
         var unsigned = new Packet(status, sourceRevision, manifest, "", List.copyOf(items));
         return new Packet(status, sourceRevision, manifest, packetDigest(unsigned), List.copyOf(items));
     }
@@ -503,6 +525,85 @@ class InvestigationEvidence {
     private static int packetBytes(List<Collected> items, String sourceRevision, String manifest) {
         var packet = new Packet("READY", sourceRevision, manifest, "", List.copyOf(items));
         return FailureEvent.JSON.writeValueAsBytes(packet).length;
+    }
+
+    private void resolveCollectedDeclarations(List<Collected> items, Pin pin) {
+        var qualifiedField = Pattern.compile("\\b([A-Z][A-Za-z0-9_]*)\\s*\\.\\s*([A-Z][A-Z0-9_]*)\\b");
+        var references = new java.util.LinkedHashMap<String, String>();
+        for (var item : List.copyOf(items)) {
+            if (!"SOURCE".equals(item.kind()) || !"OK".equals(item.status()) || item.file() == null) continue;
+            var lines = item.data().path("lines");
+            if (!lines.isArray()) continue;
+            lines.forEach(line -> {
+                var matcher = qualifiedField.matcher(line.asText());
+                while (matcher.find()) {
+                    String owner = matcher.group(1);
+                    if (Pattern.compile("(?i)(?:selector|locator)").matcher(owner).find())
+                        references.putIfAbsent(owner + "." + matcher.group(2), item.file());
+                }
+            });
+        }
+        int resolvedCount = 0;
+        for (var entry : references.entrySet()) {
+            if (resolvedCount >= 8 || items.size() >= 16) break;
+            String symbol = entry.getKey();
+            String owner = symbol.substring(0, symbol.indexOf('.'));
+            boolean alreadyVisible = items.stream().anyMatch(item -> "SOURCE".equals(item.kind())
+                    && item.data().path("file").path("path").asText().endsWith("/" + owner + ".java")
+                    && item.data().path("lines").toString().contains(symbol.substring(symbol.indexOf('.') + 1)));
+            if (alreadyVisible) continue;
+            Resolution resolution;
+            try {
+                resolution = resolve(pin, new Resolve(symbol, entry.getValue()));
+            } catch (RuntimeException unavailable) {
+                resolution = new Resolution("UNRESOLVED", "UNAVAILABLE", symbol, List.of(), List.of(), List.of());
+            }
+            if ("RESOLVED".equals(resolution.status()) && !resolution.candidates().isEmpty()
+                    && !resolution.sourceRanges().isEmpty()) {
+                var candidate = resolution.candidates().getFirst();
+                var range = resolution.sourceRanges().getFirst();
+                var data = Map.of("file", Map.of("id", candidate.id(), "path", candidate.path(),
+                                "sdk", candidate.sdk(), "editable", candidate.editable()),
+                        "range", range, "role", "FAILURE_REFERENCE", "lines", resolution.lines(),
+                        "resolvedSymbol", symbol, "retrievalStatus", "RESOLVED");
+                addCritical(items, "SOURCE", "OK", pin.source().commit(), pin.source().manifestSha256(),
+                        candidate.digest(), candidate.id(), range.first(), range.last(), data);
+            } else {
+                String reason = switch (resolution.status()) {
+                    case "AMBIGUOUS" -> "MULTIPLE_DECLARATIONS";
+                    case "BOUNDS_EXCEEDED" -> "TRAVERSAL_LIMIT";
+                    case "OUTSIDE_AUTHORIZED_SOURCE" -> "SOURCE_OUTSIDE_AUTHORIZED_BOUNDARY";
+                    case "UNRESOLVED" -> "NOT_FOUND_IN_AUTHORIZED_PINNED_SOURCE";
+                    default -> "PINNED_SOURCE_UNAVAILABLE";
+                };
+                addCritical(items, "SOURCE_REFERENCE", resolution.status(), pin.source().commit(),
+                        pin.source().manifestSha256(), null, entry.getValue(), 0, 0,
+                        Map.of("symbol", symbol, "retrievalStatus", resolution.status(), "reason", reason,
+                                "fromFile", entry.getValue()));
+            }
+            resolvedCount++;
+        }
+    }
+
+    private void addCritical(List<Collected> items, String kind, String status, String revision, String manifest,
+                             String digest, String file, int first, int last, Object data) {
+        while (items.size() >= 16) {
+            int removable = -1;
+            for (int index = items.size() - 1; index >= 0; index--) {
+                var item = items.get(index);
+                if ("SOURCE".equals(item.kind()) && !"ENTRY".equals(item.data().path("role").asText())
+                        && !"FAILURE_REFERENCE".equals(item.data().path("role").asText())) {
+                    removable = index;
+                    break;
+                }
+            }
+            if (removable < 0) return;
+            items.remove(removable);
+        }
+        int next = items.stream().map(Collected::id).filter(id -> id.matches("c[1-9][0-9]*"))
+                .mapToInt(id -> Integer.parseInt(id.substring(1))).max().orElse(0) + 1;
+        items.add(new Collected("c" + next, kind, status, revision, manifest, digest, file, first, last,
+                FailureEvent.JSON.valueToTree(data)));
     }
 
     static String packetDigest(Packet packet) {
@@ -690,13 +791,21 @@ class InvestigationEvidence {
             var bytes = view.html();
             var html = new String(bytes, StandardCharsets.US_ASCII);
             String excerpt = html.substring(0, Math.min(html.length(), 600));
+            // Keep the HTML preview small, but derive structured selector metadata
+            // from the complete verified sanitized document. The sanitizer only
+            // emits bounded attribute tokens and labels provenance from the pinned
+            // policy; raw HTML beyond the preview never enters the model context.
+            var selectorTokens = selectorMetadata(html, view.verifiedSelectorPolicy());
             add(items, kind, "OK", revision, manifest, ref.contentSha256(), null, 0, 0,
                     Map.of("observation", ref.observationNo(), "contentSha256", ref.contentSha256(),
-                            "sanitizedHtml", excerpt, "selectorTokens", DomSanitizer.selectorTokens(excerpt,
-                                    view.verifiedSelectorPolicy())));
+                            "sanitizedHtml", excerpt, "selectorTokens", selectorTokens));
         } catch (Exception unavailable) {
             add(items, kind, "UNAVAILABLE", revision, manifest, ref.contentSha256(), null, 0, 0, Map.of());
         }
+    }
+
+    static List<DomSanitizer.SelectorToken> selectorMetadata(String verifiedSanitizedHtml, boolean verifiedPolicy) {
+        return DomSanitizer.selectorTokens(verifiedSanitizedHtml, verifiedPolicy);
     }
 
     private static void add(List<Collected> items, String kind, String status, String revision, String manifest,
@@ -930,6 +1039,12 @@ class InvestigationEvidence {
 
     private static Set<String> referencedClasses(String text, boolean constructorsFirst) {
         var names = new java.util.LinkedHashSet<String>();
+        // A direct new-instance call is an explicit application call-path edge.
+        // Follow it before general constructors/imports, which often lead to SDK
+        // support types and can consume the bounded evidence packet first.
+        var invoked = Pattern.compile("\\bnew\\s+([A-Z][A-Za-z0-9_]*)\\s*\\([^)]*\\)\\s*\\.\\s*"
+                + "[A-Za-z_$][A-Za-z0-9_$]*\\s*\\(").matcher(text);
+        while (invoked.find()) names.add(invoked.group(1));
         var constructions = Pattern.compile("\\bnew\\s+([A-Z][A-Za-z0-9_]*)\\b");
         if (constructorsFirst) {
             var matcher = constructions.matcher(text);

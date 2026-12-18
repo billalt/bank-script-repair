@@ -89,3 +89,21 @@ it('does not offer retries for unsupported blocked reasons',async()=>{
  await screen.findByRole('heading',{name:'BLOCKED'});
  expect(screen.queryByRole('button',{name:'Retry investigation'})).toBeNull();
 });
+
+it('shows sanitized provider diagnostics and requires explicit readiness before retrying a settled provider failure',async()=>{
+ fixture.state='BLOCKED';fixture.reason='PROVIDER_FAILED';
+ fixture.turns=[{job:expired,step:2,settledAt:'2026-12-12T10:00:01Z',outcome:'PROVIDER_FAILED',diagnostic:'PROVIDER_HTTP_TERMINAL',providerStatus:null}];
+ window.history.replaceState(null,'',`/#/incidents/${incident}`);
+ render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:0}}})}><App/></QueryClientProvider>);
+ fireEvent.click(await screen.findByRole('tab',{name:'Investigation'}));
+ expect(await screen.findByText(/Unknown \(not recorded\)/)).toBeTruthy();
+ expect(screen.getByText(/PROVIDER_HTTP_TERMINAL/)).toBeTruthy();
+ expect(screen.queryByRole('button',{name:'Retry investigation'})).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:'Confirm provider remediation'}));
+ const retry=screen.getByRole('button',{name:'Retry investigation'});
+ fireEvent.click(retry);
+ await waitFor(()=>expect(fixture.calls).toHaveLength(1));
+ expect(fixture.calls[0].body.providerReady).toBe(true);
+ expect(retry).toBeDisabled();
+ fixture.finish?.();
+});

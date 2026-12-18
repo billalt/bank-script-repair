@@ -21,6 +21,144 @@ import static org.junit.jupiter.api.Assertions.*;
 class InvestigationSourceDiscoveryTest {
     @TempDir Path temporary;
 
+    @Test void collectorSelectorMetadataSurvivesHtmlPreviewLimitWithoutTrustingAliasesOrRedactedValues() {
+        String trusted = "current-login-form";
+        String document = "<main>" + "x".repeat(700) + "<form id=\"" + trusted + "\"></form>"
+                + "<input name=\"ngwi-alias-" + "a".repeat(32) + "\">"
+                + "<button id=\"secondary-action\"></button>";
+        assertFalse(document.substring(0, 600).contains(trusted), "The test token must be beyond the raw preview");
+        var verified = InvestigationEvidence.selectorMetadata(document, true);
+        assertTrue(verified.stream().anyMatch(token -> token.token().equals(trusted)
+                        && token.provenance() == local.bankscriptrepair.hintsdk.DomSanitizer.SelectorKind.TRUSTED_LITERAL),
+                "The collector must derive bounded trusted metadata from the complete verified document");
+        assertTrue(verified.stream().anyMatch(token -> token.provenance()
+                == local.bankscriptrepair.hintsdk.DomSanitizer.SelectorKind.SANITIZED_ALIAS));
+        assertFalse(verified.stream().anyMatch(token -> token.token().startsWith("ngwi-alias-")
+                && token.provenance() == local.bankscriptrepair.hintsdk.DomSanitizer.SelectorKind.TRUSTED_LITERAL));
+        var unverified = InvestigationEvidence.selectorMetadata(document, false);
+        assertTrue(unverified.stream().noneMatch(token -> token.provenance()
+                == local.bankscriptrepair.hintsdk.DomSanitizer.SelectorKind.TRUSTED_LITERAL));
+        assertTrue(InvestigationEvidence.selectorMetadata("<main></main>", true).isEmpty(),
+                "Missing selectors remain explicitly absent");
+        assertEquals(2, InvestigationEvidence.selectorMetadata("<form id=\"first-form\"></form>"
+                + "<form id=\"second-form\"></form>", true).stream()
+                .filter(token -> token.provenance() == local.bankscriptrepair.hintsdk.DomSanitizer.SelectorKind.TRUSTED_LITERAL).count(),
+                "Ambiguous trusted values remain distinct so the consumer can reject ambiguity");
+    }
+
+    @Test void productionCollectorReplaysPinnedLiveSourceAndIncludesReferencedSelectorDeclaration() throws Exception {
+        Path repository = Path.of(git(Path.of(System.getProperty("user.dir")), "rev-parse", "--show-toplevel").strip());
+        String commit = "d0f0a8b3603dc676b71c9c03d54d12dfd33dcd27";
+        String artifact = "0ef5b80639b298726d61d2a9ffcea06765225963d897e4c48a70ce62a4e5b8d9";
+        var listed = List.of(
+                "bank-scripts/mock-bank-v1/src/main/java/local/bankscriptrepair/mockbank/v1/MockBankV1Login.java",
+                "bank-scripts/mock-bank-v1/src/main/java/local/bankscriptrepair/mockbank/v1/MockBankV1Script.java",
+                "bank-scripts/mock-bank-v1/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1LoginIT.java",
+                "bank-scripts/bank-script-api/src/main/java/local/bankscriptrepair/bankscript/api/BankScriptConfig.java");
+        Path blobs = temporary.resolve("live-replay-blobs");
+        Files.createDirectories(blobs);
+        var manifest = new StringBuilder("source-v1\t").append(artifact).append("\tbank-script-repair\t")
+                .append(commit).append('\n');
+        for (String path : listed) {
+            if (!path.endsWith(".java")) continue;
+            byte[] bytes = gitBytes(repository, commit, path);
+            String digest = sha(bytes);
+            Files.write(blobs.resolve(digest + ".java"), bytes);
+            manifest.append(path).append('\t').append(digest).append('\t').append(bytes.length).append('\n');
+        }
+        byte[] manifestBytes = manifest.toString().getBytes(StandardCharsets.US_ASCII);
+        String manifestDigest = sha(manifestBytes);
+        Path manifests = temporary.resolve("live-replay-manifests");
+        Files.createDirectories(manifests);
+        Files.write(manifests.resolve(manifestDigest + ".tsv"), manifestBytes);
+        Path catalog = temporary.resolve("live-replay-release.tsv");
+        Files.writeString(catalog, "source\t" + artifact + "\tbank-script-repair\t" + commit + "\t"
+                + manifestDigest + "\nstep\t" + artifact + "\tLOGIN\tSELECTOR_MISMATCH\tlogin.selector-policy\tLAYOUT_CANDIDATE\n");
+        var source = new ReleaseEvidence.Source(artifact, "bank-script-repair", commit, manifestDigest);
+        var collector = new InvestigationEvidence("mock-bank:" + artifact, blobs.toString(), catalog.toString(),
+                manifests.toString(), repository.toString(), null, 32, 4, 256 * 1024, 3600);
+        var run = new local.bankscriptrepair.hintsdk.HtmlSnapshot.RunIdentity(UUID.randomUUID(), "mock-bank", "v1",
+                "revision", artifact);
+        var anchor = new EvidenceReference(run, 0, 1, 0, BankOperation.LOGIN,
+                local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole.LOGIN_FORM,
+                local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome.FAILURE,
+                "d".repeat(64), "e".repeat(64), 1);
+        var pin = new InvestigationContract.Pin(1, UUID.randomUUID(), 1, anchor, null,
+                new FailureContext(BankOperation.LOGIN, FailureReason.SELECTOR_MISMATCH, "login.selector-policy",
+                        FailureContext.Category.LAYOUT_CANDIDATE), source);
+
+        var packet = collector.collect(pin);
+        assertEquals("READY", packet.status());
+        assertEquals(packet.items().size(), packet.items().stream().map(InvestigationEvidence.Collected::id).distinct().count());
+        var direct = collector.resolve(pin, new InvestigationContract.Resolve("V1Selectors.LOGIN_FORM", "f0"));
+        assertEquals("RESOLVED", direct.status(), direct.toString());
+        var callsite = packet.items().stream().filter(item -> "SOURCE".equals(item.kind())
+                && item.data().path("file").path("path").asText().endsWith("/MockBankV1Login.java")
+                && item.first() <= 124 && item.last() >= 124).findFirst().orElseThrow(
+                        () -> new AssertionError("Pinned production collector omitted the failing call site; packet="
+                                + packet.items().stream().filter(item -> "SOURCE".equals(item.kind()))
+                                .map(item -> item.file() + ":" + item.first() + "-" + item.last() + " " + item.data()).toList()));
+        var declaration = packet.items().stream().filter(item -> "SOURCE".equals(item.kind())
+                && item.data().path("file").path("path").asText().endsWith("/V1Selectors.java")
+                && item.data().path("lines").toString().contains("LOGIN_FORM"))
+                .findFirst().orElseThrow(() -> new AssertionError("Pinned production collector omitted V1Selectors.LOGIN_FORM; packet="
+                        + packet.items().stream().filter(item -> "SOURCE".equals(item.kind()))
+                        .map(item -> item.data().path("file").path("path").asText() + ":" + item.first() + "-"
+                                + item.last() + " " + item.data().path("lines")).toList()));
+        assertEquals(commit, packet.sourceRevision());
+        assertEquals(manifestDigest, packet.manifestSha256());
+        assertEquals("OK", callsite.status());
+        assertEquals("OK", declaration.status());
+        assertEquals(ReleaseEvidence.sha256(gitBytes(repository, commit,
+                declaration.data().path("file").path("path").asText())), declaration.digest());
+        assertTrue(declaration.first() > 0 && declaration.last() >= declaration.first());
+        assertTrue(packet.items().stream().noneMatch(item -> item.data().toString().contains("ngwi-alias-")));
+    }
+
+    @Test void recordsExplicitStatusWhenAReferencedDeclarationCannotBeResolved() throws Exception {
+        Path repository = temporary.resolve("unresolved-repo");
+        Path sourceFile = repository.resolve("bank-scripts/test-bank/src/main/java/example/Login.java");
+        Files.createDirectories(sourceFile.getParent());
+        String sourceText = "package example;\nfinal class Login { void run() {\n MissingSelectors.FORM;\n} }\n";
+        Files.writeString(sourceFile, sourceText);
+        git(repository, "init", "-q");
+        git(repository, "add", "--", "bank-scripts/test-bank/src/main/java/example/Login.java");
+        git(repository, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "unresolved fixture");
+        String commit = git(repository, "rev-parse", "HEAD").strip();
+        String artifact = "9".repeat(64), digest = sha(sourceText.getBytes(StandardCharsets.UTF_8));
+        String path = "bank-scripts/test-bank/src/main/java/example/Login.java";
+        byte[] manifestBytes = ("source-v1\t" + artifact + "\tbank-script-repair\t" + commit + "\n"
+                + path + "\t" + digest + "\t" + sourceText.getBytes(StandardCharsets.UTF_8).length + "\n")
+                .getBytes(StandardCharsets.US_ASCII);
+        String manifestDigest = sha(manifestBytes);
+        Path manifests = temporary.resolve("unresolved-manifests"), blobs = temporary.resolve("unresolved-blobs");
+        Files.createDirectories(manifests); Files.createDirectories(blobs);
+        Files.write(manifests.resolve(manifestDigest + ".tsv"), manifestBytes);
+        Files.write(blobs.resolve(digest + ".java"), sourceText.getBytes(StandardCharsets.UTF_8));
+        Path catalog = temporary.resolve("unresolved-release.tsv");
+        Files.writeString(catalog, "source\t" + artifact + "\tbank-script-repair\t" + commit + "\t" + manifestDigest + "\n");
+        var source = new ReleaseEvidence.Source(artifact, "bank-script-repair", commit, manifestDigest);
+        var collector = new InvestigationEvidence("test-bank:" + artifact, blobs.toString(), catalog.toString(),
+                manifests.toString(), repository.toString(), null, 32, 4, 256 * 1024, 3600);
+        var run = new local.bankscriptrepair.hintsdk.HtmlSnapshot.RunIdentity(UUID.randomUUID(), "test-bank", "v1",
+                "revision", artifact);
+        var anchor = new EvidenceReference(run, 0, 1, 0, BankOperation.LOGIN,
+                local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole.LOGIN_FORM,
+                local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome.FAILURE,
+                "d".repeat(64), "e".repeat(64), 1);
+        var pin = new InvestigationContract.Pin(1, UUID.randomUUID(), 1, anchor, null,
+                new FailureContext(BankOperation.LOGIN, FailureReason.SELECTOR_MISMATCH, "login.selector-policy",
+                        FailureContext.Category.LAYOUT_CANDIDATE), source);
+
+        var packet = collector.collect(pin);
+        assertEquals("PARTIAL", packet.status());
+        assertTrue(packet.items().stream().anyMatch(item -> "SOURCE_REFERENCE".equals(item.kind())
+                        && "UNRESOLVED".equals(item.status())
+                        && "MissingSelectors.FORM".equals(item.data().path("symbol").asText())
+                        && "NOT_FOUND_IN_AUTHORIZED_PINNED_SOURCE".equals(item.data().path("reason").asText())),
+                packet.items().toString());
+    }
+
     @Test void discoversPinnedReferencedClassesAsReadOnlyWithoutRewritingReleaseMetadata() throws Exception {
         Path repository = temporary.resolve("repo");
         Files.createDirectories(repository.resolve("bank-scripts/test-bank/src/main/java/example"));
@@ -211,6 +349,14 @@ class InvestigationSourceDiscoveryTest {
         byte[] output = process.getInputStream().readAllBytes();
         assertEquals(0, process.waitFor(), new String(output, StandardCharsets.UTF_8));
         return new String(output, StandardCharsets.UTF_8);
+    }
+
+    private static byte[] gitBytes(Path repository, String commit, String path) throws Exception {
+        var process = new ProcessBuilder("git", "--no-replace-objects", "-C", repository.toString(), "show",
+                commit + ":" + path).redirectErrorStream(true).start();
+        byte[] bytes = process.getInputStream().readAllBytes();
+        assertEquals(0, process.waitFor(), new String(bytes, StandardCharsets.UTF_8));
+        return bytes;
     }
 
     private static String sha(byte[] bytes) throws Exception {

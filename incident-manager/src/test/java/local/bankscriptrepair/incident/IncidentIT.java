@@ -877,9 +877,12 @@ class IncidentIT {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"EXPIRED,RECOVERY_LIMIT", "ABSTAINED,",
-            "BLOCKED,CONTEXT_LIMIT", "BLOCKED,WORKER_LIMIT"})
+            "BLOCKED,CONTEXT_LIMIT", "BLOCKED,WORKER_LIMIT", "BLOCKED,PROVIDER_FAILED",
+            "BLOCKED,PROVIDER_FAILED_UNKNOWN"})
     void terminalInvestigationRetryCreatesIdempotentAttemptWithSameEvidenceAndZeroOfflineReservation(
             String terminalState, String terminalReason, @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        boolean providerFailure = "PROVIDER_FAILED".equals(terminalReason)
+                || "PROVIDER_FAILED_UNKNOWN".equals(terminalReason);
         try (var snapshot=repairSnapshots(); var app=investigationApp(root,snapshot,280000,false,true)) {
             activate("bank",0,"r1",A);
             db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
@@ -890,13 +893,15 @@ class IncidentIT {
             var originalResponse=investigationRequest(base,"admit/"+diagnosis,INVESTIGATION_OPERATOR,null,null);
             assertEquals(200,originalResponse.statusCode(),originalResponse.body());
             UUID original=FailureEvent.JSON.readValue(originalResponse.body(),InvestigationQueue.Admission.class).job();
-            String priorResult = terminalState.equals("ABSTAINED")
+            String priorResult = providerFailure ? "{\"providerFailureFixture\":\"preserved original result\"}"
+                    : terminalState.equals("ABSTAINED")
                     ? "{\"disposition\":\"ABSTAIN\",\"facts\":[],\"hypotheses\":[],"
                         + "\"unresolved\":[\"Persisted abstention before retry\"],\"plan\":[]}"
                     : "{\"terminalFixture\":\"expired result remains immutable\"}";
-            db.sql("UPDATE investigation_job SET state=:state,reason=:reason,fence=5,result=CAST(:result AS jsonb) WHERE job_id=:id")
-                    .param("state",terminalState).param("reason",terminalReason==null||terminalReason.isBlank()?null:terminalReason)
-                    .param("result",priorResult).param("id",original).update();
+            if (!providerFailure)
+                db.sql("UPDATE investigation_job SET state=:state,reason=:reason,fence=5,result=CAST(:result AS jsonb) WHERE job_id=:id")
+                        .param("state",terminalState).param("reason",terminalReason==null||terminalReason.isBlank()?null:terminalReason)
+                        .param("result",priorResult).param("id",original).update();
             if ("WORKER_LIMIT".equals(terminalReason)) {
                 for (int step=1; step<=7; step++) {
                     var action=FailureEvent.JSON.readTree("{\"tool\":\"INCIDENT\",\"arguments\":{}}");
@@ -909,24 +914,49 @@ class IncidentIT {
                             .param("action",action.toString()).param("receipt",receipt.toString()).update();
                 }
             }
+            if (providerFailure) {
+                var claim = claimInvestigation(base);
+                var reserved = investigationRequest(base, original + "/reserve", INVESTIGATOR, claim.lease(), null);
+                assertEquals(200, reserved.statusCode(), reserved.body());
+                var ticket = FailureEvent.JSON.readValue(reserved.body(), InvestigationContract.Ticket.class);
+                var decision = new InvestigationContract.Decision(ticket.ticket(), InvestigationContract.ModelOutcome.PROVIDER_FAILED,
+                        null, null, null, "PROVIDER_FAILED".equals(terminalReason)
+                                ? InvestigationContract.Diagnostic.PROVIDER_PERMISSION
+                                : InvestigationContract.Diagnostic.PROVIDER_HTTP_TERMINAL,
+                        "PROVIDER_FAILED".equals(terminalReason) ? 403 : null);
+                assertEquals(204, investigationRequest(base, original + "/record", INVESTIGATOR,
+                        claim.lease(), decision).statusCode());
+                assertEquals("PROVIDER_FAILED", db.sql("SELECT reason FROM investigation_job WHERE job_id=:id")
+                        .param("id",original).query(String.class).single());
+                assertEquals("PROVIDER_FAILED".equals(terminalReason) ? "PROVIDER_PERMISSION" : "PROVIDER_HTTP_TERMINAL",
+                        db.sql("SELECT diagnostic FROM investigation_turn WHERE job_id=:id")
+                        .param("id",original).query(String.class).single());
+                assertEquals("PROVIDER_FAILED".equals(terminalReason) ? 403 : null,
+                        db.sql("SELECT provider_status FROM investigation_turn WHERE job_id=:id")
+                                .param("id",original).query(Integer.class).optional().orElse(null));
+            }
             String storedResult = db.sql("SELECT result::text FROM investigation_job WHERE job_id=:id")
-                    .param("id",original).query(String.class).single();
+                    .param("id",original).query(String.class).optional().orElse(null);
 
             UUID requestA=UUID.randomUUID(), requestB=UUID.randomUUID();
             assertEquals(401,investigationRequest(base,"retry/"+original,INVESTIGATOR,null,
-                    new InvestigationController.Retry(requestA)).statusCode());
+                    new InvestigationController.Retry(requestA, true)).statusCode());
+            if (providerFailure)
+                assertEquals(409,investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
+                        new InvestigationController.Retry(UUID.randomUUID(), false)).statusCode(),
+                        "A settled provider failure still needs an explicit operator readiness assertion");
             java.net.http.HttpResponse<String> retriedA, retriedB;
             var ready = new CountDownLatch(1);
             try (var callers = Executors.newFixedThreadPool(2)) {
                 var first = callers.submit(() -> {
                     ready.await();
                     return investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
-                            new InvestigationController.Retry(requestA));
+                            new InvestigationController.Retry(requestA, providerFailure));
                 });
                 var second = callers.submit(() -> {
                     ready.await();
                     return investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
-                            new InvestigationController.Retry(requestB));
+                            new InvestigationController.Retry(requestB, providerFailure));
                 });
                 ready.countDown();
                 retriedA = first.get(8, TimeUnit.SECONDS);
@@ -938,17 +968,17 @@ class IncidentIT {
             var retried = retriedA.statusCode()==200 ? retriedA : retriedB;
             UUID request = retriedA.statusCode()==200 ? requestA : requestB;
             var repeated=investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
-                    new InvestigationController.Retry(request));
+                    new InvestigationController.Retry(request, providerFailure));
             assertEquals(200,repeated.statusCode(),repeated.body());
             assertEquals(retried.body(),repeated.body());
             UUID attempt=FailureEvent.JSON.readValue(retried.body(),InvestigationQueue.Admission.class).job();
             assertNotEquals(original,attempt);
             UUID otherRequest = request.equals(requestA) ? requestB : requestA;
             assertEquals(409,investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
-                    new InvestigationController.Retry(otherRequest)).statusCode());
+                    new InvestigationController.Retry(otherRequest, providerFailure)).statusCode());
             assertEquals(terminalState,db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",original).query(String.class).single());
             assertEquals(storedResult,db.sql("SELECT result::text FROM investigation_job WHERE job_id=:id")
-                    .param("id",original).query(String.class).single());
+                    .param("id",original).query(String.class).optional().orElse(null));
             assertEquals("QUEUED",db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",attempt).query(String.class).single());
             assertTrue(db.sql("SELECT old.pin=new.pin FROM investigation_job old JOIN investigation_job new ON new.retry_of=old.job_id WHERE old.job_id=:id")
                     .param("id",original).query(Boolean.class).single());
@@ -970,7 +1000,7 @@ class IncidentIT {
                     new InvestigationController.Retry(UUID.randomUUID())).statusCode());
             assertEquals(terminalState,db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",original).query(String.class).single());
             assertEquals(storedResult,db.sql("SELECT result::text FROM investigation_job WHERE job_id=:id")
-                    .param("id",original).query(String.class).single());
+                    .param("id",original).query(String.class).optional().orElse(null));
             assertEquals("BLOCKED",db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",attempt).query(String.class).single());
             assertEquals("CONTEXT_LIMIT",db.sql("SELECT reason FROM investigation_job WHERE job_id=:id").param("id",attempt).query(String.class).single());
             assertEquals("QUEUED",db.sql("SELECT state FROM investigation_job WHERE job_id=:id").param("id",third).query(String.class).single());

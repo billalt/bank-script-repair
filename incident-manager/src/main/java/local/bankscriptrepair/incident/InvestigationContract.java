@@ -20,11 +20,16 @@ final class InvestigationContract {
     static final int INPUT_CAP = 16000;
     static final int OUTPUT_CAP = 1600;
 
-    static boolean retryableInvestigationAttempt(String state, String reason, int turns, boolean settled) {
+    static boolean retryableInvestigationAttempt(String state, String reason, int turns, boolean settled,
+                                                  boolean providerReady) {
         if ("EXPIRED".equals(state) || "ABSTAINED".equals(state)) return true;
         if (!"BLOCKED".equals(state) || !settled) return false;
         return switch (reason == null ? "" : reason) {
             case "CONTEXT_LIMIT", "BUDGET_LIMIT", "RATE_LIMIT", "CONCURRENCY_LIMIT" -> true;
+            // Provider failures need an explicit operator readiness assertion. This
+            // also handles historical generic diagnostics whose HTTP status was not
+            // retained; the missing status is surfaced to the operator, never guessed.
+            case "PROVIDER_FAILED" -> turns > 0 && providerReady;
             // Before specific stop reasons were persisted, a context-fit failure
             // was stored as WORKER_LIMIT. It is safe to retry only below the
             // unchanged turn cap and when every recorded send has settled.
@@ -52,12 +57,15 @@ final class InvestigationContract {
     }
     enum RequestKind { RUN_OBSERVATIONS, BASELINE, SOURCE, BEHAVIORAL_ORACLE }
     enum Disposition { FINDINGS, ABSTAIN }
-    enum StopReason { CONTEXT_LIMIT, TURN_LIMIT, CORRECTION_EXHAUSTED, BUDGET_LIMIT, RATE_LIMIT, CONCURRENCY_LIMIT }
+    enum StopReason { CONTEXT_LIMIT, TURN_LIMIT, CORRECTION_EXHAUSTED, BUDGET_LIMIT, RATE_LIMIT,
+        CONCURRENCY_LIMIT, PROVIDER_SCHEMA_INVALID }
     enum ModelOutcome { SUCCESS, RETRYABLE, REFUSAL, INVALID_OUTPUT, PROVIDER_FAILED }
     enum Diagnostic {
         PROVIDER_MODEL, PROVIDER_CONNECTION, PROVIDER_HTTP_RETRYABLE, PROVIDER_HTTP_TERMINAL,
         PROVIDER_PROTOCOL, PROVIDER_TIMEOUT, PROVIDER_REFUSAL, PROVIDER_RESPONSE_STATE,
-        OFFLINE_SCENARIO_UNSUPPORTED,
+        PROVIDER_AUTHENTICATION, PROVIDER_PERMISSION, PROVIDER_INVALID_REQUEST, PROVIDER_RATE_LIMIT,
+        PROVIDER_UNAVAILABLE, PROVIDER_RESPONSE_PARSE,
+        OFFLINE_SCENARIO_UNSUPPORTED, OFFLINE_FIXTURE_FAILURE,
         OUTPUT_TOKEN_LIMIT, OUTPUT_CONTENT_FILTER, OUTPUT_INCOMPLETE, OUTPUT_USAGE_MISSING,
         OUTPUT_USAGE_INVALID, OUTPUT_NO_FINAL, OUTPUT_AMBIGUOUS_FINAL, OUTPUT_SIZE_LIMIT,
         OUTPUT_JSON_INVALID, OUTPUT_SCHEMA_INVALID, TOOL_DECISION_INVALID, FINDINGS_INVALID,
@@ -99,8 +107,55 @@ final class InvestigationContract {
     record Rejection(Diagnostic diagnostic, Correction correction) {}
     record Ticket(UUID ticket, int step, int inputCap, int outputCap) {}
     record Turn(UUID ticket, int step, Action action, Receipt receipt) {}
-    record Decision(UUID ticket, ModelOutcome outcome, Action action, Integer inputUsed, Integer outputUsed,
-                    Diagnostic diagnostic) {}
+    static final class Decision {
+        private UUID ticket;
+        private ModelOutcome outcome;
+        private Action action;
+        private Integer inputUsed;
+        private Integer outputUsed;
+        private Diagnostic diagnostic;
+        private Integer providerStatus;
+
+        public Decision() {}
+
+        Decision(UUID ticket, ModelOutcome outcome, Action action, Integer inputUsed, Integer outputUsed,
+                 Diagnostic diagnostic) {
+            this(ticket, outcome, action, inputUsed, outputUsed, diagnostic, null);
+        }
+
+        Decision(UUID ticket, ModelOutcome outcome, Action action, Integer inputUsed, Integer outputUsed,
+                 Diagnostic diagnostic, Integer providerStatus) {
+            this.ticket = ticket;
+            this.outcome = outcome;
+            this.action = action;
+            this.inputUsed = inputUsed;
+            this.outputUsed = outputUsed;
+            this.diagnostic = diagnostic;
+            this.providerStatus = providerStatus;
+        }
+
+        UUID ticket() { return ticket; }
+        ModelOutcome outcome() { return outcome; }
+        Action action() { return action; }
+        Integer inputUsed() { return inputUsed; }
+        Integer outputUsed() { return outputUsed; }
+        Diagnostic diagnostic() { return diagnostic; }
+        Integer providerStatus() { return providerStatus; }
+        public UUID getTicket() { return ticket; }
+        public void setTicket(UUID value) { ticket = value; }
+        public ModelOutcome getOutcome() { return outcome; }
+        public void setOutcome(ModelOutcome value) { outcome = value; }
+        public Action getAction() { return action; }
+        public void setAction(Action value) { action = value; }
+        public Integer getInputUsed() { return inputUsed; }
+        public void setInputUsed(Integer value) { inputUsed = value; }
+        public Integer getOutputUsed() { return outputUsed; }
+        public void setOutputUsed(Integer value) { outputUsed = value; }
+        public Diagnostic getDiagnostic() { return diagnostic; }
+        public void setDiagnostic(Diagnostic value) { diagnostic = value; }
+        public Integer getProviderStatus() { return providerStatus; }
+        public void setProviderStatus(Integer value) { providerStatus = value; }
+    }
     record Receipt(String id, String status, JsonNode data, List<SourceRange> sourceRanges) {}
     record Empty() {}
     record Advance(UUID ticket) {}
@@ -257,12 +312,22 @@ final class InvestigationContract {
         require(values != null && values.size() <= max && values.stream().noneMatch(java.util.Objects::isNull));
     }
 
-    private static final java.util.regex.Pattern CREDENTIAL = java.util.regex.Pattern.compile(
+    private static final java.util.regex.Pattern CREDENTIAL_TOKEN = java.util.regex.Pattern.compile(
             "(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|\\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}"
-            + "|\\b(?:AKIA|ASIA)[A-Z0-9]{16}|\\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{24,}"
-            + "|\\b(?:password|api[_-]?key|client[_-]?secret|access[_-]?token)\\s*[:=]\\s*[\"'][^\"'\\r\\n]+[\"'])");
+            + "|\\b(?:AKIA|ASIA)[A-Z0-9]{16}|\\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{24,})");
+    private static final java.util.regex.Pattern SENSITIVE_ASSIGNMENT = java.util.regex.Pattern.compile(
+            "(?i)\\b(?:password|api[_-]?key|client[_-]?secret|access[_-]?token|authorization)\\s*[:=]\\s*([\"'])([^\"'\\r\\n]+)\\1");
+    private static final java.util.regex.Pattern SELECTOR_LITERAL = java.util.regex.Pattern.compile(
+            "(?:#[A-Za-z_][A-Za-z0-9_-]{0,80}|\\.[A-Za-z_][A-Za-z0-9_-]{0,80}|"
+            + "\\[[^\\]\\r\\n]{1,96}\\]|"
+            + ":scope(?:\\s*[>+~]\\s*[A-Za-z0-9_*.-]{1,80})?)");
 
-    static boolean containsCredential(String value) { return CREDENTIAL.matcher(value).find(); }
+    static boolean containsCredential(String value) {
+        if (CREDENTIAL_TOKEN.matcher(value).find()) return true;
+        var assignments = SENSITIVE_ASSIGNMENT.matcher(value);
+        while (assignments.find()) if (!SELECTOR_LITERAL.matcher(assignments.group(2)).matches()) return true;
+        return false;
+    }
 
     static void text(String value, int max) {
         require(validText(value, max));

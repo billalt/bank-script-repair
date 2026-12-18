@@ -261,7 +261,8 @@ class Meter:
                                          if item.get("kind") == "SNAPSHOT" and any(
                                              token.get("provenance") == "TRUSTED_LITERAL"
                                              for token in item.get("selectorTokens", []))]
-            selector_provenance = [{"evidence": item.get("evidence"), "status": item.get("status"),
+            selector_provenance = [{"evidence": item.get("evidence"), "kind": item.get("kind"),
+                                    "status": item.get("status"),
                                     "provenance": sorted({token.get("provenance", "UNKNOWN")
                                                           for token in item.get("selectorTokens", [])
                                                           if isinstance(token, dict)})}
@@ -284,6 +285,8 @@ class Meter:
                                                "sourceRanges": source_ranges,
                                                "selectorSourceEvidence": selector_sources,
                                                "trustedSelectorEvidence": trusted_selector_evidence,
+                                               "snapshotEvidenceKinds": [item.get("kind") for item in packet
+                                                                          if item.get("kind") in {"SNAPSHOT", "BASELINE"}],
                                                "trustedSelectorTokens": [token.get("token") for item in packet
                                                    if item.get("kind") == "SNAPSHOT" for token in item.get("selectorTokens", [])
                                                    if token.get("provenance") == "TRUSTED_LITERAL"],

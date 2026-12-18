@@ -110,17 +110,27 @@ class IncidentReporting {
                 "processingMillis",null);
                 }).list();
         var turns = jdbc.sql("""
-                SELECT t.job_id,j.model,j.parent_investigation,t.ticket,t.step,t.sent_at,t.settled_at,t.outcome,
-                    t.input_used,t.output_used,t.cost_micro,t.diagnostic,t.action->>'tool',t.receipt->>'status',
-                    (extract(epoch from (t.settled_at-t.sent_at))*1000)::bigint
-                FROM investigation_turn t JOIN investigation_job j USING(job_id)
-                WHERE j.incident_id=:id ORDER BY t.sent_at,t.ticket
+                SELECT dispatch.job_id,dispatch.model,dispatch.parent_investigation,dispatch.ticket,dispatch.step,
+                    dispatch.sent_at,dispatch.settled_at,dispatch.outcome,dispatch.input_used,dispatch.output_used,
+                    dispatch.cost_micro,dispatch.diagnostic,dispatch.provider_status,dispatch.tool,dispatch.receipt_status,
+                    (extract(epoch from (dispatch.settled_at-dispatch.sent_at))*1000)::bigint
+                FROM (
+                    SELECT t.job_id,j.model,j.parent_investigation,t.ticket,t.step,t.sent_at,t.settled_at,t.outcome,
+                        t.input_used,t.output_used,t.cost_micro,t.diagnostic,t.provider_status,t.action->>'tool' AS tool,
+                        t.receipt->>'status' AS receipt_status
+                    FROM investigation_turn t JOIN investigation_job j USING(job_id) WHERE j.incident_id=:id
+                    UNION ALL
+                    SELECT s.job_id,j.model,j.parent_investigation,s.ticket,NULL::integer,s.created_at,s.settled_at,
+                        s.outcome,s.input_used,s.output_used,s.cost_micro,s.diagnostic,s.provider_status,NULL::text,NULL::text
+                    FROM repair_send s JOIN investigation_job j USING(job_id)
+                    WHERE j.incident_id=:id AND s.diagnostic IS NOT NULL
+                ) dispatch ORDER BY dispatch.sent_at,dispatch.ticket
                 """).param("id",id).query((r,n) -> obj("job",r.getObject(1,UUID.class),"model",r.getString(2),
                 "phase",r.getObject(3)==null?"INVESTIGATION":"CODING","dispatch",r.getObject(4,UUID.class),
                 "step",r.getInt(5),"sentAt",r.getObject(6,OffsetDateTime.class),"settledAt",r.getObject(7,OffsetDateTime.class),
                 "outcome",r.getString(8),"inputTokens",nullableInt(r,9),"outputTokens",nullableInt(r,10),
-                "reservedMicrodollars",r.getLong(11),"diagnostic",r.getString(12),"tool",r.getString(13),
-                "toolReceiptStatus",r.getString(14),"roundTripMillis",r.getObject(15,Long.class))).list();
+                "reservedMicrodollars",r.getLong(11),"diagnostic",r.getString(12),"providerStatus",nullableInt(r,13),
+                "tool",r.getString(14),"toolReceiptStatus",r.getString(15),"roundTripMillis",r.getObject(16,Long.class))).list();
         var failureContext = jdbc.sql("SELECT failure_context::text FROM diagnosis_job WHERE incident_id=:id " +
                 "ORDER BY generation DESC LIMIT 1").param("id",id).query(String.class).optional()
                 .map(IncidentReporting::json).orElse(null);

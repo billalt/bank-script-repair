@@ -11,25 +11,29 @@ import org.springframework.web.server.ResponseStatusException;
 
 class InvestigationContractTest {
     @Test void retriesOnlyEligibleTerminalAttemptsAndLegacyWorkerLimitIsBounded() {
-        assertTrue(retryableInvestigationAttempt("ABSTAINED", null, 10, false));
-        assertTrue(retryableInvestigationAttempt("EXPIRED", "RECOVERY_LIMIT", 10, false));
+        assertTrue(retryableInvestigationAttempt("ABSTAINED", null, 10, false, false));
+        assertTrue(retryableInvestigationAttempt("EXPIRED", "RECOVERY_LIMIT", 10, false, false));
         for (var reason : List.of("CONTEXT_LIMIT", "BUDGET_LIMIT", "RATE_LIMIT", "CONCURRENCY_LIMIT")) {
-            assertTrue(retryableInvestigationAttempt("BLOCKED", reason, 7, true), reason);
-            assertFalse(retryableInvestigationAttempt("BLOCKED", reason, 7, false), reason + " unsettled");
+            assertTrue(retryableInvestigationAttempt("BLOCKED", reason, 7, true, false), reason);
+            assertFalse(retryableInvestigationAttempt("BLOCKED", reason, 7, false, false), reason + " unsettled");
         }
-        assertTrue(retryableInvestigationAttempt("BLOCKED", "WORKER_LIMIT", 7, true));
-        assertFalse(retryableInvestigationAttempt("BLOCKED", "WORKER_LIMIT", 10, true));
-        assertFalse(retryableInvestigationAttempt("BLOCKED", "WORKER_LIMIT", 7, false));
+        assertTrue(retryableInvestigationAttempt("BLOCKED", "WORKER_LIMIT", 7, true, false));
+        assertFalse(retryableInvestigationAttempt("BLOCKED", "WORKER_LIMIT", 10, true, false));
+        assertFalse(retryableInvestigationAttempt("BLOCKED", "WORKER_LIMIT", 7, false, false));
+        assertTrue(retryableInvestigationAttempt("BLOCKED", "PROVIDER_FAILED", 2, true, true));
+        assertFalse(retryableInvestigationAttempt("BLOCKED", "PROVIDER_FAILED", 0, true, true));
+        assertFalse(retryableInvestigationAttempt("BLOCKED", "PROVIDER_FAILED", 2, true, false));
+        assertFalse(retryableInvestigationAttempt("BLOCKED", "PROVIDER_FAILED", 2, false, true));
         for (var state : List.of("COMPLETED", "QUEUED", "RUNNING", "CANCELLED", "unknown")) {
-            assertFalse(retryableInvestigationAttempt(state, null, 0, true), state);
+            assertFalse(retryableInvestigationAttempt(state, null, 0, true, false), state);
         }
-        assertFalse(retryableInvestigationAttempt("BLOCKED", "CORRECTION_EXHAUSTED", 7, true));
-        assertFalse(retryableInvestigationAttempt(null, null, 0, true));
+        assertFalse(retryableInvestigationAttempt("BLOCKED", "CORRECTION_EXHAUSTED", 7, true, false));
+        assertFalse(retryableInvestigationAttempt(null, null, 0, true, false));
     }
 
     @Test void stopReasonsRemainSpecificAndTypedForDurableJobHistory() throws Exception {
         assertEquals(List.of("CONTEXT_LIMIT", "TURN_LIMIT", "CORRECTION_EXHAUSTED", "BUDGET_LIMIT",
-                        "RATE_LIMIT", "CONCURRENCY_LIMIT"),
+                        "RATE_LIMIT", "CONCURRENCY_LIMIT", "PROVIDER_SCHEMA_INVALID"),
                 java.util.Arrays.stream(StopReason.values()).map(Enum::name).toList());
         var stop = FailureEvent.JSON.readValue("{\"reason\":\"CONTEXT_LIMIT\"}", InvestigationController.Stop.class);
         assertEquals(StopReason.CONTEXT_LIMIT, stop.reason());
@@ -46,7 +50,51 @@ class InvestigationContractTest {
         assertEquals(Diagnostic.OFFLINE_SCENARIO_UNSUPPORTED, decision.diagnostic());
     }
 
+    @Test void acceptsAndKeepsOfflineFixtureFailuresDistinctFromProviderFailures() throws Exception {
+        var decision = FailureEvent.JSON.readValue("""
+                {"ticket":"00000000-0000-0000-0000-000000000001","outcome":"PROVIDER_FAILED",
+                 "action":null,"inputUsed":0,"outputUsed":0,"diagnostic":"OFFLINE_FIXTURE_FAILURE"}
+                """, Decision.class);
+        assertEquals(ModelOutcome.PROVIDER_FAILED, decision.outcome());
+        assertEquals(Diagnostic.OFFLINE_FIXTURE_FAILURE, decision.diagnostic());
+        assertNotEquals(Diagnostic.PROVIDER_PROTOCOL, decision.diagnostic());
+        assertNotEquals(Diagnostic.PROVIDER_RESPONSE_PARSE, decision.diagnostic());
+        assertEquals("OFFLINE_FIXTURE_FAILURE", FailureEvent.JSON.valueToTree(decision)
+                .path("diagnostic").asText());
+    }
+
+    @Test void providerStatusIsOptionalForLegacyDecisionsAndBoundedForNewOnes() throws Exception {
+        var legacy = FailureEvent.JSON.readValue("""
+                {"ticket":"00000000-0000-0000-0000-000000000001","outcome":"PROVIDER_FAILED",
+                 "action":null,"inputUsed":0,"outputUsed":0,"diagnostic":"PROVIDER_HTTP_TERMINAL"}
+                """, Decision.class);
+        assertNull(legacy.providerStatus());
+        var current = FailureEvent.JSON.readValue("""
+                {"ticket":"00000000-0000-0000-0000-000000000001","outcome":"PROVIDER_FAILED",
+                 "action":null,"inputUsed":0,"outputUsed":0,"diagnostic":"PROVIDER_PERMISSION","providerStatus":403}
+                """, Decision.class);
+        assertEquals(403, current.providerStatus());
+        var serialized = FailureEvent.JSON.valueToTree(current);
+        assertEquals("PROVIDER_PERMISSION", serialized.path("diagnostic").asText());
+        assertEquals(403, serialized.path("providerStatus").asInt());
+        var outbound = new Decision(UUID.fromString("00000000-0000-0000-0000-000000000001"),
+                ModelOutcome.PROVIDER_FAILED, null, 0, 0, Diagnostic.PROVIDER_PERMISSION, 403);
+        var outboundJson = FailureEvent.JSON.valueToTree(outbound);
+        assertEquals("PROVIDER_PERMISSION", outboundJson.path("diagnostic").asText());
+        assertEquals(403, outboundJson.path("providerStatus").asInt());
+    }
+
     @Test void rejectsPathsUrlsUnknownFieldsAndCredentialLiterals() {
+        assertFalse(containsCredential("static final String PASSWORD = \"#password\";"),
+                "A CSS selector constant named PASSWORD is not a credential value");
+        for (var selector : List.of("#password", "input[name='password']", ".password-field", "[type=password]"))
+            assertFalse(containsCredential("static final String PASSWORD = \"" + selector + "\";"), selector);
+        for (var secret : List.of("String password = \"synthetic-secret-value\";",
+                "String apiKey = \"sk-test-" + "x".repeat(32) + "\";",
+                "String authorization = \"Bearer synthetic-secret-value\";",
+                "String accessToken = \"synthetic-secret-value\";"))
+            assertTrue(containsCredential(secret), secret);
+        assertTrue(containsCredential("sk-proj-" + "x".repeat(32)));
         for (var args : List.of("""
                 {"file":"../../Bank.java","first":1,"last":1}
                 """, """

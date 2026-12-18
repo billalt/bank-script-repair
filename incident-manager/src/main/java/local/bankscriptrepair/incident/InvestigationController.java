@@ -28,7 +28,19 @@ import static local.bankscriptrepair.incident.InvestigationContract.*;
 @RequestMapping("/internal/v1/investigation")
 @ConditionalOnProperty(name = "incident.investigation.enabled", havingValue = "true")
 class InvestigationController {
-    record Retry(UUID requestId) {}
+    static final class Retry {
+        private UUID requestId;
+        private Boolean providerReady;
+        public Retry() {}
+        Retry(UUID requestId) { this(requestId, false); }
+        Retry(UUID requestId, Boolean providerReady) { this.requestId=requestId; this.providerReady=providerReady; }
+        UUID requestId() { return requestId; }
+        Boolean providerReady() { return providerReady; }
+        public UUID getRequestId() { return requestId; }
+        public void setRequestId(UUID value) { requestId=value; }
+        public Boolean getProviderReady() { return providerReady; }
+        public void setProviderReady(Boolean value) { providerReady=value; }
+    }
     record Stop(StopReason reason) {}
     record LimitCode(String code) {}
     private final InvestigationQueue queue;
@@ -63,7 +75,7 @@ class InvestigationController {
     ResponseEntity<InvestigationQueue.Admission> retry(@PathVariable("job") UUID job, HttpServletRequest request) {
         authorize(request, operator);
         var retry = body(request, Retry.class);
-        return noStore(queue.retry(job, retry.requestId()));
+        return noStore(queue.retry(job, retry.requestId(), Boolean.TRUE.equals(retry.providerReady())));
     }
 
     @GetMapping("/{id}/status")

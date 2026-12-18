@@ -96,7 +96,7 @@ class InvestigationQueue {
     }
 
     @Transactional
-    public Admission retry(UUID priorId, UUID requestId) {
+    public Admission retry(UUID priorId, UUID requestId, boolean providerReady) {
         if (requestId == null) throw RepairQueue.invalid();
         var prior = job(priorId, true);
         if (prior.parent() != null) throw RepairQueue.conflict();
@@ -104,7 +104,7 @@ class InvestigationQueue {
                 .param("id", priorId).query(Integer.class).single();
         boolean settled = jdbc.sql("SELECT count(*) FILTER (WHERE settled_at IS NULL)=0 FROM investigation_turn WHERE job_id=:id")
                 .param("id", priorId).query(Boolean.class).single();
-        if (!retryableInvestigationAttempt(prior.state(), prior.reason(), priorTurns, settled))
+        if (!retryableInvestigationAttempt(prior.state(), prior.reason(), priorTurns, settled, providerReady))
             throw RepairQueue.conflict();
         var binding = binding(prior.diagnosis());
         if (!active(binding) || !pinMatches(prior, binding)) throw RepairQueue.conflict();
@@ -257,6 +257,7 @@ class InvestigationQueue {
         var last = last(id);
         require(decision.outcome() != null && within(decision.inputUsed(), INPUT_CAP)
                 && within(decision.outputUsed(), OUTPUT_CAP)
+                && (decision.providerStatus() == null || decision.providerStatus() >= 100 && decision.providerStatus() <= 599)
                 && (decision.outcome() != ModelOutcome.SUCCESS || decision.diagnostic() == null)
                 && ((decision.outcome() == ModelOutcome.SUCCESS) == (decision.action() != null)));
         if (last == null || last.fence() != lease.fence() || !last.ticket().equals(decision.ticket()))
@@ -272,11 +273,13 @@ class InvestigationQueue {
                         AND input_used IS NOT DISTINCT FROM CAST(:input AS integer)
                         AND output_used IS NOT DISTINCT FROM CAST(:output AS integer)
                         AND diagnostic IS NOT DISTINCT FROM CAST(:diagnostic AS varchar)
+                        AND provider_status IS NOT DISTINCT FROM CAST(:providerStatus AS integer)
                     FROM investigation_turn WHERE ticket=:ticket
                     """).param("action", decision.action() == null ? null : json(decision.action()))
                     .param("outcome", decision.outcome().name())
                     .param("input", decision.inputUsed()).param("output", decision.outputUsed())
                     .param("diagnostic", decision.diagnostic() == null ? null : decision.diagnostic().name())
+                    .param("providerStatus", decision.providerStatus())
                     .param("ticket", last.ticket()).query(Boolean.class).single();
             if (!identical) throw RepairQueue.conflict();
             return null;
@@ -296,10 +299,11 @@ class InvestigationQueue {
         boolean correctable = outcome == ModelOutcome.INVALID_OUTPUT && diagnostic != null && diagnostic.correctable();
         jdbc.sql("""
                 UPDATE investigation_turn SET settled_at=clock_timestamp(), outcome=:outcome, action=CAST(:action AS jsonb),
-                    input_used=:input,output_used=:output,diagnostic=:diagnostic WHERE ticket=:ticket
+                    input_used=:input,output_used=:output,diagnostic=:diagnostic,provider_status=:providerStatus WHERE ticket=:ticket
                 """).param("outcome", correctable ? CORRECTABLE_OUTPUT : outcome.name()).param("action", action)
                 .param("input", decision.inputUsed()).param("output", decision.outputUsed())
-                .param("diagnostic", diagnostic == null ? null : diagnostic.name()).param("ticket", last.ticket()).update();
+                .param("diagnostic", diagnostic == null ? null : diagnostic.name())
+                .param("providerStatus", decision.providerStatus()).param("ticket", last.ticket()).update();
         if (correctable) {
             var correction = correction(id, last.step());
             if (correction.remainingAttempts() == 0) {

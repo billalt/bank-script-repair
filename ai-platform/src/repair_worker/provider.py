@@ -1,15 +1,22 @@
 import json
 import logging
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
 import httpx
-from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI
+from openai import (APIConnectionError, APIError, APIResponseValidationError, APIStatusError,
+                    APITimeoutError, AsyncOpenAI)
 from pydantic import BaseModel
 
 
 APPROVED_MODELS = frozenset(("gpt-6.2-sol", "gpt-5.4-mini"))
+_response_status: ContextVar[int | None] = ContextVar("provider_response_status", default=None)
+
+
+async def _capture_response_status(response: httpx.Response):
+    _response_status.set(response.status_code)
 
 
 @dataclass(frozen=True)
@@ -25,6 +32,56 @@ class Reply:
     diagnostic: str | None = None
     cache_write_input_tokens: int | None = None
     reasoning_tokens: int | None = None
+    provider_status: int | None = None
+
+
+class SchemaContractError(ValueError):
+    """A local response model cannot be represented by the strict API schema contract."""
+
+
+def strict_json_schema(model: type[BaseModel]) -> dict:
+    schema = model.model_json_schema()
+
+    def normalize(node):
+        if isinstance(node, list):
+            return [normalize(value) for value in node]
+        if not isinstance(node, dict):
+            return node
+        node.pop("default", None)
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            node["required"] = list(properties)
+            node["additionalProperties"] = False
+        for value in node.values():
+            normalize(value)
+        return node
+
+    normalized = normalize(schema)
+    validate_strict_schema(normalized)
+    return normalized
+
+
+def validate_strict_schema(schema: dict) -> None:
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        raise SchemaContractError("Root schema must be an object")
+
+    def visit(node):
+        if isinstance(node, list):
+            for value in node:
+                visit(value)
+            return
+        if not isinstance(node, dict):
+            return
+        properties = node.get("properties")
+        if properties is not None:
+            if not isinstance(properties, dict) or node.get("additionalProperties") is not False:
+                raise SchemaContractError("Object must forbid additional properties")
+            if set(node.get("required", ())) != set(properties):
+                raise SchemaContractError("Every object property must be required")
+        for value in node.values():
+            visit(value)
+
+    visit(schema)
 
 
 class Provider(Protocol):
@@ -47,29 +104,48 @@ class OpenAIProvider:
         self.client = AsyncOpenAI(api_key=key, base_url="https://api.openai.com/v1",
                                   max_retries=0, timeout=45,
                                   http_client=httpx.AsyncClient(trust_env=False, follow_redirects=False,
-                                                               timeout=httpx.Timeout(45, connect=4)))
+                                                               timeout=httpx.Timeout(45, connect=4),
+                                                               event_hooks={"response": [_capture_response_status]}))
 
     async def complete(self, model, system, data, schema, output_cap):
         if model not in APPROVED_MODELS:
             return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_MODEL")
+        wire_schema = strict_json_schema(schema)
+        _response_status.set(None)
         try:
             options = {} if self.reasoning_effort is None else {"reasoning": {"effort": self.reasoning_effort}}
             response = await self.client.responses.create(
                 model=model, instructions=system, input=data, max_output_tokens=output_cap,
                 store=False, service_tier="default", tools=[],
                 text={"format": {"type": "json_schema", "name": schema.__name__.lower() + "_v1",
-                                 "strict": True, "schema": schema.model_json_schema()}}, **options,
+                                 "strict": True, "schema": wire_schema}}, **options,
             )
-        except APIConnectionError:
-            return Reply("RETRYABLE", diagnostic="PROVIDER_CONNECTION")
+        except APITimeoutError:
+            return Reply("RETRYABLE", diagnostic="PROVIDER_TIMEOUT", provider_status=_response_status.get())
         except APIStatusError as error:
-            if error.status_code in (408, 429) or error.status_code >= 500:
+            status = error.status_code if 100 <= error.status_code <= 599 else None
+            if error.status_code == 408:
+                return Reply("RETRYABLE", diagnostic="PROVIDER_TIMEOUT", provider_status=status)
+            if error.status_code == 429:
                 header = error.response.headers.get("retry-after", "")
                 delay = min(30, int(header)) if header.isascii() and header.isdecimal() and len(header) <= 4 else None
-                return Reply("RETRYABLE", retry_after=delay, diagnostic="PROVIDER_HTTP_RETRYABLE")
-            return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_HTTP_TERMINAL")
+                return Reply("RETRYABLE", retry_after=delay, diagnostic="PROVIDER_RATE_LIMIT", provider_status=status)
+            if error.status_code >= 500:
+                return Reply("RETRYABLE", diagnostic="PROVIDER_UNAVAILABLE", provider_status=status)
+            category = {401: "PROVIDER_AUTHENTICATION", 403: "PROVIDER_PERMISSION"}.get(
+                error.status_code, "PROVIDER_INVALID_REQUEST")
+            return Reply("PROVIDER_FAILED", diagnostic=category, provider_status=status)
+        except APIResponseValidationError as error:
+            response = getattr(error, "response", None)
+            status = getattr(response, "status_code", None)
+            return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_RESPONSE_PARSE",
+                         provider_status=status if type(status) is int and 100 <= status <= 599 else None)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_RESPONSE_PARSE", provider_status=_response_status.get())
+        except APIConnectionError:
+            return Reply("RETRYABLE", diagnostic="PROVIDER_UNAVAILABLE", provider_status=_response_status.get())
         except APIError:
-            return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_PROTOCOL")
+            return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_PROTOCOL", provider_status=_response_status.get())
 
         usage = response.usage
         details = getattr(usage, "input_tokens_details", None)
@@ -112,6 +188,6 @@ class OpenAIProvider:
 
 
 def input_cap(system, data, schema):
-    schema_bytes = json.dumps(schema.model_json_schema(), ensure_ascii=True, separators=(",", ":")).encode()
+    schema_bytes = json.dumps(strict_json_schema(schema), ensure_ascii=True, separators=(",", ":")).encode()
     # Byte counting bounds tokenization for these ASCII prompts. Reserve framing overhead as well.
     return len(system.encode("ascii")) + len(data.encode("ascii")) + len(schema_bytes) + 1024

@@ -42,6 +42,7 @@ case "${1:-help}" in
       test)
         if [ -x ai-platform/.venv/bin/python ]; then
           ai-platform/.venv/bin/python -B -m unittest discover -s ai-platform/tests -p test_investigation.py
+          ai-platform/.venv/bin/python -B -m unittest discover -s ai-platform/tests -p test_provider.py
           ai-platform/.venv/bin/python -B -m unittest discover -s ai-platform/tests -p test_java_repair.py
           PYTHONPATH=ai-platform/src:infrastructure/local:ai-platform/tests ai-platform/.venv/bin/python -B -m unittest discover -s infrastructure/local -p test_demo.py
           PYTHONPATH=ai-platform/src:infrastructure/local ai-platform/.venv/bin/python -B -m unittest discover -s infrastructure/local -p test_demo_models.py
@@ -49,6 +50,7 @@ case "${1:-help}" in
           PYTHONPATH=infrastructure/local python3 -B -m unittest infrastructure.local.test_dev.LifecycleTest.test_live_budget_is_persisted_and_applied_to_both_agents_and_shared_ledger infrastructure.local.test_dev.LifecycleTest.test_live_budget_configuration_survives_restart_from_managed_state
         else
           (cd ai-platform && uv run --locked --no-dev python -B -m unittest discover -s tests -p test_investigation.py)
+          (cd ai-platform && uv run --locked --no-dev python -B -m unittest discover -s tests -p test_provider.py)
           (cd ai-platform && uv run --locked --no-dev python -B -m unittest discover -s tests -p test_java_repair.py)
           PYTHONPATH=ai-platform/src:infrastructure/local:ai-platform/tests uv run --project ai-platform --locked --no-dev python -B -m unittest discover -s infrastructure/local -p test_demo.py
           PYTHONPATH=ai-platform/src:infrastructure/local uv run --project ai-platform --locked --no-dev python -B -m unittest discover -s infrastructure/local -p test_demo_models.py

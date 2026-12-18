@@ -1,6 +1,7 @@
 import asyncio
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from urllib.error import HTTPError
@@ -89,6 +90,53 @@ class DemoTest(unittest.TestCase):
             "fake", demo.HISTORICAL_GUIDANCE, json.dumps(context), None, 100))
         self.assertEqual("SUCCESS", reply.outcome)
         self.assertEqual({"historical-candidate": 0.8}, report["historicalMatches"])
+
+    def test_collector_trusted_selector_metadata_is_visible_to_offline_fixture_without_html_expansion(self):
+        class Provider:
+            async def complete(self, *args):
+                return Reply("SUCCESS", "{}", input_tokens=0, output_tokens=0)
+
+        token = "selector-beyond-preview"
+        packet = [{"kind": "RUNTIME", "status": "OK", "evidence": "c1",
+                   "runtime": {"frames": [{"site": "SCRIPT_ENTRY", "line": 1}]}},
+                  {"kind": "SOURCE", "status": "OK", "evidence": "c2", "file": "f0",
+                   "first": 1, "last": 1, "role": "ENTRY", "lines": ["use LOGIN_FORM"]},
+                  {"kind": "SNAPSHOT", "status": "OK", "evidence": "c4",
+                   "sanitizedHtml": "<main>preview only</main>", "selectorTokens": [
+                       {"tag": "form", "attribute": "id", "token": token, "provenance": "TRUSTED_LITERAL"}]}]
+        context = {"evidenceOverview": {"collectedEvidence": packet,
+                                       "collectedEvidenceProvenance": {"sourceRevision": "a" * 40,
+                                                                        "manifestSha256": "b" * 64,
+                                                                        "digest": "c" * 64,
+                                                                        "sourceFiles": {"f0": {"path": "Bank.java"}}}}}
+        report = {}
+        meter = demo.Meter(Provider(), report, False, require_collector=True)
+        reply = asyncio.run(meter.complete("fake", "instructions", json.dumps(context), None, 100))
+        self.assertEqual("SUCCESS", reply.outcome)
+        self.assertEqual(["c4"], report["collectorContext"]["trustedSelectorEvidence"])
+        self.assertEqual([token], report["collectorContext"]["trustedSelectorTokens"])
+        self.assertNotIn(token, report["collectorContext"].get("sanitizedHtml", ""))
+
+    def test_python_emitted_diagnostics_are_in_the_incident_manager_contract(self):
+        java_contract = (demo.ROOT / "incident-manager/src/main/java/local/bankscriptrepair/incident/InvestigationContract.java").read_text()
+        match = re.search(r"enum Diagnostic\s*\{(.*?)\n\s*boolean correctable", java_contract, re.DOTALL)
+        self.assertIsNotNone(match)
+        accepted = set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", match.group(1)))
+        python_sources = [
+            demo.ROOT / "ai-platform/src/repair_worker/investigation.py",
+            demo.ROOT / "ai-platform/src/repair_worker/provider.py",
+            demo.ROOT / "ai-platform/src/repair_worker/worker.py",
+            demo.ROOT / "infrastructure/local/demo_models.py",
+        ]
+        for diagnostic in ("OFFLINE_FIXTURE_FAILURE", "OFFLINE_SCENARIO_UNSUPPORTED",
+                           "PROVIDER_TIMEOUT", "PROVIDER_RATE_LIMIT", "PROVIDER_UNAVAILABLE",
+                           "PROVIDER_RESPONSE_PARSE", "PROVIDER_PROTOCOL", "OUTPUT_TOKEN_LIMIT",
+                           "OUTPUT_CONTENT_FILTER", "PROVIDER_REFUSAL", "PROVIDER_RESPONSE_STATE",
+                           "OUTPUT_USAGE_MISSING", "OUTPUT_NO_FINAL", "OUTPUT_AMBIGUOUS_FINAL",
+                           "INVESTIGATION_DUPLICATE_REQUEST"):
+            with self.subTest(diagnostic=diagnostic):
+                self.assertTrue(any(diagnostic in path.read_text() for path in python_sources), diagnostic)
+                self.assertIn(diagnostic, accepted, f"Incident Manager must accept and report {diagnostic}")
 
     def test_pinned_inventory_includes_test_updated_by_offline_selector_repair(self):
         self.assertIn(

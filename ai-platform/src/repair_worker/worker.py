@@ -160,7 +160,7 @@ def build_workflow(api, provider):
             async with asyncio.timeout(45):
                 reply = await provider.complete(claim["model"], instructions, data, schema, limit)
         except TimeoutError:
-            reply = Reply("RETRYABLE")
+            reply = Reply("RETRYABLE", diagnostic="PROVIDER_TIMEOUT")
         output = None
         outcome = reply.outcome
         if outcome == "SUCCESS":
@@ -178,7 +178,9 @@ def build_workflow(api, provider):
                   "requestId": reply.request_id if re.fullmatch(r"(?:req|msg)_[A-Za-z0-9_-]{1,92}", reply.request_id or "") else None,
                   "inputUsed": reply.input_tokens if reply.input_tokens is not None and 0 <= reply.input_tokens <= cap else None,
                   "outputUsed": reply.output_tokens if reply.output_tokens is not None and 0 <= reply.output_tokens <= limit else None,
-                  "retryAfter": min(30, (reply.retry_after or 2) + random.randint(1, 3)) if outcome == "RETRYABLE" else None}
+                  "retryAfter": min(30, (reply.retry_after or 2) + random.randint(1, 3)) if outcome == "RETRYABLE" else None,
+                  "diagnostic": reply.diagnostic,
+                  "providerStatus": reply.provider_status}
         try:
             await api.call("result", claim, result)
         except ApiFailure as error:

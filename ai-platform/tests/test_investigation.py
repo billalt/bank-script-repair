@@ -825,8 +825,11 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         packet["items"].append({"id": "c9", "kind": "SNAPSHOT", "status": "OK",
                                 "sourceRevision": "revision", "manifestSha256": "a" * 64,
                                 "digest": "e" * 64,
-                                "data": {"selectorTokens": [{"token": "form-id",
-                                    "provenance": "TRUSTED_LITERAL"}],
+                                "data": {"selectorTokens": [
+                                    {"token": "form-id", "tag": "form", "attribute": "id",
+                                     "provenance": "TRUSTED_LITERAL"},
+                                    *[{"token": f"alias-{index}", "tag": "div", "attribute": "id",
+                                       "provenance": "SANITIZED_ALIAS"} for index in range(23)]],
                                          "sanitizedHtml": "<form id=\"form-id\">"}})
         items = collected_context_items(packet)
         order = [(item.variants[0].get("kind"), item.variants[0].get("role")) for item in items]
@@ -846,6 +849,13 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         visible = json.loads(content)["evidenceOverview"]["collectedEvidence"]
         visible_roles = [item["role"] for item in visible if "role" in item]
         self.assertIn("FAILURE_REFERENCE", visible_roles)
+        snapshot, = [item for item in visible if item.get("kind") == "SNAPSHOT"]
+        self.assertIn("form-id", [token["token"] for token in snapshot["selectorTokens"]])
+        self.assertEqual(24, snapshot["selectorTokenSummary"]["sanitizedAliasCount"] +
+                         snapshot["selectorTokenSummary"]["trustedLiteralCount"] +
+                         snapshot["selectorTokenSummary"]["unknownCount"])
+        self.assertTrue(snapshot["selectorTokenSummary"]["truncated"])
+        self.assertNotIn("sanitizedHtml", snapshot, "Structured metadata avoids repeating the HTML preview")
 
     def test_source_excerpt_never_cites_a_line_clipped_mid_line(self):
         item = {"evidence": "e1", "file": "f1", "digest": "d" * 64, "first": 42, "last": 42,
@@ -1056,7 +1066,7 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sourceRevision", items[1])
         self.assertNotIn("manifestSha256", items[1])
         self.assertEqual(3, len(items[1]["lines"]))
-        self.assertEqual(["SANITIZED_ALIAS", "TRUSTED_LITERAL"],
+        self.assertEqual(["TRUSTED_LITERAL", "SANITIZED_ALIAS"],
                          [token["provenance"] for token in items[2]["selectorTokens"]])
         self.assertNotIn("sanitizedHtml", items[2], "Structured selector evidence must not duplicate HTML bytes")
         self.assertNotIn("h-1", json.dumps(items))

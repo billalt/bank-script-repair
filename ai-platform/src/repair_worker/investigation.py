@@ -15,7 +15,7 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .provider import APPROVED_MODELS, OpenAIProvider, Reply, input_cap
+from .provider import APPROVED_MODELS, OpenAIProvider, Reply, SchemaContractError, input_cap, strict_json_schema
 from .context_budget import ContextItem, action_arguments, allocate_context, historical_items
 from .worker import ApiFailure, payload, strict_object
 from .knowledge import HISTORICAL_GUIDANCE, History, LocalEmbedding, ingest, pack_history
@@ -744,7 +744,27 @@ def collected_context_items(packet):
             record["observation"] = data.get("observation")
             record["contentSha256"] = data.get("contentSha256")
             tokens = data.get("selectorTokens", [])
-            record["selectorTokens"] = tokens
+            if isinstance(tokens, list):
+                valid = [token for token in tokens if isinstance(token, dict)]
+                # Keep critical trusted literals first and compact the context
+                # representation. Full verified token metadata remains in the
+                # durable packet; this prevents a busy page's many attributes
+                # from making the entire snapshot evidence item unallocatable
+                # on a later, larger-schema turn.
+                valid.sort(key=lambda token: (
+                    token.get("provenance") != "TRUSTED_LITERAL",
+                    token.get("tag") != "form",
+                    token.get("attribute") not in {"id", "name"},
+                ))
+                record["selectorTokens"] = valid[:2]
+                record["selectorTokenSummary"] = {
+                    "trustedLiteralCount": sum(token.get("provenance") == "TRUSTED_LITERAL" for token in valid),
+                    "sanitizedAliasCount": sum(token.get("provenance") == "SANITIZED_ALIAS" for token in valid),
+                    "unknownCount": sum(token.get("provenance") == "UNKNOWN" for token in valid),
+                    "truncated": len(valid) > 2,
+                }
+            else:
+                record["selectorTokens"] = []
             # Verified attribute tokens are the structured, citation-grade
             # representation of these same HTML attributes. Avoid charging
             # the context twice for the duplicated HTML source; retain HTML
@@ -986,6 +1006,10 @@ def build_graph(api, provider, *, repair=False, history=None):
                              state["claim"].get("collectedEvidence"))
         if context is None:
             return await stop(state, "CONTEXT_LIMIT")
+        try:
+            strict_json_schema(decision_schema)
+        except SchemaContractError:
+            return await stop(state, "PROVIDER_SCHEMA_INVALID")
         system = instructions + " " + HISTORICAL_GUIDANCE if '"untrustedHistoricalRepairs":' in context else instructions
         started = monotonic()
         try:
@@ -1012,7 +1036,9 @@ def build_graph(api, provider, *, repair=False, history=None):
             # durable worker with an unsettled reservation. Log only the
             # exception type; request bodies and evidence stay private.
             print(f"investigation provider exception type={type(error).__name__}", flush=True)
-            reply = Reply("PROVIDER_FAILED", diagnostic="PROVIDER_PROTOCOL")
+            fixture = os.environ.get("AI_EXECUTION_MODE", "offline") == "offline"
+            reply = Reply("PROVIDER_FAILED", diagnostic="OFFLINE_FIXTURE_FAILURE" if fixture
+                          else "PROVIDER_PROTOCOL")
         action = None
         outcome, diagnostic = reply.outcome, reply.diagnostic
         usage = (reply.input_tokens, reply.output_tokens)
@@ -1028,7 +1054,8 @@ def build_graph(api, provider, *, repair=False, history=None):
                 outcome = "INVALID_OUTPUT"
                 diagnostic = "INVESTIGATION_DUPLICATE_REQUEST"
         report = {"ticket": ticket["ticket"], "outcome": outcome, "action": action,
-                  "inputUsed": usage[0], "outputUsed": usage[1], "diagnostic": diagnostic}
+                  "inputUsed": usage[0], "outputUsed": usage[1], "diagnostic": diagnostic,
+                  "providerStatus": reply.provider_status}
         rejected = await api.call("record", state["claim"], report)
         if rejected is not None:
             correction = rejected["correction"]

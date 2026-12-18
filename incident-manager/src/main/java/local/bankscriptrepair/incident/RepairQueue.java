@@ -74,7 +74,8 @@ class RepairQueue {
     static final int MAX_JOB_OUTPUT_TOKENS = 5 * (1000 + 2000);
     record Ticket(UUID ticket, int inputCap, int outputCap) {}
     record ModelResult(UUID ticket, Outcome outcome, Assessment assessment, Suggestion suggestion,
-                       String requestId, Integer inputUsed, Integer outputUsed, Integer retryAfter) {}
+                       String requestId, Integer inputUsed, Integer outputUsed, Integer retryAfter,
+                       String diagnostic, Integer providerStatus) {}
 
     RepairQueue(JdbcClient jdbc, ActivationLedger ledger, RepairEvidence evidence, SharedAiBudget sharedBudget,
                 @Value("${incident.repair.enabled:false}") boolean enabled,
@@ -300,6 +301,9 @@ class RepairQueue {
         if (result.ticket() == null || result.outcome() == null
                 || (result.requestId() != null && !result.requestId().matches("(?:req|msg)_[A-Za-z0-9_-]{1,92}"))
                 || outOfBounds(result.inputUsed(), 16000) || outOfBounds(result.outputUsed(), 2000)
+                || outOfBounds(result.providerStatus(), 599) || result.providerStatus() != null && result.providerStatus() < 100
+                || result.diagnostic() != null && !java.util.Arrays.stream(InvestigationContract.Diagnostic.values())
+                    .anyMatch(value -> value.name().equals(result.diagnostic()))
                 || outOfBounds(result.retryAfter(), 30)) throw invalid();
         String hash = RepairEvidence.digest(json(result).getBytes(StandardCharsets.UTF_8));
         var ticket = jdbc.sql("""
@@ -335,9 +339,12 @@ class RepairQueue {
         }
         jdbc.sql("""
                 UPDATE repair_send SET settled_at=clock_timestamp(),result_digest=:hash,outcome=:outcome,
-                    request_id=:request,input_used=:input,output_used=:output WHERE ticket=:ticket
+                    request_id=:request,input_used=:input,output_used=:output,diagnostic=:diagnostic,
+                    provider_status=:providerStatus WHERE ticket=:ticket
                 """).param("hash", hash).param("outcome", result.outcome().name()).param("request", result.requestId())
-                .param("input", result.inputUsed()).param("output", result.outputUsed()).param("ticket", result.ticket()).update();
+                .param("input", result.inputUsed()).param("output", result.outputUsed())
+                .param("diagnostic", result.diagnostic()).param("providerStatus", result.providerStatus())
+                .param("ticket", result.ticket()).update();
     }
 
     @Transactional
