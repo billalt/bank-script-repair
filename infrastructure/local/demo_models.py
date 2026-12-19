@@ -953,7 +953,7 @@ class CompactRepairFixture:
                     "decision": "NEEDS_MORE_EVIDENCE",
                     "question": "Inspect the related V2 integration expectations before changing shared login behavior.",
                     "requests": [{"tool": "READ_SOURCE", "arguments": {
-                        "file": test_file["id"], "first": 224, "last": 243}}],
+                        "file": test_file["id"], "first": 240, "last": 240}}],
                 })
             direct_test = next(item for item in evidence_items if item.get("kind") == "SOURCE"
                                and item.get("role") == "RELATED_TEST"

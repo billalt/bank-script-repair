@@ -53,11 +53,11 @@ class DemoModelsTest(unittest.TestCase):
         self.assertEqual("READ_SOURCE", decision["arguments"]["requests"][0]["tool"])
 
         context["untrustedEvidence"] = [{"step": 1,
-            "choice": {"tool": "READ_SOURCE", "arguments": {"file": "f1", "first": 224, "last": 243}},
+            "choice": {"tool": "READ_SOURCE", "arguments": {"file": "f1", "first": 240, "last": 240}},
             "receipt": {"id": "r-e1", "status": "OK", "sourceRanges": [
-                {"file": "f1", "first": 224, "last": 243}],
-                "data": {"file": test_file, "range": {"file": "f1", "first": 224, "last": 243},
-                    "lines": [*(source_lines * 4), '        if (layout.equals("v1")) {', "}", "", ""]}}}]
+                {"file": "f1", "first": 240, "last": 240}],
+                "data": {"file": test_file, "range": {"file": "f1", "first": 240, "last": 240},
+                    "lines": ['        if (layout.equals("v1")) {']}}}]
         second = asyncio.run(fixture.complete("gpt-6.2-sol", "instructions", json.dumps(context), None, 1600))
         decision, error = parse_compact_coding_decision(second.text)
         self.assertIsNone(error)
