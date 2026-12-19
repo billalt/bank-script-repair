@@ -17,7 +17,7 @@ import static local.bankscriptrepair.incident.InvestigationContract.*;
 final class JavaRepairWorkspace {
     private static final java.util.regex.Pattern EDITABLE = java.util.regex.Pattern.compile(
             "(?:bank-scripts/[A-Za-z0-9_][-A-Za-z0-9_.]{0,63}/)?src/(?:main|test)/java/.+");
-    private static final java.util.regex.Pattern EVIDENCE_ID = java.util.regex.Pattern.compile("(?:r-)?e(?:[1-9]|10)");
+    private static final java.util.regex.Pattern EVIDENCE_ID = java.util.regex.Pattern.compile("(?:r-)?(?:e(?:[1-9]|10)|c(?:[1-9]|1[0-6]))");
     private static final int MAX_PATCH_BYTES = 48000;
 
     record Edit(String file, int first, int last, String evidence, List<String> lines) {}

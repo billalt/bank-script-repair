@@ -23,14 +23,16 @@ class InvestigationSourceDiscoveryTest {
 
     @Test void collectorSelectorMetadataSurvivesHtmlPreviewLimitWithoutTrustingAliasesOrRedactedValues() {
         String trusted = "current-login-form";
-        String document = "<main>" + "x".repeat(700) + "<form id=\"" + trusted + "\"></form>"
-                + "<input name=\"ngwi-alias-" + "a".repeat(32) + "\">"
-                + "<button id=\"secondary-action\"></button>";
+        var executable = List.of(trusted, "current-user-control", "current-password-control", "current-submit-control");
+        String document = "<main>" + "x".repeat(700) + "<form id=\"" + trusted + "\">"
+                + "<input id=\"current-user-control\" name=\"ngwi-alias-" + "a".repeat(32) + "\">"
+                + "<input id=\"current-password-control\">"
+                + "<button id=\"current-submit-control\"></button></form>";
         assertFalse(document.substring(0, 600).contains(trusted), "The test token must be beyond the raw preview");
         var verified = InvestigationEvidence.selectorMetadata(document, true);
-        assertTrue(verified.stream().anyMatch(token -> token.token().equals(trusted)
-                        && token.provenance() == local.bankscriptrepair.hintsdk.DomSanitizer.SelectorKind.TRUSTED_LITERAL),
-                "The collector must derive bounded trusted metadata from the complete verified document");
+        assertTrue(executable.stream().allMatch(value -> verified.stream().anyMatch(token -> token.token().equals(value)
+                        && token.provenance() == local.bankscriptrepair.hintsdk.DomSanitizer.SelectorKind.TRUSTED_LITERAL)),
+                "The collector must derive all trusted literals from the complete verified document");
         assertTrue(verified.stream().anyMatch(token -> token.provenance()
                 == local.bankscriptrepair.hintsdk.DomSanitizer.SelectorKind.SANITIZED_ALIAS));
         assertFalse(verified.stream().anyMatch(token -> token.token().startsWith("ngwi-alias-")
@@ -112,6 +114,28 @@ class InvestigationSourceDiscoveryTest {
         assertEquals(ReleaseEvidence.sha256(gitBytes(repository, commit,
                 declaration.data().path("file").path("path").asText())), declaration.digest());
         assertTrue(declaration.first() > 0 && declaration.last() >= declaration.first());
+        var relatedTest = packet.items().stream().filter(item -> "SOURCE".equals(item.kind())
+                && "RELATED_TEST".equals(item.data().path("role").asText())
+                && item.data().path("file").path("path").asText().contains("/src/test/java/")
+                && item.data().path("lines").toString().contains("SELECTOR_MISMATCH"))
+                .findFirst().orElseThrow(() -> new AssertionError(
+                        "Pinned collector omitted bounded related test evidence; items=" + packet.items().size()
+                                + " inventory=" + collector.sourceFiles(pin).stream().map(InvestigationEvidence.SourceFile::path).toList()));
+        assertEquals("OK", relatedTest.status());
+        assertEquals(commit, packet.sourceRevision());
+        var unclassifiedPin = new InvestigationContract.Pin(1, pin.incident(), 1, anchor, null, null, source);
+        var unclassifiedTests = collector.collect(unclassifiedPin).items().stream()
+                .filter(item -> "SOURCE".equals(item.kind())
+                        && "RELATED_TEST".equals(item.data().path("role").asText())).toList();
+        assertTrue(unclassifiedTests.stream().anyMatch(item -> item.data().path("lines").toString()
+                        .contains("SELECTOR_MISMATCH")),
+                "An unclassified runtime must select a test matching the pinned call-site failure code");
+        assertTrue(unclassifiedTests.stream().noneMatch(item -> item.data().path("lines").toString()
+                        .contains("AUTHENTICATION_FAILED")),
+                "The related excerpt must not select an unrelated authentication test first");
+        assertTrue(unclassifiedTests.stream().noneMatch(item -> item.data().path("lines").toString()
+                        .contains("extractsBothAccounts")),
+                "A bounded test excerpt must stop before the next test declaration");
         assertTrue(packet.items().stream().noneMatch(item -> item.data().toString().contains("ngwi-alias-")));
     }
 

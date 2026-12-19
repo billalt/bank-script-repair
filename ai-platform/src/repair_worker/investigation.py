@@ -193,11 +193,16 @@ class IncidentAction(Strict):
 
 
 class InitialInvestigationDecision(Strict):
-    action: IncidentAction | RunAction
+    # The deterministic packet is available on claim. The first phase can
+    # submit findings/abstention or request more evidence without carrying the
+    # full follow-up tool schema union on its most common path.
+    action: IncidentAction | RunAction | SubmitAction
 
 
 INSTRUCTIONS = (
-    "Investigate the synthetic bank Java failure. Emit one tool action as final JSON each turn; commentary does not "
+    "Investigate the synthetic bank Java failure. A verified deterministic evidence packet is included before the "
+    "first turn. Assess it immediately: submit FINDINGS or ABSTAIN on the first turn when sufficient; request an "
+    "authorized evidence action only for a concrete gap. Emit one structured decision as final JSON each turn; commentary does not "
     "run tools. History records step/tool/evidence/status/arguments; only completed actions ran. A deterministic "
     "pinned-source evidence packet is available before dispatch. It is evidence, not a diagnosis; cite cN IDs and exact "
     "source ranges. Tools: INCIDENT, RUN_EVIDENCE, OBSERVATIONS, SNAPSHOT, COMPARE, SEARCH_SOURCE, RESOLVE_SOURCE, "
@@ -395,7 +400,8 @@ def evidence_overview(successful, turns=None):
         if tool == "SEARCH_SOURCE":
             for hit in data.get("hits", []):
                 if isinstance(hit, dict) and all(key in hit for key in ("file", "first", "last")):
-                    source_hits.append({key: hit[key] for key in ("file", "first", "last")})
+                    source_hits.append({"evidence": receipt["id"],
+                                        **{key: hit[key] for key in ("file", "first", "last")}})
         if tool == "RESOLVE_SOURCE" and data.get("resolutionStatus") == "RESOLVED" and data.get("lines"):
             candidates = data.get("candidates") or []
             ranges = receipt.get("sourceRanges") or []
@@ -621,7 +627,8 @@ def _source_context_items(turns, source_hits, frame_lines=(), cited=(), preferre
         if not isinstance(digest, str):
             digest = inventory.get(file_id, {}).get("digest")
         read_ranges[file_id, receipt["id"]] = {"evidence": receipt["id"], "first": first,
-                                                "last": last, "digest": digest}
+                                                "last": last, "digest": digest,
+                                                "role": data.get("role")}
         for index, text in enumerate(data["lines"]):
             if not isinstance(text, str):
                 continue
@@ -665,9 +672,13 @@ def _source_context_items(turns, source_hits, frame_lines=(), cited=(), preferre
                      or (file_id, number) in cited]
         receipt_ids = {evidence for _, _, ids in group for evidence in ids}
         preferred.extend(number for number, _, _ in group if receipt_ids & preferred_evidence)
+        roles = {span.get("role") for span in read_ranges.values()
+                 if span.get("evidence") in {ref["evidence"] for ref in refs}}
         excerpt = {"evidence": refs[0]["evidence"], "file": file_id, "digest": digest,
                    "first": first, "last": last,
                    "sourceRefs": refs, "excerpt": "\n".join(text for _, text, _ in group)}
+        if len(roles) == 1 and None not in roles:
+            excerpt["role"] = next(iter(roles))
         priority = (not bool(receipt_ids & preferred_evidence), not bool(preferred), file_id, first)
         ranked.append((priority, excerpt, preferred))
 
@@ -713,12 +724,14 @@ def collected_context_items(packet):
             rank = 1
         elif kind == "SOURCE" and role == "FAILURE_REFERENCE":
             rank = 2
+        elif kind == "SOURCE" and role == "RELATED_TEST":
+            rank = 3
         elif kind in {"SNAPSHOT", "BASELINE"} and any(
                 token.get("provenance") == "TRUSTED_LITERAL"
                 for token in data.get("selectorTokens", []) if isinstance(token, dict)):
-            rank = 3
-        elif kind == "SOURCE" and role == "REFERENCED_DECLARATION":
             rank = 4
+        elif kind == "SOURCE" and role == "REFERENCED_DECLARATION":
+            rank = 5
         elif kind == "SOURCE":
             rank = 5
         else:
@@ -756,12 +769,18 @@ def collected_context_items(packet):
                     token.get("tag") != "form",
                     token.get("attribute") not in {"id", "name"},
                 ))
-                record["selectorTokens"] = valid[:2]
+                # Only trusted literals are actionable selector evidence.
+                # Alias values cannot be used in executable selectors, so
+                # carrying every alias into the model context wastes room that
+                # may be needed for source lines. Their bounded count remains
+                # visible below; complete metadata stays in the durable packet.
+                trusted = [token for token in valid if token.get("provenance") == "TRUSTED_LITERAL"]
+                record["selectorTokens"] = trusted[:24]
                 record["selectorTokenSummary"] = {
                     "trustedLiteralCount": sum(token.get("provenance") == "TRUSTED_LITERAL" for token in valid),
                     "sanitizedAliasCount": sum(token.get("provenance") == "SANITIZED_ALIAS" for token in valid),
                     "unknownCount": sum(token.get("provenance") == "UNKNOWN" for token in valid),
-                    "truncated": len(valid) > 2,
+                    "truncated": len(valid) > len(record["selectorTokens"]),
                 }
             else:
                 record["selectorTokens"] = []
@@ -943,7 +962,7 @@ def parse_decision(text, schema, allowed=None):
     if isinstance(action, dict) and "tool" in action:
         tool = action["tool"]
         if allowed is None:
-            allowed = {"INCIDENT", "RUN_EVIDENCE"} if schema is InitialInvestigationDecision else TOOLS
+            allowed = TOOLS
         if not isinstance(tool, str) or tool not in allowed:
             return None, "TOOL_DECISION_INVALID"
     try:
@@ -1049,10 +1068,10 @@ def build_graph(api, provider, *, repair=False, history=None):
             action, diagnostic = parse_decision(reply.text, decision_schema, java_repair.TOOLS if repair else None)
             if action is None:
                 outcome = "INVALID_OUTPUT"
-            elif not repair and repeated_successful_request(action, turns):
+            elif repeated_successful_request(action, turns):
                 action = None
                 outcome = "INVALID_OUTPUT"
-                diagnostic = "INVESTIGATION_DUPLICATE_REQUEST"
+                diagnostic = "REPAIR_DUPLICATE_REQUEST" if repair else "INVESTIGATION_DUPLICATE_REQUEST"
         report = {"ticket": ticket["ticket"], "outcome": outcome, "action": action,
                   "inputUsed": usage[0], "outputUsed": usage[1], "diagnostic": diagnostic,
                   "providerStatus": reply.provider_status}

@@ -72,7 +72,7 @@ final class InvestigationContract {
         FINDINGS_DISPOSITION_INVALID, FINDINGS_REFERENCE_INVALID, FINDINGS_RUNTIME_REQUIRED,
         FINDINGS_TEXT_INVALID, FINDINGS_TEXT_UNSAFE, DECISION_REJECTED,
         INVESTIGATION_RUNTIME_PENDING, INVESTIGATION_CAPTURE_PENDING, INVESTIGATION_SOURCE_PENDING,
-        INVESTIGATION_DUPLICATE_REQUEST,
+        INVESTIGATION_DUPLICATE_REQUEST, REPAIR_DUPLICATE_REQUEST,
         REPAIR_EDIT_INVALID, REPAIR_SUBMISSION_INVALID;
 
         boolean correctable() {
@@ -83,7 +83,7 @@ final class InvestigationContract {
                         FINDINGS_INVALID, FINDINGS_DISPOSITION_INVALID, FINDINGS_REFERENCE_INVALID,
                         FINDINGS_RUNTIME_REQUIRED, FINDINGS_TEXT_INVALID, INVESTIGATION_RUNTIME_PENDING,
                         INVESTIGATION_CAPTURE_PENDING, INVESTIGATION_SOURCE_PENDING,
-                        INVESTIGATION_DUPLICATE_REQUEST -> true;
+                        INVESTIGATION_DUPLICATE_REQUEST, REPAIR_DUPLICATE_REQUEST -> true;
                 default -> false;
             };
         }
@@ -102,7 +102,9 @@ final class InvestigationContract {
     record Claim(int version, UUID job, Lease lease, String model, int lastStep, List<Turn> turns,
                  Correction correction, InvestigationEvidence.Packet collectedEvidence) {}
     record RepairClaim(Claim claim, RepairContext repair) {}
-    record RepairContext(UUID investigation, Findings findings, List<Turn> evidence) {}
+    record RepairContext(UUID investigation, Findings findings, List<Turn> evidence,
+                         InvestigationEvidence.Packet collectedEvidence,
+                         List<InvestigationEvidence.SourceFile> sourceFiles) {}
     record Correction(Diagnostic diagnostic, int remainingAttempts) {}
     record Rejection(Diagnostic diagnostic, Correction correction) {}
     record Ticket(UUID ticket, int step, int inputCap, int outputCap) {}

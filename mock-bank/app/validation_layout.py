@@ -19,3 +19,11 @@ def selector_layout(environment, destination="v1", multiple=False):
             markup = markup.replace('id="accountsList"', 'id="validationAccounts"')
         overrides[f"{destination}/{page}.html"] = markup
     environment.loader = ChoiceLoader([DictLoader(overrides), original])
+
+
+def configure_selector_profile(environment, profile):
+    """Apply the selector-only validation scenario to both selectable routes."""
+    if profile not in {"selector", "multi"}:
+        return
+    for destination in ("v1", "v2"):
+        selector_layout(environment, destination=destination, multiple=profile == "multi")

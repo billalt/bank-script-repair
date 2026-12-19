@@ -9,13 +9,13 @@ import sys
 import uvicorn
 
 from app.main import create_app, templates
-from app.validation_layout import selector_layout
+from app.validation_layout import configure_selector_profile
 
 profile = sys.argv[1]
 if profile == "suite":
     signal.alarm(360)
     children = [
-        subprocess.Popen([sys.executable, "-B", __file__, variant, str(port)])
+        subprocess.Popen([sys.executable, "-B", __file__, variant, str(port), sys.argv[2]])
         for variant, port in (("integration", 8081), (sys.argv[2], 8082), ("expanded", 8083), ("broken", 8084))
     ]
     try:
@@ -25,7 +25,9 @@ if profile == "suite":
             child.terminate()
 
 app = create_app()
-if profile != "integration":
+if profile == "integration" and len(sys.argv) > 3:
+    configure_selector_profile(templates.env, sys.argv[3])
+elif profile != "integration":
     if profile == "pagination":
         app.state.fixture_mode = "evidence-paginated"
     if profile == "expanded":
@@ -33,7 +35,7 @@ if profile != "integration":
     if profile == "broken":
         app.state.fixture_mode = "evidence-intermediate"
     if profile in {"selector", "multi"}:
-        selector_layout(templates.env, multiple=profile == "multi")
+        configure_selector_profile(templates.env, profile)
 
 
 async def suite_app(scope, receive, send):

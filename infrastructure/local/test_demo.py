@@ -8,7 +8,8 @@ from urllib.error import HTTPError
 from unittest.mock import patch
 
 import demo
-from demo_models import AFFECTED_TEST_LOOKUP, InvestigationFixture, LOGIN_LOOKUP, RepairFixture
+from demo_models import (AFFECTED_TEST_LOOKUP, RELATED_LAYOUT_TEST_LOOKUP, InvestigationFixture,
+                         LOGIN_LOOKUP, RepairFixture)
 from repair_worker.provider import Reply
 from repair_worker.investigation import EvidenceDecision, InvestigationDecision, evidence_overview, parse_decision
 from repair_worker.java_repair import RepairDecision
@@ -133,7 +134,7 @@ class DemoTest(unittest.TestCase):
                            "PROVIDER_RESPONSE_PARSE", "PROVIDER_PROTOCOL", "OUTPUT_TOKEN_LIMIT",
                            "OUTPUT_CONTENT_FILTER", "PROVIDER_REFUSAL", "PROVIDER_RESPONSE_STATE",
                            "OUTPUT_USAGE_MISSING", "OUTPUT_NO_FINAL", "OUTPUT_AMBIGUOUS_FINAL",
-                           "INVESTIGATION_DUPLICATE_REQUEST"):
+                           "INVESTIGATION_DUPLICATE_REQUEST", "REPAIR_DUPLICATE_REQUEST"):
             with self.subTest(diagnostic=diagnostic):
                 self.assertTrue(any(diagnostic in path.read_text() for path in python_sources), diagnostic)
                 self.assertIn(diagnostic, accepted, f"Incident Manager must accept and report {diagnostic}")
@@ -240,9 +241,39 @@ class DemoTest(unittest.TestCase):
         context["stagedEdits"].append(updated["arguments"])
         history.append({"step": 8, "choice": {"tool": "EDIT_SOURCE", "arguments": updated["arguments"]},
                         "receipt": {"id": "r-e8", "status": "OK", "data": {}}})
+        related_search = decision()
+        self.assertEqual("SEARCH_SOURCE", related_search["tool"])
+        self.assertEqual(RELATED_LAYOUT_TEST_LOOKUP, related_search["arguments"]["text"])
+        history.append({"step": 10, "choice": {"tool": "SEARCH_SOURCE", "arguments": related_search["arguments"]},
+                        "receipt": {"id": "c13", "status": "OK", "data": {"hits": [
+                            {"file": "f1", "first": 230, "last": 230}]}}})
+        related_read = decision()
+        self.assertEqual("READ_SOURCE", related_read["tool"])
+        related_lines = ["public void standaloneProcessKeepsOutputSafeWithInheritedDebugSettings() {"]
+        related_lines.extend(["    // bounded source context"] * 13)
+        related_lines.append('        if (layout.equals("v1")) {')
+        related_lines.extend(["    // continued bounded source context"] * 5)
+        history.append({"step": 11, "choice": {"tool": "READ_SOURCE", "arguments": related_read["arguments"]},
+                        "receipt": {"id": "c14", "status": "OK", "sourceRanges": [
+                            {"file": "f1", "first": 228, "last": 247}],
+                            "data": {"file": test, "range": {"file": "f1", "first": 228, "last": 247},
+                                     "lines": related_lines}}})
+        # Search arguments may be compacted after its cited source excerpt has
+        # been read. The visible read must prevent a duplicate search request.
+        history[-2]["choice"]["arguments"] = {}
+        related_edit = decision()
+        self.assertEqual("EDIT_SOURCE", related_edit["tool"])
+        self.assertEqual((242, 242), (related_edit["arguments"]["first"], related_edit["arguments"]["last"]))
+        self.assertIn('layout.equals("v1") || layout.equals("v2")', related_edit["arguments"]["lines"][0])
+        context["stagedEdits"].append(related_edit["arguments"])
+        history.append({"step": 12, "choice": {"tool": "EDIT_SOURCE", "arguments": related_edit["arguments"]},
+                        "receipt": {"id": "c15", "status": "OK", "data": {}}})
+        # Edit arguments are represented by the compact staged pointer after
+        # prompt allocation; the fixture must not depend on full turn history.
+        history[-1]["choice"]["arguments"] = {}
         final = decision()
         self.assertEqual("SUBMIT_PATCH", final["tool"])
-        self.assertIn("r-e7", final["arguments"]["evidence"])
+        self.assertIn("c14", final["arguments"]["evidence"])
 
     def test_offline_selector_repair_does_not_require_test_inventory_before_source_edit(self):
         form_only = TRUSTED_V2_LOGIN_TOKENS[:1]
@@ -368,7 +399,8 @@ class DemoTest(unittest.TestCase):
         overview = evidence_overview([{"choice": {"tool": "SEARCH_SOURCE"}, "receipt": {
             "id": "e4", "status": "OK", "data": {"hits": [{"file": "f0", "first": 124, "last": 124,
                                                                   "excerpt": "untrusted source snippet"}]}}}])
-        self.assertEqual([{"file": "f0", "first": 124, "last": 124}], overview["sourceHits"])
+        self.assertEqual([{"evidence": "e4", "file": "f0", "first": 124, "last": 124}],
+                         overview["sourceHits"])
 
     def test_evidence_overview_preserves_only_receipt_bound_trusted_selector_literals(self):
         overview = evidence_overview([{"choice": {"tool": "SNAPSHOT"}, "receipt": {

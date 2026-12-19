@@ -9,6 +9,7 @@ from repair_worker.provider import Reply
 
 LOGIN_LOOKUP = "page.locator(V1Selectors.LOGIN_FORM)"
 AFFECTED_TEST_LOOKUP = "v2ReportsMissingV1LoginForm"
+RELATED_LAYOUT_TEST_LOOKUP = "standaloneProcessKeepsOutputSafeWithInheritedDebugSettings"
 
 
 def action(tool, **arguments):
@@ -54,6 +55,80 @@ def visible_source_lines(excerpt):
     return dict(zip(numbers, text_lines, strict=False))
 
 
+def include_visible_collector_sources(context, restored):
+    """Restore only collector source lines that are actually visible to the model."""
+    overview = context.get("evidenceOverview", {})
+    existing = {turn.get("receipt", {}).get("id"): turn for turn in restored}
+    files = {item.get("id"): item for item in source_files(overview) if isinstance(item, dict)}
+    # Coding prompts carry the same verified collector projection as the
+    # investigation prompt. Reconstitute it as citation-bearing read evidence
+    # for deterministic fixtures; do not invent lines that were not allocated.
+    provenance = overview.get("collectedEvidenceProvenance", {})
+    identities = provenance.get("sourceFiles", {}) if isinstance(provenance, dict) else {}
+    for item in overview.get("collectedEvidence", []):
+        if (not isinstance(item, dict) or item.get("kind") != "SOURCE" or item.get("status") != "OK"
+                or not isinstance(item.get("evidence"), str) or not isinstance(item.get("lines"), list)):
+            continue
+        evidence = item["evidence"]
+        file_id = item.get("file")
+        first, last = item.get("first"), item.get("last")
+        if not isinstance(file_id, str) or type(first) is not int or type(last) is not int or last < first:
+            continue
+        span = {"file": file_id, "first": first, "last": last}
+        file = identities.get(file_id, files.get(file_id, {"id": file_id}))
+        turn = existing.get(evidence)
+        if turn is None:
+            turn = {"step": 0, "choice": {"tool": "READ_SOURCE", "arguments": {
+                        "file": file_id, "first": first, "lineCount": last - first + 1}},
+                    "receipt": {"id": evidence, "status": "OK", "sourceRanges": [span],
+                                "data": {"file": file, "range": span, "role": item.get("role"),
+                                         "lines": item["lines"]}}}
+            restored.append(turn)
+            existing[evidence] = turn
+    for excerpt in overview.get("sourceExcerpts", []):
+        if not isinstance(excerpt, dict):
+            continue
+        visible = visible_source_lines(excerpt)
+        file_id = excerpt.get("file")
+        file = files.get(file_id, {"id": file_id, "path": "", "digest": excerpt.get("digest")})
+        for reference in excerpt.get("sourceRefs", []):
+            evidence = reference.get("evidence")
+            if not isinstance(evidence, str):
+                continue
+            first, last = reference.get("first"), reference.get("last")
+            if type(first) is not int or type(last) is not int:
+                continue
+            numbers = [number for number in sorted(visible) if first <= number <= last]
+            if not numbers:
+                continue
+            chunk = [numbers[0]]
+            chunks = []
+            for number in numbers[1:]:
+                if number != chunk[-1] + 1:
+                    chunks.append(chunk)
+                    chunk = []
+                chunk.append(number)
+            chunks.append(chunk)
+            for chunk in chunks:
+                span = {"file": file_id, "first": chunk[0], "last": chunk[-1]}
+                data = {"file": file, "range": span, "role": excerpt.get("role"),
+                        "lines": [visible[number] for number in chunk]}
+                turn = existing.get(evidence)
+                if turn is None:
+                    turn = {"step": 0, "choice": {"tool": "READ_SOURCE", "arguments": {
+                                "file": file_id, "first": chunk[0], "lineCount": len(chunk)}},
+                            "receipt": {"id": evidence, "status": "OK", "sourceRanges": [span], "data": data}}
+                    restored.append(turn)
+                    existing[evidence] = turn
+                elif (turn.get("choice", {}).get("tool") == "READ_SOURCE"
+                      and not isinstance(turn.get("receipt", {}).get("data", {}).get("lines"), list)):
+                    # The action identity survived compaction but the source
+                    # lines did not. Restore only lines and ranges visible in
+                    # the actual allocated excerpt.
+                    turn["receipt"].update({"status": "OK", "sourceRanges": [span], "data": data})
+    return restored
+
+
 def evidence_key(value):
     return value.removeprefix("r-") if isinstance(value, str) else value
 
@@ -86,7 +161,7 @@ def restore_compacted_history(context, history_key="untrustedToolHistory"):
     """Restore the small receipt view needed by deterministic fixtures after prompt compaction."""
     history = context.get(history_key, [])
     if not history:
-        return history
+        history = []
     overview = context.get("evidenceOverview", {})
     files = source_files(overview)
     excerpts = {}
@@ -102,7 +177,7 @@ def restore_compacted_history(context, history_key="untrustedToolHistory"):
                 if isinstance(item, dict) and isinstance(item.get("evidence"), str)}
     runs = overview.get("runSignals", [])
     tokens = overview.get("trustedSelectorTokens", [])
-    if "choice" in history[0]:
+    if history and "choice" in history[0]:
         restored = []
         for turn in history:
             choice = turn.get("choice", {})
@@ -177,7 +252,7 @@ def restore_compacted_history(context, history_key="untrustedToolHistory"):
                 data = {"recalledEvidence": target, "retrievedTool": detail.get("tool"),
                         "retrieved": detail.get("data", {})}
             restored.append({**turn, "receipt": {**receipt, "data": data, "sourceRanges": source_ranges}})
-        return restored
+        return include_visible_collector_sources(context, restored)
     restored = []
     for item in history:
         tool, evidence = item.get("tool"), item.get("evidence")
@@ -233,7 +308,7 @@ def restore_compacted_history(context, history_key="untrustedToolHistory"):
         restored.append({"step": item.get("step"),
                          "choice": {"tool": tool, "arguments": item.get("arguments", {})},
                          "receipt": receipt})
-    return restored
+    return include_visible_collector_sources(context, restored)
 
 
 def require_successful_tools(history):
@@ -260,12 +335,14 @@ class InvestigationFixture:
         except RuntimeError:
             return unsupported()
         evidence = receipts(history)
-        if "INCIDENT" not in evidence:
-            return action("INCIDENT")
-        if "RUN_EVIDENCE" not in evidence:
-            return action("RUN_EVIDENCE", offset=0)
         overview = context.get("evidenceOverview", {})
         packet = overview.get("collectedEvidence", [])
+        packet_has_runtime = any(item.get("kind") == "RUNTIME" and item.get("status") == "OK"
+                                 for item in packet)
+        if "INCIDENT" not in evidence and not packet:
+            return action("INCIDENT")
+        if "RUN_EVIDENCE" not in evidence and not packet_has_runtime:
+            return action("RUN_EVIDENCE", offset=0)
         source_identities = overview.get("collectedEvidenceProvenance", {}).get("sourceFiles", {})
         packet_sources = []
         for item in packet:
@@ -304,6 +381,27 @@ class InvestigationFixture:
         for receipt in packet_sources:
             span = receipt["sourceRanges"][0]
             reads.setdefault(span["file"], receipt)
+        query_identifiers = [token for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", LOGIN_LOOKUP)
+                             if token not in {"page", "locator"}]
+        packet_hits = []
+        exact_packet_hits = []
+        # Source excerpts from the pinned collector packet are projected into
+        # the same citation-bearing read view. Treat them as already inspected
+        # when deciding whether a separate SEARCH_SOURCE request is needed.
+        for receipt in reads.values():
+            span = next(iter(receipt.get("sourceRanges", [])), receipt.get("data", {}).get("range", {}))
+            lines = receipt.get("data", {}).get("lines", [])
+            if not isinstance(span, dict) or not isinstance(span.get("file"), str):
+                continue
+            for index, line in enumerate(lines):
+                if not isinstance(line, str):
+                    continue
+                match = {"file": span["file"], "first": span.get("first", 1) + index,
+                         "last": span.get("first", 1) + index}
+                if LOGIN_LOOKUP in line:
+                    exact_packet_hits.append(match)
+                elif any(token in line for token in query_identifiers):
+                    packet_hits.append(match)
         frame = next((frame for frame in frames if frame.get("site") == "SCRIPT_ENTRY"
                       and type(frame.get("line")) is int), None)
         if frame:
@@ -311,10 +409,6 @@ class InvestigationFixture:
                           if receipt.get("role") == "ENTRY"), None)
             if entry and entry not in reads:
                 return action("READ_SOURCE", file=entry, first=frame["line"], lineCount=1)
-        query_identifiers = [token for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", LOGIN_LOOKUP)
-                             if token not in {"page", "locator"}]
-        packet_hits = []
-        exact_packet_hits = []
         for receipt in packet_sources:
             span = receipt["sourceRanges"][0]
             lines = receipt["data"].get("lines", [])
@@ -433,7 +527,13 @@ class RepairFixture:
         except RuntimeError:
             return unsupported()
         snapshots = [turn["receipt"] for turn in history if turn["choice"]["tool"] == "SNAPSHOT"
-                     and turn["receipt"]["id"].startswith("r-") and turn["receipt"]["status"] == "OK"]
+                     and turn["receipt"]["id"].startswith(("r-", "c")) and turn["receipt"]["status"] == "OK"]
+        for item in context.get("evidenceOverview", {}).get("collectedEvidence", []):
+            if item.get("kind") == "SNAPSHOT" and item.get("status") == "OK" and isinstance(item.get("evidence"), str):
+                snapshots.append({"id": item["evidence"], "status": "OK", "data": {
+                    "selectorTokens": item.get("selectorTokens", []),
+                    "sanitizedHtml": item.get("sanitizedHtml", ""),
+                    "observation": item.get("observation")}})
         if not snapshots:
             return action("SNAPSHOT", id="anchor", offset=0)
         snapshot = snapshots[-1]
@@ -446,11 +546,14 @@ class RepairFixture:
                             for turn in history if turn["choice"]["tool"] == "RECALL_EVIDENCE"}
         form_evidence = {}
         verified_dom_ids = set()
+        verified_control_ids = set()
         def add_forms(entries, evidence):
             for entry in entries:
                 if (isinstance(entry.get("token"), str) and entry.get("attribute") == "id"
                         and entry.get("provenance") == "TRUSTED_LITERAL"):
                     verified_dom_ids.add(entry["token"])
+                    if entry.get("tag") in {"input", "button"}:
+                        verified_control_ids.add(entry["token"])
                 if (isinstance(entry.get("token"), str)
                         and (entry.get("tag"), entry.get("attribute"), entry.get("provenance")) ==
                         ("form", "id", "TRUSTED_LITERAL")):
@@ -561,6 +664,45 @@ class RepairFixture:
                            and all(marker in "\n".join(receipt["data"]["lines"])
                                    for marker in required_source)), None)
             if source is None:
+                # The deterministic collector may already have located the
+                # failing call site but returned only a narrow citation span.
+                # Read adjacent pinned source directly instead of repeating a
+                # repository search for evidence the packet already names.
+                packet_callsite = next((receipt for receipt in source_reads
+                                        if receipt.get("id", "").startswith("c")
+                                        and any(LOGIN_LOOKUP in line for line in
+                                                receipt.get("data", {}).get("lines", []))), None)
+                if packet_callsite:
+                    span = packet_callsite.get("data", {}).get("range") or packet_callsite["sourceRanges"][0]
+                    packet_lines = packet_callsite.get("data", {}).get("lines", [])
+                    # When the collector already provides the exact call site
+                    # and the only trusted DOM change is the form identifier,
+                    # the receipt is sufficient to stage this one-line edit.
+                    # Requiring a wider read here duplicates evidence and can
+                    # crowd the coding context; aliases remain unusable.
+                    if not verified_control_ids and len(forms) == 1:
+                        revised = [line.replace(
+                            LOGIN_LOOKUP,
+                            f'page.locator(V1Selectors.LOGIN_FORM + ", #{replacement}")')
+                                   for line in packet_lines]
+                        if (LOGIN_LOOKUP in "\n".join(packet_lines)
+                                and any(a != b for a, b in zip(packet_lines, revised, strict=True))):
+                            return action("EDIT_SOURCE", **span, evidence=packet_callsite["id"], lines=revised)
+                    omitted_read = next((turn for turn in reversed(history)
+                                         if turn.get("choice", {}).get("tool") == "READ_SOURCE"
+                                         and turn.get("receipt", {}).get("status") == "OK"
+                                         and not all(marker in "\n".join(turn.get("receipt", {}).get("data", {})
+                                                                               .get("lines", []))
+                                                     for marker in required_source)
+                                         and turn.get("receipt", {}).get("id", "").startswith("r-")
+                                         and any(ref.get("file") == span["file"] for ref in
+                                                 turn.get("receipt", {}).get("sourceRanges", []))
+                                         and evidence_key(turn.get("receipt", {}).get("id")) not in already_recalled),
+                                        None)
+                    if omitted_read:
+                        return recall_action(omitted_read["receipt"]["id"], "omitted_source_receipt")
+                    return action("READ_SOURCE", file=span["file"], first=max(1, span["first"] - 6),
+                                  lineCount=20)
                 selector_search = next((turn for turn in reversed(history)
                                         if turn["choice"].get("tool") == "SEARCH_SOURCE"
                                         and turn["choice"].get("arguments", {}).get("text") == LOGIN_LOOKUP
@@ -703,6 +845,52 @@ class RepairFixture:
                 "    }",
             ]
             return action("EDIT_SOURCE", **span, evidence=test_read["id"], lines=revised)
+        # A repaired layout changes the expected outcome in every test that
+        # asserted the old V2 failure. Keep the independent debug-safety test,
+        # but make its V2 branch assert the successful path like its V1 branch.
+        # This fixture follows pinned source evidence and does not invent
+        # selectors or edits from the incident classification.
+        related_search = next((turn for turn in history if turn["choice"].get("tool") == "SEARCH_SOURCE"
+                               and turn["choice"].get("arguments", {}).get("text") == RELATED_LAYOUT_TEST_LOOKUP
+                               and turn["receipt"].get("status") == "OK"), None)
+        related_read = next((receipt for receipt in source_reads if any(
+            span.get("file") == test_file_id for span in receipt.get("sourceRanges", []))
+                             and any(RELATED_LAYOUT_TEST_LOOKUP in line
+                                     for line in receipt.get("data", {}).get("lines", []))), None)
+        # The source excerpt is itself the durable evidence of a completed
+        # search/read path. Older search arguments may be compacted from turn
+        # history, so check the visible read before issuing a duplicate search.
+        related_hits = [hit for hit in related_search["receipt"].get("data", {}).get("hits", [])
+                        if hit.get("file") == test_file_id] if related_search else []
+        if not related_read and not related_search:
+            return action("SEARCH_SOURCE", text=RELATED_LAYOUT_TEST_LOOKUP, offset=0)
+        if not related_read and related_hits:
+            hit = related_hits[0]
+            return action("READ_SOURCE", file=test_file_id, first=max(1, hit["first"] - 2), lineCount=20)
+        if related_read:
+            lines = related_read.get("data", {}).get("lines", [])
+            target = next((index for index, line in enumerate(lines)
+                           if 'if (layout.equals("v1"))' in line), None)
+            if target is not None:
+                replacement = lines[target].replace('if (layout.equals("v1"))',
+                                                     'if (layout.equals("v1") || layout.equals("v2"))')
+                span = related_read.get("data", {}).get("range") or related_read["sourceRanges"][0]
+                line_no = span["first"] + target
+                already_staged = any(edit.get("file") == test_file_id
+                                     and type(edit.get("first")) is int
+                                     and type(edit.get("last")) is int
+                                     and edit["first"] <= line_no <= edit["last"]
+                                     for edit in context.get("stagedEdits", []) if isinstance(edit, dict))
+                already_staged = already_staged or any(
+                    turn.get("choice", {}).get("tool") == "EDIT_SOURCE"
+                    and turn.get("choice", {}).get("arguments", {}).get("file") == test_file_id
+                    and type(turn.get("choice", {}).get("arguments", {}).get("first")) is int
+                    and type(turn.get("choice", {}).get("arguments", {}).get("last")) is int
+                    and turn["choice"]["arguments"]["first"] <= line_no <= turn["choice"]["arguments"]["last"]
+                    for turn in history)
+                if not already_staged:
+                    return action("EDIT_SOURCE", file=test_file_id, first=line_no, last=line_no,
+                                  evidence=related_read["id"], lines=[replacement])
         source_evidence = next((receipt for receipt in reversed(source_reads) if login_file and receipt.get("sourceRanges")
                                 and receipt["sourceRanges"][0].get("file") == login_file["id"]), None)
         if not source_evidence:

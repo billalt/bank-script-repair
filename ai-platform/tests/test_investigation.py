@@ -419,6 +419,32 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((None, "OUTPUT_SCHEMA_INVALID"), parse(11, 0))
         self.assertEqual((None, "TOOL_DECISION_INVALID"), parse(65535, 2))
 
+    def test_first_turn_can_submit_grounded_findings_from_the_collector_packet(self):
+        findings = {"disposition": "FINDINGS", "facts": [{"statement": "The locator returned no element.",
+                    "evidence": ["c1"]}], "hypotheses": [{"cause": "The page contract changed.",
+                    "impact": "The form lookup fails.", "evidence": ["c1"], "counterEvidence": [],
+                    "source": [{"evidence": "c2", "file": "f0", "first": 8, "last": 10}]}],
+                    "unresolved": [], "plan": [{"change": "Align the locator with the verified form attribute.",
+                    "test": "Run the authentication behavior check.",
+                    "source": [{"evidence": "c2", "file": "f0", "first": 8, "last": 10}]}]}
+        encoded = json.dumps({"action": {"tool": "SUBMIT_FINDINGS", "arguments": findings}})
+        action, reason = parse_decision(encoded, InitialInvestigationDecision)
+        self.assertIsNone(reason)
+        self.assertEqual("SUBMIT_FINDINGS", action["tool"])
+
+    def test_collector_packet_is_visible_on_first_assessment(self):
+        packet = {"status": "COMPLETE", "sourceRevision": "rev", "manifestSha256": "a" * 64,
+                  "digest": "b" * 64, "items": [
+                      {"id": "c1", "kind": "RUNTIME", "status": "OK", "data": {"failureKind": "SELECTOR_MISMATCH"}},
+                      {"id": "c2", "kind": "SOURCE", "status": "OK", "file": "f0", "first": 4, "last": 4,
+                       "digest": "c" * 64, "data": {"role": "ENTRY", "lines": ["page.locator(selector);"]}}]}
+        context = json.loads(prompt([], decision_schema=InitialInvestigationDecision, collected_evidence=packet))
+        items = context["evidenceOverview"]["collectedEvidence"]
+        self.assertIn("c1", [item["evidence"] for item in items])
+        self.assertIn("c2", [item["evidence"] for item in items])
+        self.assertEqual(["page.locator(selector);"],
+                         next(item["lines"] for item in items if item["evidence"] == "c2"))
+
     def test_requires_receipts_for_findings_and_excludes_a_plan_or_prose_ids_from_abstention(self):
         def completed(tool, status="OK"):
             return {"action": {"tool": tool}, "receipt": {"status": status}}
@@ -826,10 +852,15 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
                                 "sourceRevision": "revision", "manifestSha256": "a" * 64,
                                 "digest": "e" * 64,
                                 "data": {"selectorTokens": [
-                                    {"token": "form-id", "tag": "form", "attribute": "id",
-                                     "provenance": "TRUSTED_LITERAL"},
-                                    *[{"token": f"alias-{index}", "tag": "div", "attribute": "id",
-                                       "provenance": "SANITIZED_ALIAS"} for index in range(23)]],
+                                    {"token": token, "tag": tag, "attribute": "id",
+                                     "provenance": "TRUSTED_LITERAL"}
+                                    for token, tag in (("form-id", "form"), ("user-id", "input"),
+                                                       ("password-id", "input"), ("submit-id", "button"),
+                                                       ("control-a", "input"), ("control-b", "input"),
+                                                       ("control-c", "input"), ("control-d", "input"),
+                                                       ("control-e", "input"), ("control-f", "button"))] +
+                                    [{"token": f"alias-{index}", "tag": "div", "attribute": "id",
+                                       "provenance": "SANITIZED_ALIAS"} for index in range(23)],
                                          "sanitizedHtml": "<form id=\"form-id\">"}})
         items = collected_context_items(packet)
         order = [(item.variants[0].get("kind"), item.variants[0].get("role")) for item in items]
@@ -850,8 +881,11 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         visible_roles = [item["role"] for item in visible if "role" in item]
         self.assertIn("FAILURE_REFERENCE", visible_roles)
         snapshot, = [item for item in visible if item.get("kind") == "SNAPSHOT"]
-        self.assertIn("form-id", [token["token"] for token in snapshot["selectorTokens"]])
-        self.assertEqual(24, snapshot["selectorTokenSummary"]["sanitizedAliasCount"] +
+        visible_tokens = [token["token"] for token in snapshot["selectorTokens"]]
+        self.assertTrue({"form-id", "user-id", "password-id", "submit-id", "control-a", "control-b",
+                         "control-c", "control-d", "control-e", "control-f"}.issubset(visible_tokens))
+        self.assertFalse(any(token.startswith("alias-") for token in visible_tokens))
+        self.assertEqual(33, snapshot["selectorTokenSummary"]["sanitizedAliasCount"] +
                          snapshot["selectorTokenSummary"]["trustedLiteralCount"] +
                          snapshot["selectorTokenSummary"]["unknownCount"])
         self.assertTrue(snapshot["selectorTokenSummary"]["truncated"])
@@ -1066,8 +1100,10 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sourceRevision", items[1])
         self.assertNotIn("manifestSha256", items[1])
         self.assertEqual(3, len(items[1]["lines"]))
-        self.assertEqual(["TRUSTED_LITERAL", "SANITIZED_ALIAS"],
+        self.assertEqual(["TRUSTED_LITERAL"],
                          [token["provenance"] for token in items[2]["selectorTokens"]])
+        self.assertEqual(1, items[2]["selectorTokenSummary"]["sanitizedAliasCount"])
+        self.assertNotIn("safe", json.dumps(items[2]["selectorTokens"]))
         self.assertNotIn("sanitizedHtml", items[2], "Structured selector evidence must not duplicate HTML bytes")
         self.assertNotIn("h-1", json.dumps(items))
 

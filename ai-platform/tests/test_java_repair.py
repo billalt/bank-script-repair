@@ -1,7 +1,7 @@
 import json
 import unittest
-
 from repair_worker.investigation import parse_decision
+from repair_worker.investigation import repeated_successful_request
 from repair_worker.investigation import source_citations
 from repair_worker.java_repair import INSTRUCTIONS, TOOLS, RepairDecision, build_prompt, prompt
 from repair_worker.provider import input_cap
@@ -14,14 +14,91 @@ def turn(step, tool, arguments, data, ranges=()):
 
 
 class JavaRepairPolicyTest(unittest.TestCase):
+    def test_search_receipts_and_test_inventory_survive_coding_context_allocation(self):
+        search = turn(1, "SEARCH_SOURCE", {"text": "sampleTest", "offset": 0},
+                     {"hits": [{"file": "f-test", "first": 24, "last": 24}]})
+        repair = {"findings": {"disposition": "FINDINGS"}, "evidence": [], "sourceFiles": [
+            {"id": "f-main", "path": "bank/src/main/java/Login.java", "digest": "a" * 64,
+             "sdk": False, "editable": True},
+            {"id": "f-test", "path": "bank/src/test/java/LoginIT.java", "digest": "b" * 64,
+             "sdk": False, "editable": True}],
+            "collectedEvidence": {"status": "COMPLETE", "sourceRevision": "rev",
+                "manifestSha256": "c" * 64, "digest": "d" * 64, "items": []}}
+        content, report = build_prompt(repair, [search], 1, None)
+        context = json.loads(content)
+        self.assertIn({"evidence": "r-e1", "file": "f-test", "first": 24, "last": 24},
+                      context["evidenceOverview"]["sourceHits"])
+        fields = context["evidenceOverview"]["sourceFileFields"]
+        source_files = [dict(zip(fields, row, strict=True)) for row in context["evidenceOverview"]["sourceFiles"]]
+        self.assertTrue(any(file["path"].endswith("/src/test/java/LoginIT.java") for file in source_files))
+        self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
+        duplicate = {"tool": "SEARCH_SOURCE", "arguments": {"text": "sampleTest", "offset": 0}}
+        self.assertEqual("e1", repeated_successful_request(duplicate, [search]))
+
+    def test_coding_agent_reuses_pinned_collector_source_and_receipt_id(self):
+        span = {"file": "f0", "first": 12, "last": 13}
+        packet = {"status": "COMPLETE", "sourceRevision": "rev", "manifestSha256": "a" * 64,
+                  "digest": "b" * 64, "items": [{"id": "c2", "kind": "SOURCE", "status": "OK",
+                    "file": "f0", "first": 12, "last": 13, "digest": "c" * 64,
+                    "data": {"role": "FAILURE_REFERENCE", "file": {"id": "f0", "path": "bank/src/main/java/Login.java",
+                    "sdk": False, "editable": True}, "range": span,
+                    "lines": ["String selector = LOGIN_FORM;", "page.locator(selector);"]}}]}
+        evidence = [turn(1, "READ_SOURCE", span, {"file": {"id": "f0", "path": "bank/src/main/java/Login.java",
+                    "digest": "c" * 64, "sdk": False, "editable": True}, "range": span,
+                    "lines": packet["items"][0]["data"]["lines"]}, [span])]
+        evidence[0]["receipt"]["id"] = "c2"
+        content, report = build_prompt({"findings": {"disposition": "FINDINGS"}, "evidence": evidence,
+                                        "collectedEvidence": packet}, [], 0, None)
+        envelope = json.loads(content)
+        collected = next(item for item in envelope["evidenceOverview"]["collectedEvidence"]
+                         if item["evidence"] == "c2")
+        self.assertIn("LOGIN_FORM", "\n".join(collected["lines"]))
+        self.assertEqual("c2", collected["evidence"])
+        self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
+        edit = '{"action":{"tool":"EDIT_SOURCE","arguments":{"file":"f0","first":12,"last":13,' \
+               '"evidence":"c2","lines":["String selector = LOGIN_FORM;","page.locator(selector);"]}}}'
+        parsed, diagnostic = parse_decision(edit, RepairDecision, TOOLS)
+        self.assertIsNone(diagnostic)
+        self.assertEqual("c2", parsed["arguments"]["evidence"])
+
+    def test_related_test_excerpt_gets_context_priority_and_keeps_collector_citation(self):
+        span = {"file": "f-test", "first": 40, "last": 42}
+        lines = ["@Test", "void verifiesFailureBehavior() {", "    assertFailure(expected);" ]
+        file = {"id": "f-test", "path": "bank/src/test/java/OperationTest.java", "digest": "c" * 64,
+                "sdk": False, "editable": True}
+        packet_item = {"id": "c3", "kind": "SOURCE", "status": "OK", "file": "f-test",
+                       "first": 40, "last": 42, "digest": "c" * 64,
+                       "data": {"role": "RELATED_TEST", "file": file, "range": span, "lines": lines}}
+        evidence = turn(0, "READ_SOURCE", span, {"file": file, "range": span,
+                                                   "role": "RELATED_TEST", "lines": lines}, [span])
+        evidence["receipt"]["id"] = "c3"
+        packet = {"status": "COMPLETE", "sourceRevision": "rev", "manifestSha256": "a" * 64,
+                  "digest": "b" * 64, "items": [packet_item]}
+        noise, inventory = [], [file]
+        for index in range(10):
+            other = {"id": f"f-other{index}", "path": f"bank/src/main/java/Other{index}.java",
+                     "digest": str(index) * 64, "sdk": False, "editable": True}
+            inventory.append(other)
+            other_span = {"file": other["id"], "first": 1, "last": 1}
+            noise.append(turn(index + 1, "READ_SOURCE", other_span,
+                              {"file": other, "range": other_span, "role": "REFERENCED_SOURCE",
+                               "lines": ["// unrelated " + ("x" * 700)]}, [other_span]))
+        content, report = build_prompt({"findings": {"disposition": "FINDINGS"}, "evidence": [*noise, evidence],
+                                        "sourceFiles": inventory, "collectedEvidence": packet}, [], 0, None)
+        context = json.loads(content)
+        collected = next(item for item in context["evidenceOverview"]["collectedEvidence"]
+                         if item["evidence"] == "c3")
+        self.assertIn("assertFailure", "\n".join(collected["lines"]))
+        self.assertEqual("RELATED_TEST", collected["role"])
+        self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
+
     def test_optional_history_uses_budget_after_current_pinned_source(self):
         file = {"id": "f0", "path": "bank/src/main/java/Login.java", "digest": "a" * 64,
                 "sdk": False, "editable": True}
         span = {"file": "f0", "first": 20, "last": 21}
         parent = [turn(1, "INCIDENT", {}, {"sourceFiles": [file], "classification": {"category": "LAYOUT"}}),
                   turn(2, "READ_SOURCE", span, {"file": file, "range": span,
-                                                  "lines": ["String selector = LOGIN;", "page.locator(selector);"]},
-                       [span])]
+                    "lines": ["String selector = LOGIN;", "page.locator(selector);"]}, [span])]
         findings = {"facts": [{"statement": "The lookup failed.", "evidence": ["e1"]}],
                     "hypotheses": [], "unresolved": [], "plan": []}
         content, report = build_prompt(
@@ -62,6 +139,7 @@ class JavaRepairPolicyTest(unittest.TestCase):
         content, report = build_prompt({"findings": findings, "evidence": parent}, [], 0, None)
         self.assertIsNotNone(content)
         self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
+
         envelope = json.loads(content)
         excerpt, = envelope["evidenceOverview"]["sourceExcerpts"]
         self.assertIn("SELECTORS.LOGIN", excerpt["excerpt"])
@@ -69,6 +147,55 @@ class JavaRepairPolicyTest(unittest.TestCase):
         self.assertEqual([{"evidence": "e3", "file": "target", "first": 20, "last": 21}],
                          source_citations(excerpt))
         self.assertLess(len(envelope["evidenceOverview"]["sourceFiles"]), len(files))
+
+    def test_staged_edit_pointer_survives_pressure_before_optional_inventory(self):
+        files = [{"id": f"f{i}", "path": f"bank/src/main/java/Part{i}.java",
+                  "digest": f"{i % 10}" * 64, "sdk": False, "editable": True} for i in range(900)]
+        login = {"id": "login", "path": "bank/src/main/java/Login.java", "digest": "a" * 64,
+                 "sdk": False, "editable": True}
+        files[0] = login
+        span = {"file": "login", "first": 20, "last": 21}
+        source = turn(1, "READ_SOURCE", span, {"file": login, "range": span,
+                    "lines": ["String selector = LOGIN;", "page.locator(selector);"]}, [span])
+        edit = {"step": 2, "action": {"tool": "EDIT_SOURCE", "arguments": {
+                    "file": "login", "first": 20, "last": 21, "evidence": "e1",
+                    "lines": ["x" * 500 for _ in range(36)]}},
+                "receipt": {"id": "e2", "status": "OK", "data": {}}}
+        content, report = build_prompt({"findings": {"disposition": "FINDINGS"}, "evidence": [source],
+                                        "sourceFiles": files, "collectedEvidence": {"status": "COMPLETE",
+                                        "sourceRevision": "rev", "manifestSha256": "c" * 64,
+                                        "digest": "d" * 64, "items": []}}, [edit], 2, None)
+        context = json.loads(content)
+        self.assertEqual("login", context["stagedEdits"][0]["file"])
+        self.assertEqual(20, context["stagedEdits"][0]["first"])
+        self.assertEqual("e1", context["stagedEdits"][0]["evidence"])
+        self.assertIn("linesOmittedForContext", context["stagedEdits"][0])
+        self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
+
+    def test_recalled_current_source_keeps_both_receipt_id_forms_ahead_of_catalog(self):
+        file = {"id": "f0", "path": "bank/src/main/java/Login.java", "digest": "a" * 64,
+                "sdk": False, "editable": True}
+        lines = [f"SOURCE_LINE_{index}" for index in range(20)]
+        span = {"file": "f0", "first": 100, "last": 119}
+        source = turn(1, "READ_SOURCE", {"file": "f0", "first": 100, "last": 119},
+                      {"file": file, "range": span, "lines": lines}, [span])
+        source["receipt"]["id"] = "e1"
+        recall = turn(1, "RECALL_EVIDENCE", {"evidence": "r-e1"}, {"recalledEvidence": "e1"})
+        inventory = [file] + [{"id": f"f{i}", "path": f"bank/src/main/java/Part{i}.java",
+                               "digest": f"{i % 10}" * 64, "sdk": False, "editable": True}
+                              for i in range(1, 350)]
+        findings = {"disposition": "FINDINGS", "facts": [], "hypotheses": [], "unresolved": [], "plan": []}
+        content, report = build_prompt({"findings": findings,
+                                        "evidence": [turn(0, "INCIDENT", {}, {"sourceFiles": inventory}), source]},
+                                       [recall], 2, None)
+        self.assertIsNotNone(content)
+        self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
+        envelope = json.loads(content)
+        excerpt = next(item for item in envelope["evidenceOverview"]["sourceExcerpts"]
+                       if item.get("file") == "f0")
+        self.assertTrue(all(f"SOURCE_LINE_{index}" in excerpt["excerpt"] for index in range(20)))
+        self.assertEqual([{"evidence": "e1", "file": "f0", "first": 100, "last": 119}],
+                         source_citations(excerpt))
 
     def test_ten_turn_large_parent_and_staged_multi_file_edits_fit_without_losing_provenance(self):
         files = [{"id": f"f{i}", "path": f"bank/src/main/java/Part{i}.java",
@@ -246,7 +373,11 @@ class JavaRepairPolicyTest(unittest.TestCase):
         self.assertEqual("r-e1", source_citations(result["evidenceOverview"]["sourceExcerpts"][0])[0]["evidence"])
         self.assertIn("e1", {turn["evidence"] for turn in result["untrustedEvidence"]})
         self.assertNotIn("r-e2", {turn["evidence"] for turn in result["untrustedEvidence"]})
-        self.assertEqual("    record(result);", result["stagedEdits"][0]["lines"][0])
+        staged_pointer, = result["stagedEdits"]
+        self.assertEqual({"file": "f0", "first": 3, "last": 3, "evidence": "r-e1",
+                          "linesOmittedForContext": 2}, staged_pointer)
+        details = result["evidenceOverview"]["stagedEditDetails"]
+        self.assertTrue(not details or details[0]["lines"][0] == "    record(result);")
         self.assertEqual(1, result["decisionCorrection"]["remainingAttempts"])
         self.assertEqual("e1", current[0]["receipt"]["id"])
 

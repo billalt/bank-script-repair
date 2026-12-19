@@ -162,7 +162,7 @@ class InvestigationEvidence {
                 "sourceFiles", sourceFiles(pin)));
     }
 
-    private List<SourceFile> sourceFiles(Pin pin) {
+    List<SourceFile> sourceFiles(Pin pin) {
         try {
             return inventory(pin.source()).stream().map(entry -> new SourceFile(entry.id(), entry.path(), entry.sdk(),
                     entry.editable(), entry.digest())).toList();
@@ -476,6 +476,7 @@ class InvestigationEvidence {
             if (items.stream().noneMatch(item -> "SOURCE".equals(item.kind())))
                 add(items, "SOURCE", "UNAVAILABLE", sourceRevision, manifest, null, null, 0, 0, Map.of());
         }
+        collectRelatedTestEvidence(items, pin, sourceRevision, manifest);
         boolean compacted = false;
         // PostgreSQL jsonb::text includes separators/spaces not present in the
         // compact wire encoding. Keep margin below the 12 KiB durable CHECK.
@@ -485,7 +486,7 @@ class InvestigationEvidence {
                 var item = items.get(index);
                 String role = item.data().path("role").asText();
                 if ("SOURCE".equals(item.kind()) && !"ENTRY".equals(role) && !"FAILURE_REFERENCE".equals(role)
-                        && !"REFERENCED_DECLARATION".equals(role)) {
+                        && !"REFERENCED_DECLARATION".equals(role) && !"RELATED_TEST".equals(role)) {
                     removable = index;
                     break;
                 }
@@ -509,7 +510,13 @@ class InvestigationEvidence {
         while (packetBytes(items, sourceRevision, manifest) > 10_000) {
             int removable = -1;
             for (int index = items.size() - 1; index >= 0; index--)
-                if ("SOURCE".equals(items.get(index).kind())) { removable = index; break; }
+                if ("SOURCE".equals(items.get(index).kind())
+                        && !"RELATED_TEST".equals(items.get(index).data().path("role").asText())
+                        && !"ENTRY".equals(items.get(index).data().path("role").asText())
+                        && !"FAILURE_REFERENCE".equals(items.get(index).data().path("role").asText())) {
+                    removable = index;
+                    break;
+                }
             if (removable < 0) break;
             items.remove(removable);
             compacted = true;
@@ -525,6 +532,82 @@ class InvestigationEvidence {
     private static int packetBytes(List<Collected> items, String sourceRevision, String manifest) {
         var packet = new Packet("READY", sourceRevision, manifest, "", List.copyOf(items));
         return FailureEvent.JSON.writeValueAsBytes(packet).length;
+    }
+
+    /** Collect one bounded, operation/failure-relevant test excerpt from the same pinned manifest. */
+    private void collectRelatedTestEvidence(List<Collected> items, Pin pin, String revision, String manifest) {
+        String reason = pin.classification() == null ? items.stream()
+                .filter(item -> "RUNTIME".equals(item.kind()) && "OK".equals(item.status()))
+                .map(item -> item.data().path("failureKind").asText("")).filter(value -> !value.isBlank())
+                .findFirst().orElse("") : pin.classification().reason().name();
+        var relevantReasons = new java.util.LinkedHashSet<String>();
+        if (!reason.isBlank()) relevantReasons.add(reason);
+        var sourceReason = Pattern.compile("\\bFailureReason\\.([A-Z_]+)\\b");
+        for (var item : items) {
+            if (!"SOURCE".equals(item.kind()) || !"OK".equals(item.status())) continue;
+            var lines = item.data().path("lines");
+            if (!lines.isArray()) continue;
+            lines.forEach(line -> {
+                var matcher = sourceReason.matcher(line.asText());
+                while (matcher.find()) relevantReasons.add(matcher.group(1));
+            });
+        }
+        String operation = pin.anchor().operation().name().toLowerCase(java.util.Locale.ROOT);
+        int remaining = Math.max(0, maxCollectedSourceBytes - items.stream()
+                .filter(item -> "SOURCE".equals(item.kind()) && "OK".equals(item.status()))
+                .mapToInt(item -> item.data().path("lines").toString().getBytes(StandardCharsets.UTF_8).length).sum());
+        if (remaining < 128) return;
+        int collected = 0;
+        try {
+            for (var entry : inventory(pin.source())) {
+                if (!entry.path().contains("/src/test/java/")
+                        || !entry.path().toLowerCase(java.util.Locale.ROOT).contains(operation)
+                        || entry.bytes() > MAX_SOURCE_BYTES) continue;
+                var lines = source(entry);
+                int match = -1;
+                int bestMatchScore = -1;
+                for (int line = 0; line < lines.size(); line++) {
+                    var matcher = sourceReason.matcher(lines.get(line));
+                    if (!matcher.find()) continue;
+                    int score = relevantReasons.contains(matcher.group(1)) ? 100 : 1;
+                    if (score > bestMatchScore) { match = line; bestMatchScore = score; }
+                }
+                // The runtime taxonomy can be broader than the application's
+                // classified reason (for example SCRIPT_FAILURE). In that case,
+                // prefer an operation-relevant test assertion that references a
+                // failure code already present in pinned source evidence. This
+                // avoids selecting the first unrelated failure test while
+                // keeping the excerpt a discovery aid rather than a diagnosis.
+                if (match < 0) for (int line = 0; line < lines.size(); line++)
+                    if (lines.get(line).contains("FailureReason.")) { match = line; break; }
+                if (match < 0) continue;
+                int firstIndex = Math.max(0, match - 7);
+                int lastIndex = Math.min(lines.size() - 1, firstIndex + 11);
+                for (int line = match + 1; line < lines.size(); line++) {
+                    if (lines.get(line).strip().equals("@Test")) {
+                        lastIndex = Math.min(lastIndex, line - 1);
+                        break;
+                    }
+                }
+                while (lastIndex >= match && lines.subList(firstIndex, lastIndex + 1).stream()
+                        .mapToInt(line -> line.getBytes(StandardCharsets.UTF_8).length + 1).sum() > remaining)
+                    firstIndex = Math.min(match, firstIndex + 1);
+                if (lastIndex < match || firstIndex > match) continue;
+                var excerpt = List.copyOf(lines.subList(firstIndex, lastIndex + 1));
+                int bytes = excerpt.stream().mapToInt(line -> line.getBytes(StandardCharsets.UTF_8).length + 1).sum();
+                if (bytes > remaining || excerpt.isEmpty()) continue;
+                int first = firstIndex + 1, last = lastIndex + 1;
+                addCritical(items, "SOURCE", "OK", revision, manifest, entry.digest(), entry.id(), first, last,
+                        Map.of("file", Map.of("id", entry.id(), "path", entry.path(), "sdk", entry.sdk(),
+                                        "editable", entry.editable()),
+                                "range", new SourceRange(entry.id(), first, last), "role", "RELATED_TEST",
+                                "lines", excerpt));
+                remaining -= bytes;
+                if (++collected >= 2 || remaining < 128) break;
+            }
+        } catch (IOException | IllegalArgumentException unavailable) {
+            // Related-test discovery is optional; the pinned source tools remain available.
+        }
     }
 
     private void resolveCollectedDeclarations(List<Collected> items, Pin pin) {
@@ -592,7 +675,8 @@ class InvestigationEvidence {
             for (int index = items.size() - 1; index >= 0; index--) {
                 var item = items.get(index);
                 if ("SOURCE".equals(item.kind()) && !"ENTRY".equals(item.data().path("role").asText())
-                        && !"FAILURE_REFERENCE".equals(item.data().path("role").asText())) {
+                        && !"FAILURE_REFERENCE".equals(item.data().path("role").asText())
+                        && !"RELATED_TEST".equals(item.data().path("role").asText())) {
                     removable = index;
                     break;
                 }

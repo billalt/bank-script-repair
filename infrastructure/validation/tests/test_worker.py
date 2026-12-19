@@ -88,6 +88,30 @@ class WorkerTest(unittest.TestCase):
         self.assertNotIn(".nth(", LOGIN_EDIT[1])
         self.assertNotIn('form.locator("button")', LOGIN_EDIT[1])
 
+    def test_selector_validation_profile_changes_v2_without_changing_its_controls(self):
+        from jinja2 import Environment, FileSystemLoader
+
+        sys.path.insert(0, str(ROOT / "mock-bank"))
+        from app.validation_layout import configure_selector_profile
+
+        environment = Environment(loader=FileSystemLoader(ROOT / "mock-bank/app/templates"))
+        configure_selector_profile(environment, "selector")
+        for route in ("v1", "v2"):
+            markup, _, _ = environment.loader.get_source(environment, f"{route}/login.html")
+            self.assertIn('id="sign-in-form"', markup)
+            self.assertIn('id="username"', markup)
+            self.assertIn('id="password"', markup)
+            self.assertIn('id="loginBtn"', markup)
+            self.assertNotIn('id="sign-in-username"', markup)
+            self.assertNotIn('id="sign-in-password"', markup)
+            self.assertNotIn('id="submit-login"', markup)
+
+    def test_suite_integration_server_receives_the_same_selector_profile(self):
+        launcher = (ROOT / "infrastructure/validation/bank.py").read_text()
+        self.assertIn('variant, str(port), sys.argv[2]', launcher)
+        self.assertIn('profile == "integration" and len(sys.argv) > 3', launcher)
+        self.assertIn('configure_selector_profile(templates.env, sys.argv[3])', launcher)
+
     def test_nonroot_validation_image_makes_private_context_code_readable(self):
         dockerfile = (ROOT / "infrastructure/validation/MockBank.Dockerfile").read_text()
         self.assertLess(dockerfile.index("RUN chmod -R a+rX /bank"), dockerfile.index("USER 65534:65534"))

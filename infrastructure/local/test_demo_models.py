@@ -2,7 +2,8 @@ import asyncio
 import json
 import unittest
 
-from demo_models import InvestigationFixture, RepairFixture, restore_compacted_history
+from demo_models import AFFECTED_TEST_LOOKUP, InvestigationFixture, RepairFixture, restore_compacted_history
+from repair_worker.java_repair import build_prompt
 
 TRUSTED_V2_IDS = [
     {"token": "signin", "tag": "form", "attribute": "id", "provenance": "TRUSTED_LITERAL"},
@@ -13,6 +14,218 @@ TRUSTED_V2_IDS = [
 
 
 class DemoModelsTest(unittest.TestCase):
+    def test_repair_fixture_consumes_complete_collector_selector_provenance(self):
+        login = {"id": "f-login", "path": "bank/src/main/java/Login.java", "digest": "d" * 64,
+                 "sdk": False, "editable": True}
+        test = {"id": "f-test", "path": "bank/src/test/java/LoginIT.java", "digest": "e" * 64,
+                "sdk": False, "editable": True}
+        selectors = [
+            {"token": "sign-in-form", "tag": "form", "attribute": "id", "provenance": "TRUSTED_LITERAL"},
+            {"token": "sign-in-username", "tag": "input", "attribute": "id", "provenance": "TRUSTED_LITERAL"},
+            {"token": "sign-in-password", "tag": "input", "attribute": "id", "provenance": "TRUSTED_LITERAL"},
+            {"token": "submit-login", "tag": "button", "attribute": "id", "provenance": "TRUSTED_LITERAL"},
+            {"token": "ngwi-alias-" + "a" * 32, "tag": "input", "attribute": "id",
+             "provenance": "SANITIZED_ALIAS"},
+        ]
+        login_lines = ["Locator form = reader.read(page.locator(V1Selectors.LOGIN_FORM), V1Selectors.LOGIN_FORM);"]
+        login_lines += ["Locator submit = form.locator(V1Selectors.LOGIN_BUTTON);"]
+        login_lines += ["reader.fill(form.locator(V1Selectors.USERNAME), V1Selectors.USERNAME, config.username());"]
+        login_lines += ["reader.fill(form.locator(V1Selectors.PASSWORD), V1Selectors.PASSWORD, config.password());"]
+        packet = {"status": "COMPLETE", "sourceRevision": "rev", "manifestSha256": "a" * 64,
+                  "digest": "b" * 64, "items": [
+            {"id": "c1", "kind": "SNAPSHOT", "status": "OK", "data": {
+                "observation": "failure", "selectorTokens": selectors}},
+            {"id": "c2", "kind": "SOURCE", "status": "OK", "file": "f-login", "first": 1,
+             "last": 4, "digest": "d" * 64, "data": {"role": "FAILURE_REFERENCE", "file": login,
+                "range": {"file": "f-login", "first": 1, "last": 4}, "lines": login_lines}},
+        ]}
+        content, _ = build_prompt({"findings": {"disposition": "FINDINGS"}, "evidence": [],
+                                   "sourceFiles": [login, test], "collectedEvidence": packet,
+                                   "collectedEvidenceProvenance": {"sourceFiles": {"f-login": login}}}, [], 0, None)
+        projected = json.loads(content)
+        visible = next(item for item in projected["evidenceOverview"]["collectedEvidence"]
+                       if item.get("kind") == "SNAPSHOT")
+        visible_tokens = {item["token"] for item in visible["selectorTokens"]}
+        self.assertTrue({"sign-in-form", "sign-in-username", "sign-in-password", "submit-login"}.issubset(visible_tokens))
+        self.assertNotIn("ngwi-alias-" + "a" * 32, visible_tokens)
+        self.assertEqual(1, visible["selectorTokenSummary"]["sanitizedAliasCount"])
+        self.assertTrue(visible["selectorTokenSummary"]["truncated"])
+        response = asyncio.run(RepairFixture().complete("offline", "instructions", content, None, 1600))
+        action = json.loads(response.text)["action"]
+        self.assertEqual("EDIT_SOURCE", action["tool"])
+        source = "\n".join(action["arguments"]["lines"])
+        for selector in ("sign-in-form", "sign-in-username", "sign-in-password", "submit-login"):
+            self.assertIn("#" + selector, source)
+        self.assertNotIn("ngwi-alias-", source)
+
+    def test_coding_fixture_uses_collector_source_excerpt_without_search_tool_turns(self):
+        login = {"id": "f-login", "path": "bank/src/main/java/MockBankLogin.java", "digest": "d" * 64,
+                 "sdk": False, "editable": True}
+        test = {"id": "f-test", "path": "bank/src/test/java/LoginIT.java", "digest": "e" * 64,
+                "sdk": False, "editable": True}
+        login_lines = ["line" for _ in range(15)]
+        login_lines[0] = "page.locator(V1Selectors.LOGIN_FORM);"
+        login_lines[1] = "form.locator(V1Selectors.LOGIN_BUTTON);"
+        login_lines[2] = "form.locator(V1Selectors.USERNAME);"
+        login_lines[3] = "form.locator(V1Selectors.PASSWORD);"
+        test_lines = ["void v2ReportsMissingV1LoginForm() throws Exception {", '    setLayout("v2");',
+                      "    assertFailure(failure, FailureReason.SELECTOR_MISMATCH, \"#loginForm\");"]
+
+        def source_turn(evidence, file, first, lines, role):
+            span = {"file": file["id"], "first": first, "last": first + len(lines) - 1}
+            return {"step": 0, "action": {"tool": "READ_SOURCE", "arguments": span},
+                    "receipt": {"id": evidence, "status": "OK", "sourceRanges": [span],
+                                "data": {"file": file, "range": span, "role": role, "lines": lines}}}
+
+        evidence = [
+            {"step": 0, "action": {"tool": "SNAPSHOT", "arguments": {"id": "anchor"}},
+             "receipt": {"id": "c2", "status": "OK", "sourceRanges": [], "data": {
+                 "selectorTokens": [{"token": "sign-in-form", "tag": "form", "attribute": "id",
+                                     "provenance": "TRUSTED_LITERAL"}]}}},
+            source_turn("c4", login, 120, login_lines, "FAILURE_REFERENCE"),
+            source_turn("c5", test, 90, test_lines, "RELATED_TEST"),
+        ]
+        packet = {"status": "COMPLETE", "sourceRevision": "rev", "manifestSha256": "a" * 64,
+                  "digest": "b" * 64, "items": []}
+        content, _ = build_prompt({"findings": {"disposition": "FINDINGS"}, "evidence": evidence,
+                                   "sourceFiles": [login, test], "collectedEvidence": packet}, [], 0, None)
+        response = asyncio.run(RepairFixture().complete("offline", "instructions", content, None, 1600))
+        self.assertEqual("EDIT_SOURCE", json.loads(response.text)["action"]["tool"])
+
+    def test_collector_test_excerpt_survives_coding_prompt(self):
+        span = {"file": "f-test", "first": 40, "last": 42}
+        file = {"id": "f-test", "path": "bank/src/test/java/OperationTest.java", "digest": "c" * 64,
+                "sdk": False, "editable": True}
+        lines = ["@Test", "void verifiesFailureBehavior() {", "    assertFailure(expected);" ]
+        evidence = {"step": 0, "action": {"tool": "READ_SOURCE", "arguments": span},
+                    "receipt": {"id": "c3", "status": "OK", "sourceRanges": [span],
+                                "data": {"file": file, "range": span, "role": "RELATED_TEST", "lines": lines}}}
+        packet = {"status": "COMPLETE", "sourceRevision": "rev", "manifestSha256": "a" * 64,
+                  "digest": "b" * 64, "items": [{"id": "c3", "kind": "SOURCE", "status": "OK",
+                      "file": "f-test", "first": 40, "last": 42, "digest": "c" * 64,
+                      "data": {"role": "RELATED_TEST", "file": file, "range": span, "lines": lines}}]}
+        content, _ = build_prompt({"findings": {"disposition": "FINDINGS"}, "evidence": [evidence],
+                                   "sourceFiles": [file], "collectedEvidence": packet}, [], 0, None)
+        context = json.loads(content)
+        collected = next(item for item in context["evidenceOverview"]["collectedEvidence"]
+                         if item.get("evidence") == "c3")
+        self.assertIn("assertFailure", collected["lines"][-1])
+
+    def test_coding_fixture_uses_allocated_collector_packets_without_reacquiring(self):
+        login = {"id": "f-login", "path": "bank/src/main/java/Login.java", "digest": "d" * 64,
+                 "sdk": False, "editable": True}
+        test = {"id": "f-test", "path": "bank/src/test/java/LoginIT.java", "digest": "e" * 64,
+                "sdk": False, "editable": True}
+        source_line = "Locator form = reader.read(page.locator(V1Selectors.LOGIN_FORM), V1Selectors.LOGIN_FORM);"
+        packet = {"status": "COMPLETE", "sourceRevision": "rev", "manifestSha256": "a" * 64,
+                  "digest": "b" * 64, "items": [
+            {"id": "c2", "kind": "SNAPSHOT", "status": "OK", "data": {
+                "selectorTokens": [{"token": "signin", "tag": "form", "attribute": "id",
+                                    "provenance": "TRUSTED_LITERAL"}], "observation": "failure"}},
+            {"id": "c3", "kind": "SOURCE", "status": "OK", "file": "f-login",
+             "first": 124, "last": 124, "digest": "d" * 64, "data": {
+                 "role": "FAILURE_REFERENCE", "file": login,
+                 "range": {"file": "f-login", "first": 124, "last": 124}, "lines": [source_line]}},
+            {"id": "c4", "kind": "SOURCE", "status": "OK", "file": "f-test",
+             "first": 40, "last": 42, "digest": "e" * 64, "data": {
+                 "role": "RELATED_TEST", "file": test,
+                 "range": {"file": "f-test", "first": 40, "last": 42},
+                 "lines": ["void v2ReportsMissingV1LoginForm() {", 'setLayout("v2");',
+                           "assertFailure(SELECTOR_MISMATCH, \"#loginForm\");"]}},
+        ]}
+        packet_sources = {"f-login": login, "f-test": test}
+        content, _ = build_prompt({"findings": {"disposition": "FINDINGS"}, "evidence": [],
+                                   "sourceFiles": [login, test], "collectedEvidence": packet,
+                                   "collectedEvidenceProvenance": {"sourceFiles": packet_sources}}, [], 0, None)
+        context = json.loads(content)
+        action = json.loads(asyncio.run(RepairFixture().complete(
+            "offline", "instructions", content, None, 1600)).text)["action"]
+        self.assertEqual("EDIT_SOURCE", action["tool"])
+        self.assertEqual("f-login", action["arguments"]["file"])
+        self.assertEqual("c3", action["arguments"]["evidence"])
+        self.assertIn('page.locator(V1Selectors.LOGIN_FORM + ", #signin")',
+                      action["arguments"]["lines"][0])
+        history = restore_compacted_history(context, "untrustedEvidence")
+        ids = {turn["receipt"]["id"] for turn in history}
+        self.assertTrue({"c3", "c4"}.issubset(ids))
+        self.assertEqual("bank/src/test/java/LoginIT.java",
+                         next(turn for turn in history if turn["receipt"]["id"] == "c4")
+                         ["receipt"]["data"]["file"]["path"])
+
+    def test_coding_fixture_advances_after_prompted_staged_edit(self):
+        login = {"id": "f-login", "path": "bank/src/main/java/Login.java", "digest": "d" * 64,
+                 "sdk": False, "editable": True}
+        test = {"id": "f-test", "path": "bank/src/test/java/LoginIT.java", "digest": "e" * 64,
+                "sdk": False, "editable": True}
+        context = {"stagedEdits": [{"file": "f-login", "first": 120, "last": 126,
+                                    "evidence": "r-e2", "linesOmittedForContext": 7}],
+                   "untrustedEvidence": [
+                       {"step": 1, "choice": {"tool": "SNAPSHOT", "arguments": {"id": "anchor"}},
+                        "receipt": {"id": "r-e1", "status": "OK", "data": {"selectorTokens": [
+                            {"token": "signin", "tag": "form", "attribute": "id",
+                             "provenance": "TRUSTED_LITERAL"}]}}},
+                       {"step": 2, "choice": {"tool": "READ_SOURCE", "arguments": {
+                            "file": "f-login", "first": 120, "lineCount": 7}},
+                        "receipt": {"id": "r-e2", "status": "OK", "sourceRanges": [
+                            {"file": "f-login", "first": 120, "last": 126}], "data": {
+                                "file": login, "range": {"file": "f-login", "first": 120, "last": 126},
+                                "lines": ["page.locator(V1Selectors.LOGIN_FORM);"] * 7}}}],
+                   "evidenceOverview": {"sourceFiles": [login, test], "trustedSelectorTokens": [
+                       {"evidence": "e1", "token": "signin", "tag": "form", "attribute": "id",
+                        "provenance": "TRUSTED_LITERAL"}],
+                       "snapshots": [{"evidence": "e1", "alsoReturnedBy": ["r-e1"]}]}}
+        response = asyncio.run(RepairFixture().complete(
+            "offline", "instructions", json.dumps(context), None, 1600))
+        decision = json.loads(response.text)["action"]
+        self.assertEqual("SEARCH_SOURCE", decision["tool"])
+        self.assertEqual(AFFECTED_TEST_LOOKUP, decision["arguments"]["text"])
+
+    def test_coding_fixture_uses_visible_collector_source_when_redundant_read_is_compacted(self):
+        span = {"file": "f-login", "first": 118, "last": 137}
+        context = {"untrustedEvidence": [
+            {"step": 1, "choice": {"tool": "SNAPSHOT", "arguments": {"id": "anchor"}},
+             "receipt": {"id": "r-e1", "status": "OK", "data": {"selectorTokens": [
+                 {"token": "sign-in-form", "tag": "form", "attribute": "id",
+                  "provenance": "TRUSTED_LITERAL"}]}}},
+            {"step": 2, "choice": {"tool": "READ_SOURCE", "arguments": {
+                "file": "f-login", "first": 118, "lineCount": 20}},
+             "receipt": {"id": "r-e2", "status": "OK", "sourceRanges": [span], "data": {}}},
+        ], "evidenceOverview": {
+            "sourceFileFields": ["id", "path", "digest", "sdk", "editable"],
+            "sourceFiles": [["f-login", "bank/src/main/java/Login.java", "d" * 64, False, True]],
+            "collectedEvidenceProvenance": {"sourceFiles": {"f-login": {
+                "id": "f-login", "path": "bank/src/main/java/Login.java", "digest": "d" * 64,
+                "sdk": False, "editable": True}}},
+            "collectedEvidence": [{"evidence": "c3", "kind": "SOURCE", "status": "OK",
+                "file": "f-login", "first": 124, "last": 124, "role": "FAILURE_REFERENCE",
+                "lines": ["Locator form = page.locator(V1Selectors.LOGIN_FORM);"]}]
+        }, "stagedEdits": []}
+        response = asyncio.run(RepairFixture().complete(
+            "offline", "instructions", json.dumps(context), None, 1600))
+        action = json.loads(response.text)["action"]
+        self.assertEqual("EDIT_SOURCE", action["tool"])
+        self.assertEqual("c3", action["arguments"]["evidence"])
+        self.assertEqual("f-login", action["arguments"]["file"])
+
+    def test_investigation_fixture_assesses_complete_collector_packet_without_fetch_turns(self):
+        context = {"untrustedToolHistory": [], "evidenceOverview": {
+            "collectedEvidenceProvenance": {"sourceFiles": {"f0": {"id": "f0", "path":
+                "bank/src/main/java/Login.java", "digest": "d" * 64, "editable": True, "sdk": False}}},
+            "collectedEvidence": [
+                {"evidence": "c1", "kind": "RUNTIME", "status": "OK", "runtime": {"frames": [],
+                 "events": [{"kind": "LOCATOR_ZERO", "count": 0}]}},
+                {"evidence": "c2", "kind": "SOURCE", "status": "OK", "file": "f0", "first": 12,
+                 "last": 12, "role": "ENTRY", "lines": ["page.locator(V1Selectors.LOGIN_FORM);"]},
+                {"evidence": "c3", "kind": "SNAPSHOT", "status": "OK", "selectorTokens": [
+                    {"token": "signin", "tag": "form", "attribute": "id", "provenance": "TRUSTED_LITERAL"}],
+                 "sanitizedHtml": "<form id=signin>"},
+            ]}}
+        response = asyncio.run(InvestigationFixture().complete(
+            "offline", "instructions", json.dumps(context), None, 1600))
+        action = json.loads(response.text)["action"]
+        self.assertEqual("SUBMIT_FINDINGS", action["tool"])
+        self.assertEqual({"c2", "c3"}, set(action["arguments"]["hypotheses"][0]["evidence"]))
+
     def test_coding_fixture_recalls_snapshot_when_selector_provenance_was_compacted(self):
         context = {
             "untrustedEvidence": [{"step": 1, "tool": "SNAPSHOT", "evidence": "r-e1",

@@ -2,6 +2,7 @@ package local.bankscriptrepair.incident;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -213,7 +214,8 @@ class InvestigationQueue {
                 """).param("key", key).param("fence", fence).param("id", id).update();
         var last = last(id);
         int lastStep = last == null ? 0 : last.step();
-        var repair = job.parent() == null ? null : new RepairContext(job.parent(), findings(job.parent()), parentHistory(job));
+        var repair = job.parent() == null ? null : new RepairContext(job.parent(), findings(job.parent()),
+                parentEvidence(job), collectedEvidence(job.parent(), job.pin()), evidence.sourceFiles(job.pin()));
         var collected = collectedEvidence(id, job.pin());
         return new RepairClaim(new Claim(VERSION, id, new Lease(key, fence), job.model(), lastStep,
                 history(id), correction(id, lastStep), collected), repair);
@@ -329,7 +331,7 @@ class InvestigationQueue {
             };
             if (!allowed) throw new DecisionRejected(Diagnostic.TOOL_DECISION_INVALID);
             if (action.tool() == Tool.EDIT_SOURCE)
-                JavaRepairWorkspace.validateEdit(action.args(JavaRepairWorkspace.Edit.class), parentHistory(job),
+                JavaRepairWorkspace.validateEdit(action.args(JavaRepairWorkspace.Edit.class), parentEvidence(job),
                         history(job.id()), job.pin(), evidence);
             if (action.tool() == Tool.RECALL_EVIDENCE) {
                 var requested = action.args(EvidenceRecall.class).evidence().replaceFirst("^r-", "");
@@ -415,13 +417,61 @@ class InvestigationQueue {
                         && t.action().tool() != Tool.REQUEST_EVIDENCE).toList();
     }
 
+    /** Collector receipts are projected as read-only source receipts for the coding job.
+     * IDs and source ranges remain those of the durable packet; every packet is reverified
+     * against the same source pin before it is exposed or used to authorize an edit.
+     */
+    private List<Turn> parentEvidence(Job job) {
+        var turns = new java.util.ArrayList<>(parentHistory(job));
+        var packet = collectedEvidence(job.parent(), job.pin());
+        for (var item : packet.items()) {
+            if (!"OK".equals(item.status())) continue;
+            Tool tool;
+            Object arguments;
+            List<SourceRange> ranges = List.of();
+            JsonNode data;
+            if ("SOURCE".equals(item.kind()) && item.file() != null && item.first() >= 1
+                    && item.last() >= item.first() && item.last() <= 65535) {
+                var file = item.data().path("file");
+                tool = file.path("sdk").asBoolean() ? Tool.READ_SDK : Tool.READ_SOURCE;
+                arguments = new Read(item.file(), item.first(), item.last());
+                var range = new SourceRange(item.file(), item.first(), item.last());
+                ranges = List.of(range);
+                var projected = FailureEvent.JSON.createObjectNode();
+                projected.set("file", FailureEvent.JSON.valueToTree(Map.of("id", item.file(),
+                        "path", file.path("path").asText(), "digest", item.digest(),
+                        "sdk", file.path("sdk").asBoolean(), "editable", file.path("editable").asBoolean())));
+                projected.set("range", FailureEvent.JSON.valueToTree(range));
+                projected.set("role", item.data().path("role"));
+                projected.set("lines", item.data().path("lines"));
+                data = projected;
+            } else if ("RUNTIME".equals(item.kind())) {
+                tool = Tool.RUN_EVIDENCE;
+                arguments = new Page(0);
+                var projected = FailureEvent.JSON.createObjectNode();
+                projected.setAll((tools.jackson.databind.node.ObjectNode) item.data());
+                projected.set("failureFrames", item.data().path("frames"));
+                data = projected;
+            } else if ("SNAPSHOT".equals(item.kind()) || "BASELINE".equals(item.kind())) {
+                tool = Tool.SNAPSHOT;
+                arguments = new Snapshot("BASELINE".equals(item.kind()) ? "baseline" : "anchor", 0);
+                data = item.data();
+            } else continue;
+            var action = new Action(tool, FailureEvent.JSON.valueToTree(arguments));
+            var receipt = new Receipt(item.id(), "OK", data, ranges);
+            turns.add(new Turn(UUID.nameUUIDFromBytes((job.parent() + ":" + item.id()).getBytes(StandardCharsets.UTF_8)),
+                    0, action, receipt));
+        }
+        return List.copyOf(turns);
+    }
+
     private Findings findings(UUID id) {
         return jdbc.sql("SELECT result::text FROM investigation_job WHERE job_id=:id AND state='COMPLETED'")
                 .param("id", id).query((r, n) -> decode(r.getString(1), Findings.class)).single();
     }
 
     private JavaRepairWorkspace.Candidate candidate(Job job, JavaRepairWorkspace.Submission submission, List<Turn> turns) {
-        return JavaRepairWorkspace.submission(submission, job.id(), job.parent(), job.pin(), parentHistory(job), turns, evidence);
+        return JavaRepairWorkspace.submission(submission, job.id(), job.parent(), job.pin(), parentEvidence(job), turns, evidence);
     }
 
     JavaRepairWorkspace.Candidate candidate(UUID id) {
