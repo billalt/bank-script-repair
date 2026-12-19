@@ -38,6 +38,19 @@ final class InvestigationContract {
         };
     }
 
+    static boolean retryableCodingAttempt(String state, String reason, int turns, boolean settled,
+                                          boolean providerReady) {
+        if (!settled || turns > MAX_TURNS) return false;
+        if ("ABSTAINED".equals(state) || "EXPIRED".equals(state)) return true;
+        if (!"BLOCKED".equals(state)) return false;
+        return switch (reason == null ? "" : reason) {
+            case "CONTEXT_LIMIT", "TURN_LIMIT", "CORRECTION_EXHAUSTED" -> true;
+            case "WORKER_LIMIT" -> turns < MAX_TURNS;
+            case "PROVIDER_FAILED" -> turns > 0 && providerReady;
+            default -> false;
+        };
+    }
+
     static int reservationMicro(String model) {
         return switch (model) {
             case "gpt-5.4-mini" -> INPUT_CAP + OUTPUT_CAP * 5;
@@ -53,7 +66,7 @@ final class InvestigationContract {
 
     enum Tool {
         INCIDENT, RUN_EVIDENCE, OBSERVATIONS, SNAPSHOT, COMPARE, SEARCH_SOURCE, RESOLVE_SOURCE, READ_SOURCE, READ_SDK, RECALL_EVIDENCE,
-        REQUEST_EVIDENCE, SUBMIT_FINDINGS, EDIT_SOURCE, SUBMIT_PATCH
+        REQUEST_EVIDENCE, REQUEST_REPAIR_EVIDENCE, SUBMIT_FINDINGS, EDIT_SOURCE, SUBMIT_PATCH
     }
     enum RequestKind { RUN_OBSERVATIONS, BASELINE, SOURCE, BEHAVIORAL_ORACLE }
     enum Disposition { FINDINGS, ABSTAIN }
@@ -167,6 +180,29 @@ final class InvestigationContract {
     record Resolve(String symbol, String fromFile) {}
     record Read(String file, int first, int last) {}
     record EvidenceRecall(String evidence) {}
+    record RepairReadRequest(Tool tool, JsonNode arguments) {
+        void validate() {
+            require(tool == Tool.READ_SOURCE || tool == Tool.READ_SDK || tool == Tool.SEARCH_SOURCE
+                    || tool == Tool.RESOLVE_SOURCE || tool == Tool.SNAPSHOT || tool == Tool.COMPARE);
+            new Action(tool, arguments).validate();
+        }
+    }
+    record RepairEvidenceRequest(String question, List<RepairReadRequest> requests) {}
+
+    static boolean repeatedSuccessfulRepairRequest(RepairReadRequest requested, List<Turn> history) {
+        for (var turn : history) {
+            if (turn.action() == null || turn.action().tool() != Tool.REQUEST_REPAIR_EVIDENCE
+                    || turn.receipt() == null || !"OK".equals(turn.receipt().status())) continue;
+            var prior = turn.action().args(RepairEvidenceRequest.class).requests();
+            var results = turn.receipt().data().path("results");
+            for (int i = 0; i < prior.size() && i < results.size(); i++) {
+                var item = prior.get(i);
+                if (item.tool() == requested.tool() && item.arguments().equals(requested.arguments())
+                        && "OK".equals(results.get(i).path("status").asText())) return true;
+            }
+        }
+        return false;
+    }
     record Request(RequestKind kind, String question) {}
     record SourceRange(String file, int first, int last) {}
     record SourceCitation(String evidence, String file, int first, int last) {}
@@ -209,6 +245,17 @@ final class InvestigationContract {
                     var a = args(Request.class);
                     require(a.kind() != null);
                     text(a.question(), 320);
+                }
+                case REQUEST_REPAIR_EVIDENCE -> {
+                    var batch = args(RepairEvidenceRequest.class);
+                    text(batch.question(), 320);
+                    require(batch.requests() != null && !batch.requests().isEmpty() && batch.requests().size() <= 3);
+                    var signatures = new HashSet<String>();
+                    for (var request : batch.requests()) {
+                        require(request != null);
+                        request.validate();
+                        require(signatures.add(request.tool().name() + ":" + request.arguments().toString()));
+                    }
                 }
                 case SUBMIT_FINDINGS -> validateFindings(args(Findings.class), null);
                 case EDIT_SOURCE, SUBMIT_PATCH -> { /* Validated against the candidate workspace by the repair job. */ }

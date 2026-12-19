@@ -352,6 +352,16 @@ class LifecycleTest(unittest.TestCase):
                             "INCIDENT_WORKFLOW_AUTOMATIC"):
                 self.assertEqual("true", env[feature])
 
+    def test_isolated_runtime_warms_redis_before_bounded_evidence_reservations(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stack = Stack(Path(temp), "ngwi-test-smoke", isolated=True)
+            stack.ports = {name: default for name, (default, _) in dev.PORTS.items()}
+            stack.socket = "/fixture/docker.sock"
+            stack.image_id = "sha256:" + "a" * 64
+            stack.simulator_config()
+            config = (Path(temp) / "ngwi.properties").read_text()
+            self.assertIn("ngwi.runtime.evidence.redis.warmup=true", config)
+
     def test_managed_repair_inventory_includes_the_related_login_integration_test(self):
         path = "bank-scripts/mock-bank-v1/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1LoginIT.java"
         self.assertIn(path, dev.REPAIR_INVENTORY)
@@ -742,6 +752,8 @@ class RestartTest(unittest.TestCase):
 
             with patch.object(dev.subprocess, "Popen", side_effect=launch):
                 first = publish_revision("original")
+                stack.classified_smoke = True
+                stack.revision = first
                 stack.up()
                 original = dict(active)
                 latest = publish_revision("updated")

@@ -15,14 +15,16 @@ class InterruptedAfterRecord(Exception):
 class InterruptAfterEdit:
     def __init__(self, api):
         self.api = api
-        self.pending_edit = False
+        self.pending_action = False
 
     async def call(self, action, claim=None, body=None):
-        if action == "advance" and self.pending_edit:
+        if action == "advance" and self.pending_action:
             raise InterruptedAfterRecord
         reply = await self.api.call(action, claim, body)
-        if action == "record" and body["action"]["tool"] == "EDIT_SOURCE" and reply is None:
-            self.pending_edit = True
+        recorded_action = body.get("action") if isinstance(body, dict) else None
+        if (action == "record" and isinstance(recorded_action, dict)
+                and recorded_action.get("tool") == "REQUEST_REPAIR_EVIDENCE" and reply is None):
+            self.pending_action = True
         return reply
 
 
@@ -35,105 +37,158 @@ class FixtureModel:
         assert model == "gpt-6.2-sol" and output_cap == 1600
         envelope = json.loads(data)
         assert envelope["acceptedInvestigation"]["plan"]
+        print(f"fixture dispatch scenario={self.scenario} turn={len(self.calls) + 1}", flush=True)
+        evidence_view = envelope["evidenceOverview"]
+        packet = evidence_view["collectedEvidence"]
         history = envelope["untrustedEvidence"]
-        evidence = [turn["receipt"] for turn in history if turn["receipt"]["status"] == "OK"]
-        by_path = {r["data"]["file"]["path"]: r for r in evidence if "file" in r["data"]}
-        files = {f["path"]: f["id"] for f in envelope["evidenceOverview"]["sourceFiles"]}
-        model_edits = envelope["stagedEdits"]
+        runtime = next(item for item in packet if item.get("kind") == "RUNTIME" and item.get("status") == "OK")
+        snapshot = next((item for item in packet if item.get("kind") == "SNAPSHOT" and item.get("status") == "OK"), None)
+        files = evidence_view["sourceFileFields"]
+        inventory = [dict(zip(files, row, strict=True)) for row in evidence_view["sourceFiles"]]
 
-        def read(path, sdk=False):
-            return ("READ_SDK" if sdk else "READ_SOURCE"), {"file": files[path], "first": 1, "lineCount": 20}
+        def source_items():
+            found = []
+            for item in packet:
+                if item.get("kind") == "SOURCE" and item.get("status") == "OK":
+                    found.append({"file": item["file"], "first": item["first"], "last": item["last"],
+                                  "evidence": item["evidence"], "lines": item.get("lines", []),
+                                  "path": next((f["path"] for f in inventory if f["id"] == item["file"]), "")})
+            for excerpt in evidence_view.get("sourceExcerpts", []):
+                refs = excerpt.get("sourceRefs", [])
+                if not refs:
+                    continue
+                reference = refs[0]
+                first, last = reference.get("first"), reference.get("last")
+                lines = excerpt.get("excerpt", "").splitlines()
+                if (isinstance(first, int) and isinstance(last, int) and len(lines) == last - first + 1):
+                    found.append({"file": excerpt["file"], "first": first, "last": last,
+                                  "evidence": reference["evidence"], "lines": lines,
+                                  "path": next((f["path"] for f in inventory if f["id"] == excerpt["file"]), "")})
+            return found
 
-        def edit(path, original, replacement):
-            receipt = by_path[path]
-            line = receipt["data"]["lines"].index(original) + receipt["data"]["range"]["first"]
-            return "EDIT_SOURCE", {"file": files[path], "first": line, "last": line,
-                                   "evidence": receipt["id"], "lines": replacement}
+        def evidence_ids():
+            return list(dict.fromkeys([runtime["evidence"]] + ([snapshot["evidence"]] if snapshot else [])))
 
-        def submit(disposition, summary, cited):
-            return "SUBMIT_PATCH", {"disposition": disposition, "summary": summary, "evidence": cited}
+        def patch(edits, summary="Apply the verified, evidence-backed Java change."):
+            response = {"result": {"decision": "PATCH", "summary": summary,
+                        "evidence": evidence_ids(), "edits": edits}}
+            self.calls.append("PATCH")
+            return Reply("SUCCESS", json.dumps(response), input_tokens=200, output_tokens=80)
 
-        bank = "src/main/java/Bank.java"
-        names = "src/main/java/Names.java"
-        test = "src/test/java/BankCheck.java"
-        sdk = "bank-script-api/src/main/java/BankScript.java"
-        def as_tool(name):
-            return next((turn["receipt"] for turn in history if turn["choice"]["tool"] == name), None)
+        def needs(requests, question="Retrieve only the missing authorized evidence."):
+            response = {"result": {"decision": "NEEDS_MORE_EVIDENCE", "question": question,
+                                    "requests": requests}}
+            self.calls.append("NEEDS_MORE_EVIDENCE")
+            return Reply("SUCCESS", json.dumps(response), input_tokens=200, output_tokens=60)
 
-        capture = as_tool("SNAPSHOT")
-        if capture is None:
-            tool, args = "SNAPSHOT", {"id": "anchor", "offset": 0}
-        elif self.scenario == "abstain":
-            assert capture["status"] == "OK" and "replacement-form" not in capture["data"]["sanitizedHtml"]
-            if as_tool("OBSERVATIONS") is None:
-                tool, args = "OBSERVATIONS", {}
+        def abstain(question):
+            response = {"result": {"decision": "ABSTAIN", "question": question,
+                                    "evidence": [runtime["evidence"]]}}
+            self.calls.append("ABSTAIN")
+            return Reply("SUCCESS", json.dumps(response), input_tokens=200, output_tokens=50)
+
+        def make_edit(source, marker, replacement, evidence=None):
+            index = next(i for i, line in enumerate(source["lines"]) if marker in line)
+            return {"file": source["file"], "first": source["first"] + index, "last": source["first"] + index,
+                    "evidence": evidence or source["evidence"], "lines": [replacement]}
+
+        collected = source_items()
+        if self.scenario == "batch" and not any(turn.get("tool") == "SEARCH_SOURCE" for turn in history):
+            sdk = next(file for file in inventory if file.get("path", "").endswith("BankScript.java"))
+            return needs([{"tool": "READ_SDK", "arguments": {"file": sdk["id"], "first": 1, "last": 1}},
+                          {"tool": "SEARCH_SOURCE", "arguments": {"text": "form", "offset": 0}}],
+                         "Verify the SDK contract and search related pinned source.")
+        if self.scenario == "batchretry":
+            assert envelope.get("decisionCorrection", {}).get("code") != "REPAIR_DUPLICATE_REQUEST", \
+                "A failed child read must remain eligible for an identical bounded retry."
+            # Exercise the same unavailable lookup twice. The managed test
+            # asserts that both child receipts are durably MISSING and were not
+            # rejected as duplicate successful reads.
+            if len(self.calls) < 2:
+                return needs([{"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 65535, "last": 65535}}],
+                             "Retry the same bounded lookup because it was unavailable.")
+            return abstain("The requested source file is absent from the pinned authorized inventory.")
+        if self.scenario == "codingretry" and os.environ.get("C113_TEST_PHASE") != "retry":
+            return abstain("This attempt is intentionally insufficient.")
+        if self.scenario == "abstain":
+            if snapshot is not None:
+                assert not snapshot.get("selectorTokens")
+                return abstain("The verified evidence does not identify a compatible replacement control.")
+            return needs([{"tool": "SNAPSHOT", "arguments": {"id": "anchor", "offset": 0}}])
+        if self.scenario == "selector" and os.environ.get("C113_TEST_PHASE") == "interrupt":
+            return needs([{"tool": "COMPARE", "arguments": {}}], "Checkpoint a baseline comparison before patching.")
+        if self.scenario in {"selector", "compact", "codingretry", "batch"}:
+            source = next(item for item in collected if any("#previous-form" in line for line in item["lines"]))
+            if source["path"].startswith("bank-scripts/"):
+                pass
             else:
-                tool, args = submit("ABSTAIN", "The available capture does not show the replacement control.",
-                                    [capture["id"]])
-        elif self.scenario in ("sdk", "foreign"):
-            target = sdk if self.scenario == "sdk" else "incident-manager/src/main/java/Foreign.java"
-            if target not in by_path:
-                tool, args = read(target, sdk=self.scenario == "sdk")
-            else:
-                tool, args = edit(target, by_path[target]["data"]["lines"][0], ["class Unauthorized {}"])
-        elif self.scenario == "multi":
-            assert {token["token"] for token in capture["data"]["selectorTokens"]
-                    if token["provenance"] == "TRUSTED_LITERAL"} == {"account-current", "confirm-current"}
-            assert all(s in capture["data"]["sanitizedHtml"] for s in ("account-current", "confirm-current"))
-            if bank not in by_path or by_path[bank]["data"]["total"] > len(by_path[bank]["data"]["lines"]):
-                tool, args = read(bank)
-            elif not model_edits:
-                tool, args = edit(bank, '    static String input() { return "#account-old"; }',
-                                  ['    static String input() { return "#account-current"; }'])
-            elif names not in by_path:
-                tool, args = read(names)
-            elif len(model_edits) == 1:
-                tool, args = edit(names, '    static String confirm() { return "#confirm-old"; }',
-                                  ['    static String confirm() { return "#confirm-current"; }'])
-            elif test not in by_path:
-                tool, args = read(test)
-            elif len(model_edits) == 2:
-                tool, args = edit(test, '    static String expected() { return "#confirm-old"; }',
-                                  ['    static String expected() { return "#confirm-current"; }'])
-            else:
-                tool, args = submit("PATCH", "Update both related controls and the confirmation expectation.", [capture["id"]])
-        elif self.scenario == "behavior":
-            assert "next-page" in capture["data"]["sanitizedHtml"]
-            if sdk not in by_path:
-                tool, args = read(sdk, sdk=True)
-            elif bank not in by_path or len(by_path[bank]["data"]["lines"]) == 1:
-                tool, args = read(bank)
-            elif not model_edits:
-                assert "int[] nextPage()" in by_path[sdk]["data"]["lines"][0]
-                tool, args = edit(bank, "        return page == null ? 0 : page[0];", [
-                    "        int total = 0;",
-                    "        while (page != null) {",
-                    "            for (int amount : page) total += amount;",
-                    "            page = pages.nextPage();",
-                    "        }",
-                    "        return total;",
-                ])
-            else:
-                tool, args = submit("PATCH", "Accumulate every row on every page until the SDK signals completion.",
-                                    [capture["id"], by_path[sdk]["id"]])
-        elif self.scenario == "forged" and envelope.get("decisionCorrection"):
+                source["path"] = next((f["path"] for f in inventory if f["id"] == source["file"]), "")
+            token = next((token for token in (snapshot or {}).get("selectorTokens", [])
+                          if token.get("provenance") == "TRUSTED_LITERAL" and token.get("tag") == "form"
+                          and token.get("attribute") == "id"), None)
+            replacement = "#" + token["token"] if token else "#replacement-form"
+            return patch([make_edit(source, "#previous-form", source["lines"][next(
+                i for i, line in enumerate(source["lines"]) if "#previous-form" in line)].replace(
+                    "#previous-form", replacement))], "Use the current trusted form literal.")
+        if self.scenario == "multi":
+            expected = {token.get("token") for token in (snapshot or {}).get("selectorTokens", [])
+                        if token.get("provenance") == "TRUSTED_LITERAL"}
+            assert {"account-current", "confirm-current"}.issubset(expected)
+            targets = (("Bank.java", "#account-old", '    static String input() { return "#account-current"; }'),
+                       ("Names.java", "#confirm-old", '    static String confirm() { return "#confirm-current"; }'),
+                       ("BankCheck.java", "#confirm-old", '    static String expected() { return "#confirm-current"; }'))
+            edits = []
+            missing = []
+            for suffix, marker, replacement in targets:
+                source = next((item for item in collected if item["path"].endswith(suffix)
+                               and any(marker in line for line in item["lines"])), None)
+                if source is None:
+                    source = next((item for item in collected if item["path"].endswith(suffix)), None)
+                if source is not None and any(marker in line for line in source["lines"]):
+                    edits.append(make_edit(source, marker, replacement))
+                else:
+                    selected = next((file for file in inventory if file["path"].endswith(suffix)), None)
+                    if selected:
+                        missing.append({"tool": "READ_SOURCE", "arguments": {
+                            "file": selected["id"], "first": 1, "last": 20}})
+            if missing:
+                return needs(missing, "Inspect the affected callers and their related test expectation.")
+            assert len(edits) == 3, "verified source or related test evidence is incomplete"
+            return patch(edits, "Update the related controls and justified test expectation.")
+        if self.scenario == "behavior":
+            source = next((item for item in collected if any("return page == null ? 0 : page[0];" in line
+                                                             for line in item["lines"])), None)
+            if source is None:
+                bank = next(file for file in inventory if file["path"].endswith("/Bank.java"))
+                return needs([{"tool": "READ_SOURCE", "arguments": {"file": bank["id"], "first": 1, "last": 20}}])
+            index = next(i for i, line in enumerate(source["lines"])
+                         if "return page == null ? 0 : page[0];" in line)
+            return patch([{"file": source["file"], "first": source["first"] + index,
+                           "last": source["first"] + index, "evidence": source["evidence"],
+                           "lines": ["        int total = 0;", "        while (page != null) {",
+                                     "            for (int amount : page) total += amount;",
+                                     "            page = pages.nextPage();", "        }", "        return total;"]}],
+                         "Accumulate every row across pages until the SDK signals completion.")
+        if self.scenario in {"sdk", "foreign"}:
+            if self.scenario == "foreign":
+                target = next((item for item in collected if item["path"].endswith("/Bank.java")), collected[0])
+                return patch([{"file": "f7", "first": 1, "last": 1, "evidence": target["evidence"],
+                               "lines": ["class Unauthorized {}"]}], "Attempt an out-of-scope edit for rejection.")
+            sdk = next((item for item in collected if item.get("path", "").endswith("BankScript.java")), None)
+            if sdk is None:
+                file = next(item for item in inventory if item["path"].endswith("BankScript.java"))
+                return needs([{"tool": "READ_SDK", "arguments": {"file": file["id"], "first": 1, "last": 1}}])
+            return patch([{"file": sdk["file"], "first": sdk["first"], "last": sdk["first"],
+                           "evidence": sdk["evidence"], "lines": ["class Unauthorized {}"]}],
+                         "Attempt an SDK edit for permission rejection.")
+        if self.scenario == "forged" and envelope.get("decisionCorrection"):
             assert envelope["decisionCorrection"]["code"] == "REPAIR_EDIT_INVALID"
-            assert not model_edits
-            tool, args = submit("ABSTAIN", "No eligible source receipt was cited by the previous edit.", [capture["id"]])
-        elif not model_edits:
-            tokens = capture["data"]["selectorTokens"]
-            expected = {"TRUSTED_LITERAL", "SANITIZED_ALIAS"} if self.scenario == "selector" else {"UNKNOWN"}
-            assert {token["provenance"] for token in tokens} == expected
-            assert "replacement-form" in capture["data"]["sanitizedHtml"]
-            tool, args = edit(bank, '    static String form() { return "#previous-form"; }',
-                              ['    static String form() { return "#replacement-form"; }'])
-            if self.scenario == "forged":
-                args["evidence"] = "r-e10"
-        else:
-            tool, args = submit("PATCH", "Use the form identifier confirmed in the verified failure capture.", [capture["id"]])
-        self.calls.append(tool)
-        return Reply("SUCCESS", json.dumps({"action": {"tool": tool, "arguments": args}}),
-                     input_tokens=100, output_tokens=100)
+            return abstain("No verified source receipt supports the rejected edit.")
+        if self.scenario == "forged":
+            source = next(item for item in collected if item["path"].endswith("Bank.java"))
+            edit = make_edit(source, "#previous-form", '    static String form() { return "#replacement-form"; }', "r-e10")
+            return patch([edit], "This edit deliberately cites a nonexistent receipt for the negative test.")
+        raise AssertionError(f"No deterministic fixture exists for scenario {self.scenario}")
 
 
 async def main():
@@ -147,15 +202,26 @@ async def main():
             try:
                 await investigate_once(InterruptAfterEdit(api), model, repair=True)
             except InterruptedAfterRecord:
-                assert model.calls == ["SNAPSHOT", "EDIT_SOURCE"]
+                assert model.calls == ["NEEDS_MORE_EVIDENCE"]
             else:
-                raise AssertionError("Fixture did not interrupt the pending edit")
+                raise AssertionError("Fixture did not interrupt after the durable evidence batch")
         else:
             state = await investigate_once(api, model, repair=True)
+            if model.scenario == "compact":
+                assert model.calls == ["PATCH"]
+            if model.scenario == "batch":
+                assert model.calls == ["NEEDS_MORE_EVIDENCE", "PATCH"]
+            if model.scenario == "batchretry":
+                assert model.calls == ["NEEDS_MORE_EVIDENCE", "NEEDS_MORE_EVIDENCE", "ABSTAIN"], model.calls
+            if model.scenario == "codingretry" and phase is None:
+                assert model.calls == ["ABSTAIN"]
             if phase == "recover":
-                assert model.calls == ["SUBMIT_PATCH"]
-            if model.scenario in ("sdk", "foreign"):
-                assert state["turns"][-1]["action"]["tool"] in {"READ_SDK", "READ_SOURCE"}
+                assert model.calls == ["PATCH"]
+            if model.scenario == "sdk":
+                assert state["turns"][-1]["action"]["tool"] == "REQUEST_REPAIR_EVIDENCE"
+                assert state["turns"][-1]["receipt"]["status"] == "OK"
+            elif model.scenario == "foreign":
+                assert state["turns"] == []
             else:
                 assert state["turns"][-1]["action"]["tool"] == "SUBMIT_PATCH"
                 assert state["turns"][-1]["receipt"]["status"] == "OK"

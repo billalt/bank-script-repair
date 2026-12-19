@@ -151,10 +151,54 @@ class InvestigationQueue {
                 || !pinMatches(parent, binding) || findings(investigation).disposition() != Disposition.FINDINGS)
             throw RepairQueue.conflict();
         lockQuota();
-        var existing = jdbc.sql("SELECT job_id FROM investigation_job WHERE parent_investigation=:id AND manual_parent IS NULL")
+        var existing = jdbc.sql("SELECT job_id FROM investigation_job WHERE parent_investigation=:id AND manual_parent IS NULL AND retry_of IS NULL")
                 .param("id", investigation).query(UUID.class).optional();
         return existing.map(id -> new Admission(parent.diagnosis(), id, VERSION))
                 .orElseGet(() -> enqueue(binding, parent.pin(), repairModel, investigation));
+    }
+
+    @Transactional
+    public Admission retryRepair(UUID priorId, UUID requestId, boolean providerReady) {
+        requireRepairEnabled();
+        if (requestId == null) throw RepairQueue.invalid();
+        var prior = job(priorId, true);
+        if (prior.parent() == null) throw RepairQueue.conflict();
+        var root = job(prior.parent(), true);
+        var binding = binding(prior.diagnosis());
+        if (root.parent() != null || !"COMPLETED".equals(root.state()) || !active(binding)
+                || !pinMatches(root, binding) || !pinMatches(prior, binding)
+                || findings(root.id()).disposition() != Disposition.FINDINGS) throw RepairQueue.conflict();
+        int turns = jdbc.sql("SELECT count(*) FROM investigation_turn WHERE job_id=:id")
+                .param("id", priorId).query(Integer.class).single();
+        boolean settled = jdbc.sql("SELECT count(*) FILTER (WHERE settled_at IS NULL)=0 FROM investigation_turn WHERE job_id=:id")
+                .param("id", priorId).query(Boolean.class).single();
+        if (!retryableCodingAttempt(prior.state(), prior.reason(), turns, settled, providerReady))
+            throw RepairQueue.conflict();
+        var repeated = jdbc.sql("SELECT retry_of,job_id FROM investigation_job WHERE retry_request_id=:request")
+                .param("request", requestId).query((row,n) -> new UUID[]{row.getObject(1, UUID.class), row.getObject(2, UUID.class)}).optional();
+        if (repeated.isPresent()) {
+            var value = repeated.orElseThrow();
+            if (!priorId.equals(value[0])) throw RepairQueue.conflict();
+            return new Admission(prior.diagnosis(), value[1], VERSION);
+        }
+        var latest = jdbc.sql("SELECT job_id FROM investigation_job WHERE parent_investigation=:parent AND manual_parent IS NULL ORDER BY created_at DESC,job_id DESC LIMIT 1")
+                .param("parent", root.id()).query(UUID.class).optional().orElseThrow(RepairQueue::conflict);
+        if (!latest.equals(priorId)) throw RepairQueue.conflict();
+        lockQuota();
+        if (jdbc.sql("SELECT EXISTS(SELECT 1 FROM investigation_job WHERE retry_of=:job)")
+                .param("job", priorId).query(Boolean.class).single()) throw RepairQueue.conflict();
+        if (jdbc.sql("SELECT EXISTS(SELECT 1 FROM investigation_job WHERE parent_investigation=:parent AND manual_parent IS NULL AND state IN ('QUEUED','RUNNING') AND deadline>clock_timestamp())")
+                .param("parent", root.id()).query(Boolean.class).single()) throw RepairQueue.conflict();
+        boolean room = jdbc.sql("SELECT count(*)<64 AND count(*) FILTER (WHERE pin->'anchor'->'run'->>'bankId'=:bank)<8 FROM investigation_job WHERE state IN ('QUEUED','RUNNING') AND deadline>clock_timestamp()")
+                .param("bank", binding.bank()).query(Boolean.class).single();
+        if (!room) throw limited();
+        UUID successor = jdbc.sql("""
+                INSERT INTO investigation_job(incident_id,diagnosis_id,pin,model,parent_investigation,retry_of,retry_request_id)
+                VALUES (:incident,:diagnosis,CAST(:pin AS jsonb),:model,:parent,:prior,:request) RETURNING job_id
+                """).param("incident", binding.incident()).param("diagnosis", prior.diagnosis()).param("pin", json(root.pin()))
+                .param("model", repairModel).param("parent", root.id()).param("prior", priorId).param("request", requestId)
+                .query(UUID.class).single();
+        return new Admission(prior.diagnosis(), successor, VERSION);
     }
 
     private Admission enqueue(Binding binding, Pin pin, String chosenModel, UUID parent) {
@@ -325,7 +369,7 @@ class InvestigationQueue {
         try {
             action.validate();
             boolean allowed = switch (action.tool()) {
-                case EDIT_SOURCE, SUBMIT_PATCH -> job.parent() != null;
+                case EDIT_SOURCE, SUBMIT_PATCH, REQUEST_REPAIR_EVIDENCE -> job.parent() != null;
                 case SUBMIT_FINDINGS, REQUEST_EVIDENCE -> job.parent() == null;
                 default -> true;
             };
@@ -333,6 +377,14 @@ class InvestigationQueue {
             if (action.tool() == Tool.EDIT_SOURCE)
                 JavaRepairWorkspace.validateEdit(action.args(JavaRepairWorkspace.Edit.class), parentEvidence(job),
                         history(job.id()), job.pin(), evidence);
+            if (action.tool() == Tool.REQUEST_REPAIR_EVIDENCE) {
+                var batch = action.args(RepairEvidenceRequest.class);
+                var previous = history(job.id());
+                for (var request : batch.requests()) {
+                    if (repeatedSuccessfulRepairRequest(request, previous))
+                        throw new DecisionRejected(Diagnostic.REPAIR_DUPLICATE_REQUEST);
+                }
+            }
             if (action.tool() == Tool.RECALL_EVIDENCE) {
                 var requested = action.args(EvidenceRecall.class).evidence().replaceFirst("^r-", "");
                 boolean authorized = java.util.stream.Stream.concat(history(job.id()).stream(),

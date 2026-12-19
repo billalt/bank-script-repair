@@ -1,6 +1,7 @@
 """Run focused reservation and retry integration cases in isolated PostgreSQL/Kafka."""
 
 import fcntl
+import os
 import secrets
 import sys
 
@@ -55,8 +56,22 @@ def main():
                 FAILURE_SOURCE_MANIFESTS=str(evidence),
                 FAILURE_RELEASE_CATALOG=str(catalog),
                 INCIDENT_INVESTIGATION_REPOSITORY="",
+                COMPONENT11_PYTHON=str(ROOT / "ai-platform/.venv/bin/python"),
+                COMPONENT11_WORKFLOW_TEST=str(ROOT / "ai-platform/tests/investigation_managed_fake.py"),
+                PYTHONPATH=f"{ROOT / 'ai-platform/src'}:{ROOT / 'ai-platform/tests'}",
             )
+            if os.environ.get("C113_TEST_CASE_FILTER"):
+                env["C113_TEST_CASE_FILTER"] = os.environ["C113_TEST_CASE_FILTER"]
             if not budget_only:
+                stack.cmd(
+                    ["./mvnw", "-B", "-pl", "incident-manager", "-am", "-Pdocker-it",
+                     "-Dit.test=IncidentIT#javaRepairProducesOnlyFencedAndApplicableCandidates",
+                     "-Dfailsafe.failIfNoSpecifiedTests=false", "verify"],
+                    env=env,
+                    timeout=600,
+                )
+                print("Coding workflow integration passed: one-dispatch PATCH, bounded batched evidence, "
+                      "ABSTAINED coding retry lineage, pinned candidate construction and offline fake provider")
                 method = "IncidentIT#terminalInvestigationRetryCreatesIdempotentAttemptWithSameEvidenceAndZeroOfflineReservation"
                 stack.cmd(
                     ["./mvnw", "-B", "-pl", "incident-manager", "-am", "-Pdocker-it",

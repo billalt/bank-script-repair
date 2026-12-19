@@ -1195,10 +1195,13 @@ class IncidentIT {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"selector", "multi", "behavior", "abstain", "sdk", "foreign", "forged"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"selector", "compact", "batch", "batchretry", "codingretry", "multi", "behavior", "abstain", "sdk", "foreign", "forged"})
     @EnabledIfEnvironmentVariable(named = "COMPONENT11_PYTHON", matches = ".+")
     void javaRepairProducesOnlyFencedAndApplicableCandidates(String scenario,
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        String selectedScenario = System.getenv("C113_TEST_CASE_FILTER");
+        org.junit.jupiter.api.Assumptions.assumeTrue(selectedScenario == null || selectedScenario.equals(scenario),
+                "Skipped by focused coding scenario filter");
         String bank = "src/main/java/Bank.java";
         var sources = new java.util.LinkedHashMap<String, String>();
         sources.put("bank-script-api/src/main/java/BankScript.java", "interface BankScript { int[] nextPage(); }\n");
@@ -1245,7 +1248,7 @@ class IncidentIT {
                      pagination ? PageRole.TRANSACTIONS : PageRole.LOGIN_FORM);
              var app = investigationApp(root, snapshot, 900000, sources, true)) {
             var trustedSelectors = java.util.Set.of("replacement-form", "account-current", "confirm-current");
-            if (List.of("selector", "multi").contains(scenario)) {
+            if (List.of("selector", "compact", "batch", "codingretry", "multi").contains(scenario)) {
                 assertTrue(DomSanitizer.verifiesSelectorPolicy(snapshot.failureHtml, trustedSelectors));
                 snapshot.selectorPolicy = DomSanitizer.SELECTOR_POLICY_V1;
             }
@@ -1293,6 +1296,7 @@ class IncidentIT {
             process.environment().put("INCIDENT_INVESTIGATION_WORKER_TOKEN", INVESTIGATOR);
             process.environment().put("C113_TEST_CASE", scenario);
             process.environment().remove("OPENAI_API_KEY");
+            process.environment().remove("C113_TEST_PHASE");
             if (scenario.equals("selector")) {
                 process.environment().put("C113_TEST_PHASE", "interrupt");
                 runOfflineWorkflow(process);
@@ -1309,12 +1313,58 @@ class IncidentIT {
             runOfflineWorkflow(process);
             var status = FailureEvent.JSON.readTree(investigationRequest(base, job + "/status",
                     INVESTIGATION_OPERATOR, null, null).body());
+            if (scenario.equals("codingretry")) {
+                assertEquals("ABSTAINED", status.path("state").asText());
+                UUID requestId = UUID.randomUUID();
+                String retryPath = "java-repair/retry/" + job;
+                var retryBody = Map.of("requestId", requestId);
+                assertEquals(401, investigationRequest(base, retryPath, INVESTIGATOR, null, retryBody).statusCode());
+                String priorPin = db.sql("SELECT pin::text FROM investigation_job WHERE job_id=:id")
+                        .param("id", job).query(String.class).single();
+                var retry = investigationRequest(base, retryPath, INVESTIGATION_OPERATOR, null, retryBody);
+                assertEquals(200, retry.statusCode(), retry.body());
+                var successor = FailureEvent.JSON.readValue(retry.body(), InvestigationQueue.Admission.class).job();
+                assertEquals(retry.body(), investigationRequest(base, retryPath, INVESTIGATION_OPERATOR, null, retryBody).body());
+                assertEquals(1, db.sql("SELECT count(*) FROM investigation_job WHERE parent_investigation=:parent AND retry_of IS NOT NULL")
+                        .param("parent", parent).query(Integer.class).single());
+                assertEquals(priorPin, db.sql("SELECT pin::text FROM investigation_job WHERE job_id=:id")
+                        .param("id", successor).query(String.class).single());
+                assertEquals(job, db.sql("SELECT retry_of FROM investigation_job WHERE job_id=:id")
+                        .param("id", successor).query(UUID.class).single());
+                assertEquals(409, investigationRequest(base, retryPath, INVESTIGATION_OPERATOR, null,
+                        Map.of("requestId", UUID.randomUUID())).statusCode());
+                assertEquals("ABSTAINED", FailureEvent.JSON.readTree(investigationRequest(base, job + "/status",
+                        INVESTIGATION_OPERATOR, null, null).body()).path("state").asText());
+                job = successor;
+                process.environment().put("C113_TEST_PHASE", "retry");
+                runOfflineWorkflow(process);
+                status = FailureEvent.JSON.readTree(investigationRequest(base, job + "/status",
+                        INVESTIGATION_OPERATOR, null, null).body());
+            }
             String candidatePath = "java-repair/" + job + "/candidate";
             assertEquals(401, investigationRequest(base, candidatePath, INVESTIGATOR, null, null).statusCode());
             var reply = investigationRequest(base, candidatePath, INVESTIGATION_OPERATOR, null, null);
-            if (List.of("abstain", "sdk", "foreign", "forged").contains(scenario)) {
+            if (List.of("abstain", "batchretry", "sdk", "foreign", "forged").contains(scenario)) {
                 boolean unauthorized = List.of("sdk", "foreign").contains(scenario);
                 assertEquals(unauthorized ? "BLOCKED" : "ABSTAINED", status.path("state").asText());
+                if (scenario.equals("batchretry")) {
+                    var batchReceipts = db.sql("SELECT receipt::text FROM investigation_turn WHERE job_id=:job " +
+                                    "AND action->>'tool'='REQUEST_REPAIR_EVIDENCE' ORDER BY step")
+                            .param("job", job).query(String.class).list().stream()
+                            .map(value -> FailureEvent.JSON.readValue(value, InvestigationContract.Receipt.class)).toList();
+                    long unavailableReads = batchReceipts.stream().flatMap(receipt -> {
+                                var values = receipt.data().path("results");
+                                var statuses = new java.util.ArrayList<String>();
+                                for (var value : values) statuses.add(value.path("status").asText());
+                                return statuses.stream();
+                            }).filter("OUT_OF_RANGE"::equals).count();
+                    assertEquals(2, unavailableReads, "Both unavailable child reads should be durably recorded and safely " +
+                            "repeatable; receipts=" + FailureEvent.JSON.writeValueAsString(batchReceipts)
+                            + "; turns=" + status.path("turns"));
+                    assertEquals(0, db.sql("SELECT count(*) FROM investigation_turn WHERE job_id=:job " +
+                                    "AND diagnostic='REPAIR_DUPLICATE_REQUEST'").param("job", job)
+                            .query(Integer.class).single());
+                }
                 if (unauthorized) assertEquals("TOOL_DECISION_INVALID", status.path("diagnostic").asText());
                 if (scenario.equals("forged")) assertEquals(1, db.sql(
                         "SELECT count(*) FROM investigation_turn WHERE diagnostic='REPAIR_EDIT_INVALID'")
@@ -1333,7 +1383,7 @@ class IncidentIT {
                 assertEquals("c".repeat(40), candidate.source().commit());
                 assertEquals(ReleaseEvidence.sha256(candidate.diff().getBytes(StandardCharsets.UTF_8)), candidate.diffSha256());
                 assertEquals(scenario.equals("multi") ? 3 : 1, candidate.files().size());
-                assertTrue(candidate.evidence().contains("r-e1"));
+                assertTrue(candidate.evidence().stream().anyMatch(id -> id.startsWith("c") || id.equals("r-e1")));
                 for (var entry : candidate.files()) {
                     String original = sources.get(entry.path());
                     assertEquals(ReleaseEvidence.sha256(original.getBytes(StandardCharsets.UTF_8)), entry.originalSha256());
@@ -1345,7 +1395,7 @@ class IncidentIT {
             assertEquals(0, db.sql("SELECT count(*) FROM repair_job").query(Integer.class).single());
             assertEquals(0, db.sql("SELECT count(*) FROM investigation_turn WHERE settled_at IS NULL").query(Integer.class).single());
             if (scenario.equals("selector"))
-                assertEquals(168000, db.sql("SELECT sum(cost_micro) FROM investigation_turn WHERE job_id=:id")
+                assertEquals(112000, db.sql("SELECT sum(cost_micro) FROM investigation_turn WHERE job_id=:id")
                         .param("id", job).query(Integer.class).single());
         }
     }
@@ -1481,7 +1531,12 @@ class IncidentIT {
     private static void runOfflineWorkflow(ProcessBuilder process) throws Exception {
         var running = process.start();
         try {
-            assertTrue(running.waitFor(25, TimeUnit.SECONDS));
+            if (!running.waitFor(25, TimeUnit.SECONDS)) {
+                running.destroyForcibly();
+                running.waitFor(2, TimeUnit.SECONDS);
+                assertTrue(false, "offline fixture exceeded its bounded workflow timeout: "
+                        + new String(running.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+            }
             assertEquals(0, running.exitValue(), new String(running.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
         } finally {
             if (running.isAlive()) running.destroyForcibly();

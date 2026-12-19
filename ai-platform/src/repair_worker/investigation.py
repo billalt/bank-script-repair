@@ -448,8 +448,13 @@ def evidence_overview(successful, turns=None):
             continue
         action = turn.get("choice") or turn.get("action") or {}
         tool = action.get("tool")
-        completed = receipt.get("status") == "OK" or (
-            tool == "REQUEST_EVIDENCE" and receipt.get("status") == "REQUESTED")
+        status = receipt.get("status")
+        if turn.get("batchReceipt"):
+            # Child outcomes are authoritative: a successful envelope does not
+            # mean each request in the batch succeeded.
+            requests.append({"evidence": turn["batchReceipt"], "resultIndex": turn.get("resultIndex"),
+                             "tool": tool, "arguments": action.get("arguments", {}), "status": status})
+        completed = status == "OK" or (tool == "REQUEST_EVIDENCE" and status == "REQUESTED")
         if not completed:
             continue
         if tool == "REQUEST_EVIDENCE":
@@ -459,6 +464,10 @@ def evidence_overview(successful, turns=None):
                              **{key: args[key] for key in ("kind", "question") if key in args},
                              **{key: data[key] for key in ("requestId",) if key in data}})
         if tool in {"SUBMIT_FINDINGS", "SUBMIT_PATCH", "EDIT_SOURCE"}:
+            continue
+        # Batch-level success is not a successful child request. Expanded child
+        # turns carry their actual status and are counted independently.
+        if tool == "REQUEST_REPAIR_EVIDENCE":
             continue
         key = _request_signature(action)
         if key in repeated:
@@ -475,7 +484,7 @@ def evidence_overview(successful, turns=None):
             "sourceFiles": list(files.values()), "sourceHits": source_hits[-20:],
             "trustedSelectorTokens": trusted_selector_tokens[-20:],
             "runSignals": runs[-3:], "comparisons": comparisons[-2:], "observations": observations[-2:],
-            "snapshots": snapshot_summary, "sourceExcerpts": source_excerpts[-10:], "evidenceRequests": requests[-2:],
+            "snapshots": snapshot_summary, "sourceExcerpts": source_excerpts[-10:], "evidenceRequests": requests[-6:],
             "repeatedSuccessfulRequests": duplicates[-10:]}
 
 
@@ -528,6 +537,20 @@ def _request_signature(action):
 def repeated_successful_request(action, turns):
     """Return the previous receipt ID for an identical successful evidence request."""
     if not isinstance(action, dict) or action.get("tool") in {"SUBMIT_FINDINGS", "SUBMIT_PATCH", "EDIT_SOURCE", "RECALL_EVIDENCE"}:
+        return None
+    if action.get("tool") == "REQUEST_REPAIR_EVIDENCE":
+        requested = action.get("arguments", {}).get("requests", [])
+        for turn in turns:
+            prior_action = turn.get("action") or {}
+            receipt = turn.get("receipt") or {}
+            if prior_action.get("tool") != "REQUEST_REPAIR_EVIDENCE" or receipt.get("status") != "OK":
+                continue
+            prior = prior_action.get("arguments", {}).get("requests", [])
+            results = (receipt.get("data") or {}).get("results", [])
+            for request, result in zip(prior, results):
+                if (result.get("status") == "OK"
+                        and _request_signature(request) in {_request_signature(item) for item in requested}):
+                    return receipt.get("id")
         return None
     signature = _request_signature(action)
     return next((turn["receipt"]["id"] for turn in turns if turn.get("receipt")
@@ -1065,7 +1088,11 @@ def build_graph(api, provider, *, repair=False, history=None):
                for n, cap in zip(usage, (INPUT_CAP, OUTPUT_CAP), strict=True)):
             outcome, diagnostic, usage = "INVALID_OUTPUT", "OUTPUT_USAGE_INVALID", (None, None)
         if outcome == "SUCCESS":
-            action, diagnostic = parse_decision(reply.text, decision_schema, java_repair.TOOLS if repair else None)
+            if repair:
+                action, diagnostic = java_repair.parse_decision(
+                    reply.text, allow_legacy_fixture=os.environ.get("AI_EXECUTION_MODE", "offline") == "offline")
+            else:
+                action, diagnostic = parse_decision(reply.text, decision_schema)
             if action is None:
                 outcome = "INVALID_OUTPUT"
             elif repeated_successful_request(action, turns):

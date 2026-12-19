@@ -129,6 +129,7 @@ class InvestigationEvidence {
                 case RECALL_EVIDENCE -> ok(id, Map.of("recalledEvidence",
                         action.args(EvidenceRecall.class).evidence().replaceFirst("^r-", "")));
                 case REQUEST_EVIDENCE -> receipt(id, "REQUESTED", Map.of("requestId", work.turn().ticket()), List.of());
+                case REQUEST_REPAIR_EVIDENCE -> throw RepairQueue.invalid();
                 case SUBMIT_FINDINGS -> ok(id, Map.of("accepted", true));
                 case EDIT_SOURCE, SUBMIT_PATCH -> throw RepairQueue.invalid();
             };
@@ -137,6 +138,28 @@ class InvestigationEvidence {
         } catch (IOException | IllegalArgumentException e) {
             return receipt(id, "UNVERIFIED_SOURCE", Map.of(), List.of());
         }
+    }
+
+    Receipt executeRepairBatch(InvestigationQueue.Work work) throws InterruptedException {
+        var request = work.turn().action().args(RepairEvidenceRequest.class);
+        var results = new ArrayList<Map<String, Object>>();
+        var ranges = new ArrayList<SourceRange>();
+        int index = 0;
+        for (var item : request.requests()) {
+            var turn = new Turn(work.turn().ticket(), work.turn().step(), new Action(item.tool(), item.arguments()), null);
+            var result = execute(new InvestigationQueue.Work(work.pin(), turn, true));
+            var value = new java.util.LinkedHashMap<String, Object>();
+            value.put("tool", item.tool().name());
+            value.put("arguments", item.arguments());
+            value.put("status", result.status());
+            value.put("data", result.data());
+            value.put("sourceRanges", result.sourceRanges());
+            value.put("result", ++index);
+            results.add(value);
+            ranges.addAll(result.sourceRanges());
+        }
+        return new Receipt("e" + work.turn().step(), "OK", FailureEvent.JSON.valueToTree(Map.of(
+                "question", request.question(), "results", results)), List.copyOf(ranges));
     }
 
     private Map<String, ?> incident(Pin pin) {

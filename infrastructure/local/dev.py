@@ -672,9 +672,8 @@ class Stack:
     def classification_environment(self):
         if self.classified_smoke:
             return {"FAILURE_RELEASE_CATALOG": str(self.state / "release-evidence" / "release.tsv")}
-        if not self.isolated:
-            return {"FAILURE_RELEASE_CATALOG": str(getattr(self, "manifests", self.state / "release-evidence") / "release.tsv")}
-        return {}
+        return {"FAILURE_RELEASE_CATALOG": str(getattr(
+            self, "manifests", self.state / "release-evidence") / "release.tsv")}
 
     def prepare_managed_release(self):
         if self.classified_smoke:
@@ -1209,7 +1208,10 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             })
         if not self.isolated:
             values["ngwi.runtime.evidence.failure-classification"] = "true"
-            values["ngwi.runtime.evidence.redis.warmup"] = "true"
+        # The sampler uses bounded Redis commands. Prime Lettuce's lazy connection
+        # during service startup for both managed and disposable stacks so the
+        # first eligible successful run does not lose its evidence reservation.
+        values["ngwi.runtime.evidence.redis.warmup"] = "true"
         path = self.state / "ngwi.properties"
         data = "".join(f"{key}={value}\n" for key, value in values.items()).encode()
         if not path.exists() or path.read_bytes() != data:
@@ -1227,7 +1229,13 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         self.dashboard_build()
         policy_inputs = self.prepare_normalization_policies()
         if self.isolated:
-            release_inputs = self.prepare_classified_smoke_release()
+            # Incident Manager always validates its pinned source/release
+            # configuration at startup, even when classified incidents are
+            # disabled for the smoke stack. Give ordinary isolated smoke runs
+            # their own verified synthetic release instead of pointing at a
+            # nonexistent release-evidence directory.
+            release_inputs = (self.prepare_classified_smoke_release() if self.classified_smoke
+                              else self.prepare_managed_release())
         else:
             # Preserve an attestation for a newly built candidate, then run the
             # platform against the artifact already authorized by the ledger.

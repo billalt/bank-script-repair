@@ -31,6 +31,47 @@ class InvestigationContractTest {
         assertFalse(retryableInvestigationAttempt(null, null, 0, true, false));
     }
 
+    @Test void codingRetriesAreExplicitTerminalLatestSettledSuccessorsOnly() {
+        assertTrue(retryableCodingAttempt("ABSTAINED", null, 8, true, false));
+        assertTrue(retryableCodingAttempt("EXPIRED", "RECOVERY_LIMIT", 5, true, false));
+        assertTrue(retryableCodingAttempt("BLOCKED", "CONTEXT_LIMIT", 7, true, false));
+        assertTrue(retryableCodingAttempt("BLOCKED", "WORKER_LIMIT", 7, true, false));
+        assertFalse(retryableCodingAttempt("BLOCKED", "WORKER_LIMIT", 10, true, false));
+        assertTrue(retryableCodingAttempt("BLOCKED", "PROVIDER_FAILED", 2, true, true));
+        assertFalse(retryableCodingAttempt("BLOCKED", "PROVIDER_FAILED", 2, true, false));
+        assertFalse(retryableCodingAttempt("BLOCKED", "CANDIDATE_UNAVAILABLE", 2, true, true));
+        assertFalse(retryableCodingAttempt("ABSTAINED", null, 8, false, false));
+        assertFalse(retryableCodingAttempt("RUNNING", null, 1, true, false));
+    }
+
+    @Test void repairBatchDeduplicationBlocksOnlyRequestsWithSuccessfulChildReceipts() throws Exception {
+        var firstRead = FailureEvent.JSON.readTree("""
+                {"file":"f0","first":1,"last":2}
+                """);
+        var requested = new RepairReadRequest(Tool.READ_SOURCE, firstRead);
+        var action = new Action(Tool.REQUEST_REPAIR_EVIDENCE, FailureEvent.JSON.readTree("""
+                {"question":"inspect the pinned source","requests":[
+                  {"tool":"READ_SOURCE","arguments":{"file":"f0","first":1,"last":2}}]}
+                """));
+        var missing = new Turn(UUID.randomUUID(), 1, action, new Receipt("e1", "OK",
+                FailureEvent.JSON.readTree("""
+                        {"results":[{"tool":"READ_SOURCE","status":"MISSING","data":{}}]}
+                        """), List.of()));
+        assertFalse(repeatedSuccessfulRepairRequest(requested, List.of(missing)),
+                "A failed child read may be retried with the same bounded request");
+
+        var successful = new Turn(UUID.randomUUID(), 1, action, new Receipt("e1", "OK",
+                FailureEvent.JSON.readTree("""
+                        {"results":[{"tool":"READ_SOURCE","status":"OK","data":{}}]}
+                        """), List.of()));
+        assertTrue(repeatedSuccessfulRepairRequest(requested, List.of(successful)));
+        var otherRange = new RepairReadRequest(Tool.READ_SOURCE, FailureEvent.JSON.readTree("""
+                {"file":"f0","first":3,"last":4}
+                """));
+        assertFalse(repeatedSuccessfulRepairRequest(otherRange, List.of(successful)),
+                "A distinct pinned source range remains requestable");
+    }
+
     @Test void stopReasonsRemainSpecificAndTypedForDurableJobHistory() throws Exception {
         assertEquals(List.of("CONTEXT_LIMIT", "TURN_LIMIT", "CORRECTION_EXHAUSTED", "BUDGET_LIMIT",
                         "RATE_LIMIT", "CONCURRENCY_LIMIT", "PROVIDER_SCHEMA_INVALID"),
@@ -156,6 +197,26 @@ class InvestigationContractTest {
                         List.of(new SourceCitation("c2", "f31", 8, 10)))), List.of(), findings.plan());
         assertEquals(Diagnostic.FINDINGS_REFERENCE_INVALID,
                 assertThrows(DecisionRejected.class, () -> validateFindings(wrongRange, List.of(), packet)).diagnostic);
+    }
+
+    @Test void codingEvidenceBatchesRemainReadOnlyAndBounded() {
+        assertDoesNotThrow(() -> action(Tool.REQUEST_REPAIR_EVIDENCE, """
+                {"question":"verify implementation and affected test","requests":[
+                  {"tool":"READ_SOURCE","arguments":{"file":"f0","first":12,"last":18}},
+                  {"tool":"SEARCH_SOURCE","arguments":{"text":"submitAction","offset":0}},
+                  {"tool":"SNAPSHOT","arguments":{"id":"anchor","offset":0}}]}
+                """).validate());
+        for (var value : List.of("""
+                {"question":"write","requests":[{"tool":"EDIT_SOURCE","arguments":{}}]}
+                """, """
+                {"question":"too many","requests":[
+                  {"tool":"COMPARE","arguments":{}},{"tool":"COMPARE","arguments":{"x":1}},
+                  {"tool":"COMPARE","arguments":{"y":2}},{"tool":"COMPARE","arguments":{"z":3}}]}
+                """, """
+                {"question":"range too large","requests":[
+                  {"tool":"READ_SOURCE","arguments":{"file":"f0","first":1,"last":22}}]}
+                """))
+            assertThrows(ResponseStatusException.class, () -> action(Tool.REQUEST_REPAIR_EVIDENCE, value).validate());
     }
 
     @Test void findingsNeedSuccessfulEvidenceAndActuallyReadSourceRanges() {

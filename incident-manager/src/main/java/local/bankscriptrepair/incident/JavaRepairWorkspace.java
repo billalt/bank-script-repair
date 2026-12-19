@@ -22,7 +22,11 @@ final class JavaRepairWorkspace {
 
     record Edit(String file, int first, int last, String evidence, List<String> lines) {}
     enum Disposition { PATCH, ABSTAIN }
-    record Submission(Disposition disposition, String summary, List<String> evidence) {}
+    record Submission(Disposition disposition, String summary, List<String> evidence, List<Edit> edits) {
+        Submission(Disposition disposition, String summary, List<String> evidence) {
+            this(disposition, summary, evidence, List.of());
+        }
+    }
     record FileChange(String path, String originalSha256, String candidateSha256) {}
     record Candidate(int version, UUID job, UUID investigation, UUID incident, long epoch, ReleaseEvidence.Source source,
                      String summary, List<String> evidence, List<FileChange> files, String diffSha256, String diff) {}
@@ -43,8 +47,7 @@ final class JavaRepairWorkspace {
                     .findFirst().orElseThrow(() -> new DecisionRejected(Diagnostic.TOOL_DECISION_INVALID));
             if (!editable(entry)) throw new DecisionRejected(Diagnostic.TOOL_DECISION_INVALID);
             var turn = resolve(edit.evidence(), parent, history);
-            if (turn == null || turn.action().tool() != Tool.READ_SOURCE || turn.receipt().sourceRanges().stream()
-                    .noneMatch(span -> span.file().equals(edit.file()) && span.first() <= edit.first() && span.last() >= edit.last()))
+        if (turn == null || !sourceRead(turn, edit.file(), edit.first(), edit.last()))
                 throw new DecisionRejected(Diagnostic.REPAIR_EDIT_INVALID);
             var original = evidence.sourceText(entry);
             if (original.indexOf('\r') >= 0 || original.indexOf('\0') >= 0)
@@ -86,6 +89,10 @@ final class JavaRepairWorkspace {
 
         try {
             var staged = edits(history);
+            if (submission.edits() != null) for (var edit : submission.edits()) {
+                validateEdit(edit, parent, history, pin, evidence);
+                add(staged, edit);
+            }
             List<Change> files = new ArrayList<>();
             var references = new java.util.LinkedHashSet<>(submission.evidence());
             boolean mainChanged = false;
@@ -137,6 +144,18 @@ final class JavaRepairWorkspace {
                     case EDIT_SOURCE, SUBMIT_PATCH, SUBMIT_FINDINGS, REQUEST_EVIDENCE -> false;
                     default -> true;
                 }).findFirst().orElse(null);
+    }
+
+    private static boolean sourceRead(Turn turn, String file, int first, int last) {
+        if (turn.action().tool() == Tool.READ_SOURCE || turn.action().tool() == Tool.READ_SDK)
+            return turn.receipt().sourceRanges().stream().anyMatch(span -> span.file().equals(file)
+                    && span.first() <= first && span.last() >= last);
+        if (turn.action().tool() != Tool.REQUEST_REPAIR_EVIDENCE) return false;
+        return turn.receipt().data().path("results").valueStream().anyMatch(result ->
+                ("READ_SOURCE".equals(result.path("tool").asText()) || "READ_SDK".equals(result.path("tool").asText()))
+                        && "OK".equals(result.path("status").asText())
+                        && result.path("sourceRanges").valueStream().anyMatch(span -> span.path("file").asText().equals(file)
+                        && span.path("first").asInt() <= first && span.path("last").asInt() >= last));
     }
 
     private static Map<String, TreeMap<Integer, Edit>> edits(List<Turn> history) {

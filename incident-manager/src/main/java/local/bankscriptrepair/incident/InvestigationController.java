@@ -78,6 +78,13 @@ class InvestigationController {
         return noStore(queue.retry(job, retry.requestId(), Boolean.TRUE.equals(retry.providerReady())));
     }
 
+    @PostMapping("/java-repair/retry/{job}")
+    ResponseEntity<InvestigationQueue.Admission> retryRepair(@PathVariable("job") UUID job, HttpServletRequest request) {
+        authorize(request, operator);
+        var retry = body(request, Retry.class);
+        return noStore(queue.retryRepair(job, retry.requestId(), Boolean.TRUE.equals(retry.providerReady())));
+    }
+
     @GetMapping("/{id}/status")
     ResponseEntity<InvestigationQueue.Status> status(@PathVariable("id") UUID id, HttpServletRequest request) {
         authorize(request, operator);
@@ -165,7 +172,9 @@ class InvestigationController {
             if (work.turn().receipt() != null) return noStore(work.turn().receipt());
             var action = work.turn().action();
             var receipt = action.tool() == Tool.EDIT_SOURCE || action.tool() == Tool.SUBMIT_PATCH
-                    ? JavaRepairWorkspace.receipt("e" + work.turn().step(), action) : evidence.execute(work);
+                    ? JavaRepairWorkspace.receipt("e" + work.turn().step(), action)
+                    : action.tool() == Tool.REQUEST_REPAIR_EVIDENCE ? evidence.executeRepairBatch(work)
+                    : evidence.execute(work);
             return noStore(queue.complete(id, lease, work.turn().ticket(), receipt));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();

@@ -13,6 +13,7 @@ from demo_models import (AFFECTED_TEST_LOOKUP, RELATED_LAYOUT_TEST_LOOKUP, Inves
 from repair_worker.provider import Reply
 from repair_worker.investigation import EvidenceDecision, InvestigationDecision, evidence_overview, parse_decision
 from repair_worker.java_repair import RepairDecision
+from repair_worker.java_repair import parse_decision as parse_coding_decision
 
 LOGIN_BLOCK = [
     '            Locator form = reader.read(page.locator(V1Selectors.LOGIN_FORM), V1Selectors.LOGIN_FORM, Function.identity());',
@@ -164,7 +165,7 @@ class DemoTest(unittest.TestCase):
         def decision():
             reply = asyncio.run(RepairFixture().complete("fake", "", json.dumps(context), RepairDecision, 1400))
             self.assertEqual("SUCCESS", reply.outcome, reply.diagnostic)
-            value, error = parse_decision(reply.text, RepairDecision, allowed)
+            value, error = parse_coding_decision(reply.text, allow_legacy_fixture=True)
             self.assertIsNone(error, reply.text)
             return value
 
@@ -288,7 +289,7 @@ class DemoTest(unittest.TestCase):
                 {"evidence": "r-e1", **item} for item in form_only]}}
         allowed = {"SNAPSHOT", "EDIT_SOURCE", "SEARCH_SOURCE", "READ_SOURCE", "RECALL_EVIDENCE", "SUBMIT_PATCH"}
         reply = asyncio.run(RepairFixture().complete("fake", "", json.dumps(context), RepairDecision, 1400))
-        decision, error = parse_decision(reply.text, RepairDecision, allowed)
+        decision, error = parse_coding_decision(reply.text, allow_legacy_fixture=True)
         self.assertIsNone(error)
         self.assertEqual("EDIT_SOURCE", decision["tool"])
         changed = "\n".join(decision["arguments"]["lines"])
@@ -314,7 +315,7 @@ class DemoTest(unittest.TestCase):
         def decide():
             reply = asyncio.run(RepairFixture().complete("fake", "", json.dumps(context), RepairDecision, 1400))
             self.assertEqual("SUCCESS", reply.outcome, reply.diagnostic)
-            value, error = parse_decision(reply.text, RepairDecision, allowed)
+            value, error = parse_coding_decision(reply.text, allow_legacy_fixture=True)
             self.assertIsNone(error, reply.text)
             return value
 

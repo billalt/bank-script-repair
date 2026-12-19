@@ -57,7 +57,8 @@ class JavaRepairPolicyTest(unittest.TestCase):
         self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
         edit = '{"action":{"tool":"EDIT_SOURCE","arguments":{"file":"f0","first":12,"last":13,' \
                '"evidence":"c2","lines":["String selector = LOGIN_FORM;","page.locator(selector);"]}}}'
-        parsed, diagnostic = parse_decision(edit, RepairDecision, TOOLS)
+        from repair_worker.java_repair import parse_decision as parse_coding
+        parsed, diagnostic = parse_coding(edit, allow_legacy_fixture=True)
         self.assertIsNone(diagnostic)
         self.assertEqual("c2", parsed["arguments"]["evidence"])
 
@@ -442,12 +443,82 @@ class JavaRepairPolicyTest(unittest.TestCase):
         self.assertTrue(review["testFiles"][0]["edited"])
 
     def test_only_accepts_typed_repairs_to_source_handles(self):
+        from repair_worker.java_repair import parse_decision as parse_coding
         def parse(tool, **arguments):
-            return parse_decision(json.dumps({"action": {"tool": tool, "arguments": arguments}}), RepairDecision, TOOLS)
+            if tool == "PATCH":
+                body = {"result": {"decision": "PATCH", "summary": "repair", "evidence": ["c1"],
+                                    "edits": [arguments]}}
+            else:
+                body = {"result": {"decision": "NEEDS_MORE_EVIDENCE", "question": "inspect source",
+                                    "requests": [{"tool": "READ_SOURCE", "arguments": arguments}]}}
+            return parse_coding(json.dumps(body))
 
-        self.assertEqual((None, "TOOL_DECISION_INVALID"), parse("SHELL", command="fixture"))
-        self.assertEqual((None, "TOOL_DECISION_INVALID"), parse("SUBMIT_FINDINGS", disposition="FINDINGS"))
+        self.assertEqual((None, "OUTPUT_SCHEMA_INVALID"), parse("SHELL", command="fixture"))
+        self.assertEqual((None, "OUTPUT_SCHEMA_INVALID"), parse("SUBMIT_FINDINGS", disposition="FINDINGS"))
         edit = {"first": 4, "last": 4, "evidence": "e2", "lines": ["        if (next == null) return result;",
                                                                  "        result.addAll(next);"]}
-        self.assertEqual((None, "OUTPUT_SCHEMA_INVALID"), parse("EDIT_SOURCE", file="../Bank.java", **edit))
-        self.assertEqual("EDIT_SOURCE", parse("EDIT_SOURCE", file="f2", **edit)[0]["tool"])
+        self.assertEqual((None, "OUTPUT_SCHEMA_INVALID"), parse("READ_SOURCE", file="../Bank.java", **edit))
+        invalid_patch = {"file": "../Bank.java", **edit}
+        self.assertEqual((None, "OUTPUT_SCHEMA_INVALID"), parse("PATCH", **invalid_patch))
+        valid_patch = {"file": "f2", **edit}
+        self.assertEqual("SUBMIT_PATCH", parse("PATCH", **valid_patch)[0]["tool"])
+
+    def test_phase_specific_patch_contract_and_bounded_evidence_batches(self):
+        from repair_worker.java_repair import parse_decision as parse_coding
+        patch = {"result": {"decision": "PATCH", "summary": "Fix verified locator", "evidence": ["c2"],
+                            "edits": [{"file": "f0", "first": 12, "last": 12, "evidence": "c3",
+                                       "lines": ["page.locator(selector);"]}]}}
+        action, diagnostic = parse_coding(json.dumps(patch))
+        self.assertIsNone(diagnostic)
+        self.assertEqual("SUBMIT_PATCH", action["tool"])
+        self.assertEqual("c3", action["arguments"]["edits"][0]["evidence"])
+        request = {"result": {"decision": "NEEDS_MORE_EVIDENCE", "question": "verify caller and test",
+                               "requests": [
+                                   {"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 12, "last": 15}},
+                                   {"tool": "SEARCH_SOURCE", "arguments": {"text": "submitAction", "offset": 0}},
+                               ]}}
+        batch, diagnostic = parse_coding(json.dumps(request))
+        self.assertIsNone(diagnostic)
+        self.assertEqual("REQUEST_REPAIR_EVIDENCE", batch["tool"])
+        self.assertEqual(2, len(batch["arguments"]["requests"]))
+        request["result"]["requests"].append(request["result"]["requests"][0])
+        self.assertEqual("REPAIR_DUPLICATE_REQUEST", parse_coding(json.dumps(request))[1])
+        self.assertEqual("OUTPUT_SCHEMA_INVALID", parse_coding('{"action":{"tool":"EDIT_SOURCE"}}')[1])
+
+    def test_batched_source_receipt_is_visible_with_exact_citation_range(self):
+        from repair_worker.java_repair import _expand_evidence_batches
+        receipt = {"id": "e2", "status": "OK", "data": {"results": [{
+            "tool": "READ_SOURCE", "status": "OK", "arguments": {"file": "f0", "first": 12, "last": 13},
+            "data": {"file": {"id": "f0", "path": "bank/src/main/java/Login.java", "digest": "a" * 64,
+                               "sdk": False, "editable": True}, "range": {"file": "f0", "first": 12, "last": 13},
+                     "lines": ["String selector = LOGIN_FORM;", "page.locator(selector);"]},
+            "sourceRanges": [{"file": "f0", "first": 12, "last": 13}]}]}}
+        turns = [{"step": 2, "choice": {"tool": "REQUEST_REPAIR_EVIDENCE", "arguments": {"question": "inspect"}},
+                  "receipt": receipt}]
+        expanded = _expand_evidence_batches(turns)
+        self.assertEqual("READ_SOURCE", expanded[0]["choice"]["tool"])
+        self.assertEqual("String selector = LOGIN_FORM;", expanded[0]["receipt"]["data"]["lines"][0])
+        self.assertEqual({"file": "f0", "first": 12, "last": 13}, expanded[0]["receipt"]["sourceRanges"][0])
+
+    def test_failed_batch_children_remain_visible_without_becoming_successful_duplicates(self):
+        from repair_worker.java_repair import _expand_evidence_batches
+        from repair_worker.investigation import evidence_overview
+        receipt = {"id": "e2", "status": "OK", "data": {"results": [{
+            "tool": "READ_SOURCE", "status": "MISSING", "arguments": {"file": "f31", "first": 1, "last": 1},
+            "data": {}, "sourceRanges": []}]}}
+        batch = {"step": 2, "action": {"tool": "REQUEST_REPAIR_EVIDENCE", "arguments": {"question": "inspect"}},
+                 "receipt": receipt}
+        expanded = _expand_evidence_batches([batch])
+        overview = evidence_overview([], turns=expanded)
+        self.assertEqual([{"evidence": "e2", "resultIndex": 1, "tool": "READ_SOURCE",
+                           "arguments": {"file": "f31", "first": 1, "last": 1}, "status": "MISSING"}],
+                         overview["evidenceRequests"])
+        self.assertEqual([], overview["repeatedSuccessfulRequests"])
+        repair = {"findings": {"disposition": "FINDINGS"}, "evidence": [], "sourceFiles": [],
+                  "collectedEvidence": {"status": "COMPLETE", "sourceRevision": "rev",
+                                        "manifestSha256": "a" * 64, "digest": "b" * 64, "items": []}}
+        content, report = build_prompt(repair, [batch], 1, None)
+        envelope = json.loads(content)
+        request_status = envelope["evidenceOverview"]["evidenceRequests"]
+        self.assertEqual("MISSING", request_status[0]["status"])
+        self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)

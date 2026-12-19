@@ -49,6 +49,9 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(gateway.route("POST","/api/investigations/123e4567-e89b-12d3-a456-426614174000/retry"),
                          (gateway.INCIDENT,"/internal/v1/investigation/retry/123e4567-e89b-12d3-a456-426614174000",
                           gateway.OPERATOR,"operator"))
+        self.assertEqual(gateway.route("POST","/api/investigations/coding/123e4567-e89b-12d3-a456-426614174000/retry"),
+                         (gateway.INCIDENT,"/internal/v1/investigation/java-repair/retry/123e4567-e89b-12d3-a456-426614174000",
+                          gateway.OPERATOR,"operator"))
         for action in ("revalidate","decision","revision","publication/retry"):
             target=gateway.route("POST",f"/api/review/123e4567-e89b-12d3-a456-426614174000/{action}")
             self.assertEqual(target,(gateway.INCIDENT,f"/internal/v1/review/123e4567-e89b-12d3-a456-426614174000/{action}",
@@ -109,6 +112,15 @@ class GatewayTest(unittest.TestCase):
                              "Content-Type":"application/json"})
         with self.assertRaises(HTTPError) as denied: reviewer.open(req,timeout=2)
         self.assertEqual(denied.exception.code,401)
+
+    def test_coding_retry_is_operator_only_and_uses_the_existing_worker_boundary(self):
+        _,body,_=self.request("/api/login","POST",{"username":"operator","password":"op-secret-test"})
+        csrf=json.loads(body)["csrf"]
+        path="/api/investigations/coding/123e4567-e89b-12d3-a456-426614174000/retry"
+        headers={"Origin":self.base,"Sec-Fetch-Site":"same-origin","X-CSRF-Token":csrf,"Content-Type":"application/json"}
+        self.assertEqual(self.request(path,"POST",{"requestId":"223e4567-e89b-12d3-a456-426614174000"},headers)[0],503)
+        self.assertEqual(self.backend_calls[-1][1],"/internal/v1/investigation/java-repair/retry/123e4567-e89b-12d3-a456-426614174000")
+        self.assertEqual(self.backend_calls[-1][2],"operator-backend-secret")
     def test_wrong_origin_and_unknown_api_are_rejected(self):
         self.assertEqual(self.request("/api/health")[0],401)
         self.request("/api/login","POST",{"username":"operator","password":"op-secret-test"})

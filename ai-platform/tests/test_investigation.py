@@ -657,6 +657,21 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
                   "receipt": {"id": "e9", "status": "OK"}}
         self.assertIsNone(repeated_successful_request(recall["action"], [recall]))
 
+    def test_batched_repair_duplicate_check_uses_child_receipt_status(self):
+        child = {"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 65535, "last": 65535}}
+        action = {"tool": "REQUEST_REPAIR_EVIDENCE", "arguments": {"question": "inspect", "requests": [child]}}
+        missing = {"action": action, "receipt": {"id": "e1", "status": "OK", "data": {
+            "results": [{"tool": "READ_SOURCE", "status": "OUT_OF_RANGE", "arguments": child["arguments"]}]}}}
+        self.assertIsNone(repeated_successful_request(action, [missing]),
+                          "A successful batch envelope must not hide an unsuccessful child")
+        successful = {"action": action, "receipt": {"id": "e2", "status": "OK", "data": {
+            "results": [{"tool": "READ_SOURCE", "status": "OK", "arguments": child["arguments"]}]}}}
+        self.assertEqual("e2", repeated_successful_request(action, [successful]))
+        different = {"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 10, "last": 10}}
+        requested_other = {"tool": "REQUEST_REPAIR_EVIDENCE", "arguments": {
+            "question": "inspect", "requests": [different]}}
+        self.assertIsNone(repeated_successful_request(requested_other, [successful]))
+
     def test_many_source_receipts_are_compacted_without_losing_provenance_or_visible_ranges(self):
         turns = []
         for index in range(8):
