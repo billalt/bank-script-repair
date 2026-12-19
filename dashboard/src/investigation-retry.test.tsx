@@ -121,3 +121,24 @@ it('shows sanitized provider diagnostics and requires explicit readiness before 
  expect(retry).toBeDisabled();
  fixture.finish?.();
 });
+
+it.each(['TOOL_DECISION_INVALID','REPAIR_AUTHORIZATION_DENIED'])(
+ 'uses the terminal diagnostic to gate an invalid-output coding retry (%s)',async(diagnostic)=>{
+ fixture.coding=true;fixture.state='BLOCKED';fixture.reason='INVALID_OUTPUT';
+ fixture.turns=[{job:expired,step:1,settledAt:'2026-12-19T18:55:14Z',outcome:'INVALID_OUTPUT',diagnostic}];
+ window.history.replaceState(null,'',`/#/incidents/${incident}`);
+ render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:0}}})}><App/></QueryClientProvider>);
+ fireEvent.click(await screen.findByRole('tab',{name:'Investigation'}));
+ await screen.findByText(`Decision diagnostic: ${diagnostic}`);
+ expect(screen.queryByRole('button',{name:'Retry coding agent'})).toBeNull();
+ if(diagnostic==='REPAIR_AUTHORIZATION_DENIED'){
+  expect(screen.queryByRole('button',{name:'Confirm coding worker readiness'})).toBeNull();
+  return;
+ }
+ fireEvent.click(screen.getByRole('button',{name:'Confirm coding worker readiness'}));
+ fireEvent.click(screen.getByRole('button',{name:'Retry coding agent'}));
+ await waitFor(()=>expect(fixture.calls).toHaveLength(1));
+ expect(fixture.calls[0].path).toBe(`/api/investigations/coding/${expired}/retry`);
+ expect(fixture.calls[0].body.providerReady).toBe(true);
+ fixture.finish?.();
+});

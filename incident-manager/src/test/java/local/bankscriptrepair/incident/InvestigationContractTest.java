@@ -32,16 +32,20 @@ class InvestigationContractTest {
     }
 
     @Test void codingRetriesAreExplicitTerminalLatestSettledSuccessorsOnly() {
-        assertTrue(retryableCodingAttempt("ABSTAINED", null, 8, true, false));
-        assertTrue(retryableCodingAttempt("EXPIRED", "RECOVERY_LIMIT", 5, true, false));
-        assertTrue(retryableCodingAttempt("BLOCKED", "CONTEXT_LIMIT", 7, true, false));
-        assertTrue(retryableCodingAttempt("BLOCKED", "WORKER_LIMIT", 7, true, false));
-        assertFalse(retryableCodingAttempt("BLOCKED", "WORKER_LIMIT", 10, true, false));
-        assertTrue(retryableCodingAttempt("BLOCKED", "PROVIDER_FAILED", 2, true, true));
-        assertFalse(retryableCodingAttempt("BLOCKED", "PROVIDER_FAILED", 2, true, false));
-        assertFalse(retryableCodingAttempt("BLOCKED", "CANDIDATE_UNAVAILABLE", 2, true, true));
-        assertFalse(retryableCodingAttempt("ABSTAINED", null, 8, false, false));
-        assertFalse(retryableCodingAttempt("RUNNING", null, 1, true, false));
+        assertTrue(retryableCodingAttempt("ABSTAINED", null, 8, true, false, false));
+        assertTrue(retryableCodingAttempt("EXPIRED", "RECOVERY_LIMIT", 5, true, false, false));
+        assertTrue(retryableCodingAttempt("BLOCKED", "CONTEXT_LIMIT", 7, true, false, false));
+        assertTrue(retryableCodingAttempt("BLOCKED", "WORKER_LIMIT", 7, true, false, false));
+        assertFalse(retryableCodingAttempt("BLOCKED", "WORKER_LIMIT", 10, true, false, false));
+        assertTrue(retryableCodingAttempt("BLOCKED", "PROVIDER_FAILED", 2, true, true, false));
+        assertFalse(retryableCodingAttempt("BLOCKED", "PROVIDER_FAILED", 2, true, false, false));
+        assertFalse(retryableCodingAttempt("BLOCKED", "CANDIDATE_UNAVAILABLE", 2, true, true, false));
+        assertFalse(retryableCodingAttempt("ABSTAINED", null, 8, false, false, false));
+        assertFalse(retryableCodingAttempt("RUNNING", null, 1, true, false, false));
+        assertTrue(retryableCodingAttempt("BLOCKED", "INVALID_OUTPUT", 1, true, true, true));
+        assertFalse(retryableCodingAttempt("BLOCKED", "INVALID_OUTPUT", 1, true, false, true));
+        assertFalse(retryableCodingAttempt("BLOCKED", "INVALID_OUTPUT", 1, false, true, true));
+        assertFalse(retryableCodingAttempt("BLOCKED", "INVALID_OUTPUT", 1, true, true, false));
     }
 
     @Test void repairBatchDeduplicationBlocksOnlyRequestsWithSuccessfulChildReceipts() throws Exception {

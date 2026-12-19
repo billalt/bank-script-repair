@@ -172,7 +172,13 @@ class InvestigationQueue {
                 .param("id", priorId).query(Integer.class).single();
         boolean settled = jdbc.sql("SELECT count(*) FILTER (WHERE settled_at IS NULL)=0 FROM investigation_turn WHERE job_id=:id")
                 .param("id", priorId).query(Boolean.class).single();
-        if (!retryableCodingAttempt(prior.state(), prior.reason(), turns, settled, providerReady))
+        // Old coding workers used one terminal code for range errors and authorization failures.
+        // Require explicit readiness for that legacy code. Every successor gets fresh authorization checks.
+        boolean legacyRepairDiagnostic = "INVALID_OUTPUT".equals(prior.reason()) && jdbc.sql("""
+                SELECT COALESCE((SELECT diagnostic='TOOL_DECISION_INVALID' AND outcome='INVALID_OUTPUT'
+                    FROM investigation_turn WHERE job_id=:id ORDER BY step DESC LIMIT 1), false)
+                """).param("id", priorId).query(Boolean.class).single();
+        if (!retryableCodingAttempt(prior.state(), prior.reason(), turns, settled, providerReady, legacyRepairDiagnostic))
             throw RepairQueue.conflict();
         var repeated = jdbc.sql("SELECT retry_of,job_id FROM investigation_job WHERE retry_request_id=:request")
                 .param("request", requestId).query((row,n) -> new UUID[]{row.getObject(1, UUID.class), row.getObject(2, UUID.class)}).optional();
@@ -367,13 +373,16 @@ class InvestigationQueue {
 
     private void validateAction(Job job, int step, Action action) {
         try {
+            if (action.tool() != null) {
+                boolean allowed = switch (action.tool()) {
+                    case EDIT_SOURCE, SUBMIT_PATCH, REQUEST_REPAIR_EVIDENCE -> job.parent() != null;
+                    case SUBMIT_FINDINGS, REQUEST_EVIDENCE -> job.parent() == null;
+                    default -> true;
+                };
+                if (!allowed) throw new DecisionRejected(job.parent() == null
+                        ? Diagnostic.TOOL_DECISION_INVALID : Diagnostic.REPAIR_AUTHORIZATION_DENIED);
+            }
             action.validate();
-            boolean allowed = switch (action.tool()) {
-                case EDIT_SOURCE, SUBMIT_PATCH, REQUEST_REPAIR_EVIDENCE -> job.parent() != null;
-                case SUBMIT_FINDINGS, REQUEST_EVIDENCE -> job.parent() == null;
-                default -> true;
-            };
-            if (!allowed) throw new DecisionRejected(Diagnostic.TOOL_DECISION_INVALID);
             if (action.tool() == Tool.EDIT_SOURCE)
                 JavaRepairWorkspace.validateEdit(action.args(JavaRepairWorkspace.Edit.class), parentEvidence(job),
                         history(job.id()), job.pin(), evidence);
@@ -391,7 +400,8 @@ class InvestigationQueue {
                                 job.parent() == null ? java.util.stream.Stream.empty() : parentHistory(job).stream())
                         .anyMatch(turn -> turn.receipt() != null && "OK".equals(turn.receipt().status())
                                 && requested.equals(turn.receipt().id()));
-                if (!authorized) throw new DecisionRejected(Diagnostic.TOOL_DECISION_INVALID);
+                if (!authorized) throw new DecisionRejected(job.parent() == null
+                        ? Diagnostic.TOOL_DECISION_INVALID : Diagnostic.REPAIR_AUTHORIZATION_DENIED);
             }
             if (action.tool() == Tool.SUBMIT_PATCH)
                 candidate(job, action.args(JavaRepairWorkspace.Submission.class), history(job.id()));
@@ -406,8 +416,18 @@ class InvestigationQueue {
                 require(history(job.id()).stream().filter(t -> t.action().tool() == Tool.REQUEST_EVIDENCE).count() < 2);
         } catch (ResponseStatusException error) {
             if (error.getStatusCode().value() != 400) throw error;
-            throw new DecisionRejected(action.tool() == Tool.SUBMIT_FINDINGS
-                    ? Diagnostic.FINDINGS_INVALID : Diagnostic.TOOL_DECISION_INVALID);
+            var diagnostic = Diagnostic.TOOL_DECISION_INVALID;
+            if (action.tool() == Tool.SUBMIT_FINDINGS) diagnostic = Diagnostic.FINDINGS_INVALID;
+            if (job.parent() != null) {
+                diagnostic = action.tool() == null ? Diagnostic.OUTPUT_SCHEMA_INVALID : switch (action.tool()) {
+                    case REQUEST_REPAIR_EVIDENCE, READ_SOURCE, READ_SDK, SEARCH_SOURCE, RESOLVE_SOURCE, SNAPSHOT, COMPARE
+                        -> Diagnostic.REPAIR_EVIDENCE_ARGUMENT_INVALID;
+                    case EDIT_SOURCE -> Diagnostic.REPAIR_EDIT_INVALID;
+                    case SUBMIT_PATCH -> Diagnostic.REPAIR_SUBMISSION_INVALID;
+                    default -> Diagnostic.REPAIR_AUTHORIZATION_DENIED;
+                };
+            }
+            throw new DecisionRejected(diagnostic);
         }
     }
 

@@ -39,13 +39,14 @@ final class InvestigationContract {
     }
 
     static boolean retryableCodingAttempt(String state, String reason, int turns, boolean settled,
-                                          boolean providerReady) {
+                                          boolean providerReady, boolean legacyRepairDiagnostic) {
         if (!settled || turns > MAX_TURNS) return false;
         if ("ABSTAINED".equals(state) || "EXPIRED".equals(state)) return true;
         if (!"BLOCKED".equals(state)) return false;
         return switch (reason == null ? "" : reason) {
             case "CONTEXT_LIMIT", "TURN_LIMIT", "CORRECTION_EXHAUSTED" -> true;
             case "WORKER_LIMIT" -> turns < MAX_TURNS;
+            case "INVALID_OUTPUT" -> turns > 0 && providerReady && legacyRepairDiagnostic;
             case "PROVIDER_FAILED" -> turns > 0 && providerReady;
             default -> false;
         };
@@ -86,13 +87,13 @@ final class InvestigationContract {
         FINDINGS_TEXT_INVALID, FINDINGS_TEXT_UNSAFE, DECISION_REJECTED,
         INVESTIGATION_RUNTIME_PENDING, INVESTIGATION_CAPTURE_PENDING, INVESTIGATION_SOURCE_PENDING,
         INVESTIGATION_DUPLICATE_REQUEST, REPAIR_DUPLICATE_REQUEST,
-        REPAIR_EDIT_INVALID, REPAIR_SUBMISSION_INVALID;
+        REPAIR_EDIT_INVALID, REPAIR_SUBMISSION_INVALID, REPAIR_EVIDENCE_ARGUMENT_INVALID, REPAIR_AUTHORIZATION_DENIED;
 
         boolean correctable() {
             return switch (this) {
                 case OUTPUT_JSON_INVALID, OUTPUT_SCHEMA_INVALID, OUTPUT_SIZE_LIMIT,
                         OUTPUT_NO_FINAL, OUTPUT_AMBIGUOUS_FINAL, OUTPUT_TOKEN_LIMIT,
-                        REPAIR_EDIT_INVALID, REPAIR_SUBMISSION_INVALID,
+                        REPAIR_EDIT_INVALID, REPAIR_SUBMISSION_INVALID, REPAIR_EVIDENCE_ARGUMENT_INVALID,
                         FINDINGS_INVALID, FINDINGS_DISPOSITION_INVALID, FINDINGS_REFERENCE_INVALID,
                         FINDINGS_RUNTIME_REQUIRED, FINDINGS_TEXT_INVALID, INVESTIGATION_RUNTIME_PENDING,
                         INVESTIGATION_CAPTURE_PENDING, INVESTIGATION_SOURCE_PENDING,
@@ -182,8 +183,10 @@ final class InvestigationContract {
     record EvidenceRecall(String evidence) {}
     record RepairReadRequest(Tool tool, JsonNode arguments) {
         void validate() {
-            require(tool == Tool.READ_SOURCE || tool == Tool.READ_SDK || tool == Tool.SEARCH_SOURCE
-                    || tool == Tool.RESOLVE_SOURCE || tool == Tool.SNAPSHOT || tool == Tool.COMPARE);
+            require(tool != null);
+            if (tool != Tool.READ_SOURCE && tool != Tool.READ_SDK && tool != Tool.SEARCH_SOURCE
+                    && tool != Tool.RESOLVE_SOURCE && tool != Tool.SNAPSHOT && tool != Tool.COMPARE)
+                throw new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED);
             new Action(tool, arguments).validate();
         }
     }

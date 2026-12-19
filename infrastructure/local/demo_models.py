@@ -962,11 +962,13 @@ class CompactRepairFixture:
             if supplemental is None and 240 in visible_lines and supplemental_evidence:
                 supplemental = {"visible": True}
             if supplemental is None:
+                # Exercise the durable correction before supplying the bounded related-test request.
+                malformed_range = context.get("remainingModelTurns") == 10
                 return self._reply({
                     "decision": "NEEDS_MORE_EVIDENCE",
                     "question": "Inspect the related V2 integration expectations before changing shared login behavior.",
                     "requests": [{"tool": "READ_SOURCE", "arguments": {
-                        "file": test_file["id"], "first": 240, "last": 240}}],
+                        "file": test_file["id"], "first": 240, "lineCount": 21 if malformed_range else 1}}],
                 })
             direct_test = next(item for item in evidence_items if item.get("kind") == "SOURCE"
                                and item.get("role") == "RELATED_TEST"

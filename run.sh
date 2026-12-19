@@ -59,6 +59,7 @@ case "${1:-help}" in
         fi
         ./mvnw -B -pl incident-manager -am -Dtest=InvestigationSourceDiscoveryTest,InvestigationContractTest,InvestigationReviewTest,SharedAiBudgetTest,RepairQueueBudgetTest \
           -Dsurefire.failIfNoSpecifiedTests=false test
+        ./run.sh dashboard test
         exec python3 -B infrastructure/local/investigation_retry_test.py
         ;;
       *) echo "Usage: ./run.sh investigation test" >&2; exit 2 ;;

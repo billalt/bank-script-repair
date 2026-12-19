@@ -44,10 +44,10 @@ final class JavaRepairWorkspace {
             throw new DecisionRejected(Diagnostic.FINDINGS_TEXT_UNSAFE);
         try {
             var entry = evidence.inventory(pin.source()).stream().filter(file -> file.id().equals(edit.file()))
-                    .findFirst().orElseThrow(() -> new DecisionRejected(Diagnostic.TOOL_DECISION_INVALID));
-            if (!editable(entry)) throw new DecisionRejected(Diagnostic.TOOL_DECISION_INVALID);
+                    .findFirst().orElseThrow(() -> new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED));
+            if (!editable(entry)) throw new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED);
             var turn = resolve(edit.evidence(), parent, history);
-        if (turn == null || !sourceRead(turn, edit.file(), edit.first(), edit.last()))
+            if (turn == null || !sourceRead(turn, edit.file(), edit.first(), edit.last()))
                 throw new DecisionRejected(Diagnostic.REPAIR_EDIT_INVALID);
             var original = evidence.sourceText(entry);
             if (original.indexOf('\r') >= 0 || original.indexOf('\0') >= 0)
@@ -99,7 +99,7 @@ final class JavaRepairWorkspace {
             for (var entry : evidence.inventory(pin.source())) {
                 var changes = staged.get(entry.id());
                 if (changes == null) continue;
-                if (!editable(entry)) throw new DecisionRejected(Diagnostic.TOOL_DECISION_INVALID);
+                if (!editable(entry)) throw new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED);
                 String original = evidence.sourceText(entry);
                 var file = change(entry.path(), original, List.copyOf(changes.values()));
                 if (original.equals(file.proposed())) continue;

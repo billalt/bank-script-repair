@@ -453,13 +453,14 @@ class JavaRepairPolicyTest(unittest.TestCase):
                                     "requests": [{"tool": "READ_SOURCE", "arguments": arguments}]}}
             return parse_coding(json.dumps(body))
 
-        self.assertEqual((None, "OUTPUT_SCHEMA_INVALID"), parse("SHELL", command="fixture"))
-        self.assertEqual((None, "OUTPUT_SCHEMA_INVALID"), parse("SUBMIT_FINDINGS", disposition="FINDINGS"))
+        self.assertEqual((None, "REPAIR_EVIDENCE_ARGUMENT_INVALID"), parse("SHELL", command="fixture"))
+        self.assertEqual((None, "REPAIR_EVIDENCE_ARGUMENT_INVALID"), parse("SUBMIT_FINDINGS", disposition="FINDINGS"))
         edit = {"first": 4, "last": 4, "evidence": "e2", "lines": ["        if (next == null) return result;",
                                                                  "        result.addAll(next);"]}
-        self.assertEqual((None, "OUTPUT_SCHEMA_INVALID"), parse("READ_SOURCE", file="../Bank.java", **edit))
+        self.assertEqual((None, "REPAIR_EVIDENCE_ARGUMENT_INVALID"), parse("READ_SOURCE", file="../Bank.java", **edit))
         invalid_patch = {"file": "../Bank.java", **edit}
         self.assertEqual((None, "OUTPUT_SCHEMA_INVALID"), parse("PATCH", **invalid_patch))
+        self.assertEqual((None, "REPAIR_AUTHORIZATION_DENIED"), parse("PATCH", file="f8", **edit))
         valid_patch = {"file": "f2", **edit}
         self.assertEqual("SUBMIT_PATCH", parse("PATCH", **valid_patch)[0]["tool"])
 
@@ -474,16 +475,44 @@ class JavaRepairPolicyTest(unittest.TestCase):
         self.assertEqual("c3", action["arguments"]["edits"][0]["evidence"])
         request = {"result": {"decision": "NEEDS_MORE_EVIDENCE", "question": "verify caller and test",
                                "requests": [
-                                   {"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 12, "last": 15}},
+                                   {"tool": "READ_SOURCE", "arguments": {"file": "f31", "first": 12, "lineCount": 4}},
                                    {"tool": "SEARCH_SOURCE", "arguments": {"text": "submitAction", "offset": 0}},
                                ]}}
         batch, diagnostic = parse_coding(json.dumps(request))
         self.assertIsNone(diagnostic)
         self.assertEqual("REQUEST_REPAIR_EVIDENCE", batch["tool"])
         self.assertEqual(2, len(batch["arguments"]["requests"]))
+        self.assertEqual({"file": "f31", "first": 12, "last": 15},
+                         batch["arguments"]["requests"][0]["arguments"])
         request["result"]["requests"].append(request["result"]["requests"][0])
         self.assertEqual("REPAIR_DUPLICATE_REQUEST", parse_coding(json.dumps(request))[1])
         self.assertEqual("OUTPUT_SCHEMA_INVALID", parse_coding('{"action":{"tool":"EDIT_SOURCE"}}')[1])
+
+    def test_live_evidence_actions_require_the_selected_tools_arguments(self):
+        from repair_worker.java_repair import parse_decision
+
+        arguments = {
+            "READ_SOURCE": {"file": "f8", "first": 30, "lineCount": 20},
+            "READ_SDK": {"file": "f31", "first": 65535, "lineCount": 1},
+            "SEARCH_SOURCE": {"text": "example", "offset": 0},
+            "RESOLVE_SOURCE": {"symbol": "Bank.login", "fromFile": "f30"},
+            "SNAPSHOT": {"id": "anchor", "offset": 0},
+            "COMPARE": {},
+        }
+
+        def parse(tool, args):
+            return parse_decision(json.dumps({"result": {"decision": "NEEDS_MORE_EVIDENCE", "question": "Check evidence",
+                                      "requests": [{"tool": tool, "arguments": args}]}}))
+
+        for tool, own in arguments.items():
+            self.assertIsNone(parse(tool, own)[1], tool)
+            for other, args in arguments.items():
+                if other != tool and {tool, other} != {"READ_SOURCE", "READ_SDK"}:
+                    self.assertEqual((None, "REPAIR_EVIDENCE_ARGUMENT_INVALID"), parse(tool, args), (tool, other))
+        for args in ({"file": "f8", "first": 1, "last": 21}, {"file": "f8", "first": 20, "last": 1},
+                     {"file": "f8", "first": 1, "lineCount": 21}, {"file": "f8", "first": 65535, "lineCount": 2}):
+            self.assertEqual((None, "REPAIR_EVIDENCE_ARGUMENT_INVALID"), parse("READ_SOURCE", args))
+        self.assertEqual((None, "REPAIR_AUTHORIZATION_DENIED"), parse("EDIT_SOURCE", {}))
 
     def test_batched_source_receipt_is_visible_with_exact_citation_range(self):
         from repair_worker.java_repair import _expand_evidence_batches

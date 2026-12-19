@@ -71,7 +71,8 @@ def main():
                     timeout=600,
                 )
                 print("Coding workflow integration passed: one-dispatch PATCH, bounded batched evidence, "
-                      "ABSTAINED coding retry lineage, pinned candidate construction and offline fake provider")
+                      "legacy invalid-output retry, Responses API mock transport, durable corrections, "
+                      "pinned candidate construction and independent Java oracle")
                 method = "IncidentIT#terminalInvestigationRetryCreatesIdempotentAttemptWithSameEvidenceAndZeroOfflineReservation"
                 stack.cmd(
                     ["./mvnw", "-B", "-pl", "incident-manager", "-am", "-Pdocker-it",

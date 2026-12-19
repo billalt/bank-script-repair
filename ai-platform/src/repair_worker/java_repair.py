@@ -7,13 +7,12 @@ import os
 import re
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from .investigation import (
-    CONTEXT_HEADROOM, CORRECTION_GUIDANCE, INPUT_CAP, MAX_TURNS, RUNTIME_TOOLS, ContextAction, ReadAction,
-    RecallAction, RunAction, SearchAction, SnapshotAction, Strict, _shorten_source_excerpt, _source_context_items,
-    collected_context_items, evidence_overview, run_worker,
-    source_citations,
+    CONTEXT_HEADROOM, CORRECTION_GUIDANCE, INPUT_CAP, MAX_TURNS, RUNTIME_TOOLS, ContextAction, Empty, ReadAction,
+    RecallAction, ResolveAction, RunAction, SearchAction, SnapshotAction, Strict, _shorten_source_excerpt,
+    _source_context_items, collected_context_items, evidence_overview, run_worker, source_citations,
 )
 from .provider import input_cap
 from .context_budget import ContextItem, action_arguments, allocate_context, historical_items
@@ -49,34 +48,13 @@ class SubmitAction(Strict):
     arguments: Submission
 
 
-class RepairRead(Strict):
-    file: str = Field(pattern=r"^f[0-7]$")
-    first: int = Field(ge=1, le=65535)
-    last: int = Field(ge=1, le=65535)
+class CompareAction(Strict):
+    tool: Literal["COMPARE"]
+    arguments: Empty
 
 
-class RepairSearch(Strict):
-    text: str = Field(min_length=1, max_length=100)
-    offset: int = Field(ge=0, le=127)
-
-
-class RepairResolve(Strict):
-    symbol: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,3}$")
-    fromFile: str | None = Field(default=None, pattern=r"^f[0-7]$")
-
-
-class RepairSnapshot(Strict):
-    id: str = Field(pattern=r"^(?:anchor|baseline|run-(?:[0-9]|1[0-5]))$")
-    offset: int = Field(ge=0, le=131071)
-
-
-class NoArguments(Strict):
-    pass
-
-
-class RepairEvidenceAction(Strict):
-    tool: Literal["READ_SOURCE", "READ_SDK", "SEARCH_SOURCE", "RESOLVE_SOURCE", "SNAPSHOT", "COMPARE"]
-    arguments: RepairRead | RepairSearch | RepairResolve | RepairSnapshot | NoArguments
+RepairEvidenceAction = ReadAction | SearchAction | ResolveAction | SnapshotAction | CompareAction
+REPAIR_EVIDENCE_TOOLS = frozenset(("READ_SOURCE", "READ_SDK", "SEARCH_SOURCE", "RESOLVE_SOURCE", "SNAPSHOT", "COMPARE"))
 
 
 class LegacySubmission(Strict):
@@ -128,8 +106,9 @@ INSTRUCTIONS = (
     "is sufficient. PATCH edits cite exact visible source receipt IDs and ranges; the submission cites current runtime "
     "evidence. NEEDS_MORE_EVIDENCE may request up to three distinct bounded read-only actions in one batch. Prefer "
     "packet evidence and never repeat an identical successful request. Source reads are pinned and authorization is "
-    "enforced by Incident Manager. Do not infer fixture identity from appearance. If fixture identity, control "
-    "compatibility, form method/action, or test intent is not established by verified evidence, request evidence or "
+    "enforced by Incident Manager. Read source with first and lineCount (1-20). Do not infer fixture identity from "
+    "appearance. If fixture identity, control compatibility, form method/action, or test intent is not established "
+    "by verified evidence, request evidence or "
     "abstain. Only sanitizer-proven TRUSTED_LITERAL values or explicitly verified safe structural attributes may be "
     "used in executable selectors. SANITIZED_ALIAS and UNKNOWN provenance are never selector values. Preserve "
     "authentication, negative tests, assertions, coverage, and the independent oracle. Change test expectations only "
@@ -139,6 +118,8 @@ INSTRUCTIONS = (
     "validation and explicit human approval remain mandatory. Return exactly one JSON object matching the schema."
 )
 REPAIR_GUIDANCE = {
+    "REPAIR_EVIDENCE_ARGUMENT_INVALID": "Use each tool's own arguments. READ_SOURCE and READ_SDK require file, first "
+                                         "and lineCount (1-20), with the last line at most 65535. Use distinct requests.",
     "REPAIR_EDIT_INVALID": "Use a distinct, non-overlapping original range covered by one successful source read, with actual Java changes.",
     "REPAIR_SUBMISSION_INVALID": "Provide a concise summary, verified edit ranges, and current runtime citations.",
     "REPAIR_DUPLICATE_REQUEST": "This evidence request already succeeded. Reuse its receipt or request a distinct range.",
@@ -153,16 +134,27 @@ def parse_decision(text: str, *, allow_legacy_fixture: bool = False):
         decoded = json.loads(text, object_pairs_hook=_strict_object)
     except (ValueError, UnicodeError, RecursionError):
         return None, "OUTPUT_JSON_INVALID"
+    result = decoded.get("result") if isinstance(decoded, dict) else None
+    phase = result.get("decision") if isinstance(result, dict) else None
+    requests = result.get("requests") if phase == "NEEDS_MORE_EVIDENCE" else None
+    edits = result.get("edits") if phase == "PATCH" else None
+    if isinstance(edits, list) and any(
+            isinstance(edit, dict) and isinstance(edit.get("file"), str)
+            and re.fullmatch(r"f(?:[89]|[12][0-9]|3[01])", edit["file"]) for edit in edits):
+        return None, "REPAIR_AUTHORIZATION_DENIED"
+    if isinstance(requests, list) and any(
+            isinstance(request, dict) and isinstance(request.get("tool"), str)
+            and request["tool"] not in REPAIR_EVIDENCE_TOOLS for request in requests):
+        return None, "REPAIR_AUTHORIZATION_DENIED"
     try:
         selected = CodingDecision.model_validate(decoded).result
-    except Exception as error:
-        if error.__class__.__name__ == "ValidationError":
-            if allow_legacy_fixture:
-                action, diagnostic = investigation_parse_legacy(text)
-                if diagnostic is None:
-                    return action, None
-            return None, "OUTPUT_SCHEMA_INVALID"
-        raise
+    except ValidationError:
+        if allow_legacy_fixture:
+            action, diagnostic = investigation_parse_legacy(text)
+            if diagnostic is None:
+                return action, None
+        diagnostic = "REPAIR_EVIDENCE_ARGUMENT_INVALID" if phase == "NEEDS_MORE_EVIDENCE" else "OUTPUT_SCHEMA_INVALID"
+        return None, diagnostic
 
     if isinstance(selected, PatchDecision):
         edits = [item.model_dump() for item in selected.edits]
@@ -182,9 +174,11 @@ def parse_decision(text: str, *, allow_legacy_fixture: bool = False):
         signatures = set()
         for request in selected.requests:
             args = request.arguments.model_dump()
-            if request.tool in {"READ_SOURCE", "READ_SDK"}:
-                if args["last"] < args["first"] or args["last"] - args["first"] >= 20:
-                    return None, "TOOL_DECISION_INVALID"
+            if isinstance(request, ReadAction):
+                last = args["first"] + args.pop("lineCount") - 1
+                if last > 65535:
+                    return None, "REPAIR_EVIDENCE_ARGUMENT_INVALID"
+                args["last"] = last
             signature = (request.tool, json.dumps(args, sort_keys=True, separators=(",", ":")))
             if signature in signatures:
                 return None, "REPAIR_DUPLICATE_REQUEST"
@@ -238,7 +232,7 @@ def _expand_evidence_batches(turns):
             continue
         for result_index, result in enumerate((receipt.get("data") or {}).get("results", []), start=1):
             tool = result.get("tool")
-            if tool not in {"READ_SOURCE", "READ_SDK", "SEARCH_SOURCE", "RESOLVE_SOURCE", "SNAPSHOT", "COMPARE"}:
+            if tool not in REPAIR_EVIDENCE_TOOLS:
                 continue
             expanded.append({**turn, "choice": {"tool": tool, "arguments": result.get("arguments", {})},
                              "receipt": {"id": receipt.get("id"), "status": result.get("status"),

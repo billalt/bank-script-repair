@@ -9,6 +9,7 @@ The NGWI Simulator runs the versioned Java bank script in an isolated Docker wor
 - JDK 21 for the bank script, simulator, and Hint SDK. Use the Maven Wrapper to run the pinned Maven version.
 - Python 3.12 and uv for the AI platform and mock bank. uv can select an existing Python 3.12 installation even when it is absent from `PATH`.
 - Git for version control.
+- Node.js and npm for the dashboard. Install the dashboard test dependencies with `npm ci --prefix dashboard`.
 - A local Docker engine with Linux ARM64 support on a Unix socket for NGWI workers. The managed Docker Compose stack runs Redis, PostgreSQL, MinIO, and Kafka on loopback.
 
 ## Run the POC
@@ -54,9 +55,9 @@ Default `./run.sh demo` uses deterministic embeddings and needs no model downloa
 
 For an isolated interactive live OpenAI run, use the exact model-directory and private key setup in the [dashboard runbook](dashboard/README.md#isolated-interactive-openai-test). `INCIDENT_EMBEDDING_DIR` must point directly to the pinned model revision directory; the default offline mode continues to use deterministic fake embeddings.
 
-`./run.sh investigation test` runs focused investigation and coding contract tests, phase-specific schema validation, batch receipt projection, dashboard action routing, managed source-discovery and budget checks, and isolated retry integration. The compact coding path preserves complete receipts in PostgreSQL and authorizes every edit against current pinned evidence. The 16,000-unit context cap and ten-turn per-job limits remain enforced. The combined rolling AI reservation ceiling is checked transactionally against both persisted agent ledgers. These tests do not contact a model provider. Docker-backed tests require the local daemon; failures are reported rather than treated as passed.
+`./run.sh investigation test` runs focused investigation and coding contract tests, the production Responses API request over a mock HTTP transport, durable corrections and batch receipts, dashboard retry controls, managed source discovery and shared budget checks, and isolated PostgreSQL/Kafka retry integration. The compact coding path preserves complete receipts in PostgreSQL and authorizes every edit against current pinned evidence. The 16,000-unit context cap and ten-turn per-job limits remain enforced. The combined rolling AI reservation ceiling is checked transactionally against both persisted agent ledgers. These tests do not contact a model provider. Docker-backed tests require the local daemon; failures are reported rather than treated as passed.
 
-The default `./run.sh demo` uses deterministic providers against the production phase-specific investigation and coding contracts. Coding may request a bounded related-test excerpt, then returns one authorized multi-file patch; independent Java validation, human approval, simulated publication, and downstream reporting remain part of the same workflow.
+The default `./run.sh demo` uses deterministic providers against the production phase-specific investigation and coding contracts. Coding corrects an invalid read range, obtains the bounded related-test excerpt, then returns one authorized multi-file patch. Independent Java validation, human approval, simulated publication, and downstream reporting remain part of the same workflow. An operator can retry the latest settled coding attempt with the legacy invalid-tool diagnostic from the incident’s Investigation tab after confirming coding worker readiness.
 
 Investigation now persists a deterministic, citation-grade evidence packet before the first model dispatch. It collects bounded runtime signals, pinned source ranges, sanitized failure/baseline snapshots and provenance. The agent can request additional read-only resolution of Java symbols within the pinned authorized source tree. See [evidence collection and resolution](docs/architecture.md#c113-deterministic-evidence-collection-and-source-resolution).
 

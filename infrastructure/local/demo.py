@@ -545,6 +545,10 @@ def workflow(stack, report, live, cleanup):
         candidate = parse(base_url + "java-repair/admit/" + job, token=operator, method="POST")["job"]
         info["candidate"] = candidate
         agent_stage(stack, True, candidate, info, live)
+        if not live:
+            require(info["diagnostics"] == ["REPAIR_EVIDENCE_ARGUMENT_INVALID"]
+                    and info["tools"] == ["REQUEST_REPAIR_EVIDENCE:OK", "SUBMIT_PATCH:OK"],
+                    "Coding did not record the expected correction, evidence receipt and patch")
         coding_status = parse(base_url + candidate + "/status", token=operator)
         info.update(jobState=coding_status["state"], jobReason=coding_status.get("reason"),
                     lastDiagnostic=coding_status.get("diagnostic"))

@@ -46,6 +46,10 @@ class DemoModelsTest(unittest.TestCase):
                          "file": "f1", "first": 92, "last": 100, "lines": direct_test},
                     ]}}}
         fixture = CompactRepairFixture()
+        context["remainingModelTurns"] = 10
+        invalid = asyncio.run(fixture.complete("gpt-6.2-sol", "instructions", json.dumps(context), None, 1600))
+        self.assertEqual((None, "REPAIR_EVIDENCE_ARGUMENT_INVALID"), parse_compact_coding_decision(invalid.text))
+        context["remainingModelTurns"] = 9
         first = asyncio.run(fixture.complete("gpt-6.2-sol", "instructions", json.dumps(context), None, 1600))
         decision, error = parse_compact_coding_decision(first.text)
         self.assertIsNone(error, first.text)

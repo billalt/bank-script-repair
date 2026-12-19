@@ -3,9 +3,14 @@
 import asyncio
 import json
 import os
+from unittest.mock import patch
+
+import httpx
 
 from repair_worker.investigation import InvestigationApi, investigate_once
-from repair_worker.provider import Reply
+from repair_worker.provider import OpenAIProvider, Reply, strict_json_schema
+from repair_worker.java_repair import CodingDecision
+from test_provider import message, response_fixture
 
 
 class InterruptedAfterRecord(Exception):
@@ -93,9 +98,33 @@ class FixtureModel:
                     "evidence": evidence or source["evidence"], "lines": [replacement]}
 
         collected = source_items()
+        if self.scenario == "invalidretry":
+            correction = envelope.get("decisionCorrection", {})
+            if not self.calls:
+                return needs([{"tool": "READ_SOURCE", "arguments": {"file": "f8", "first": 65535, "lineCount": 2}}])
+            if len(self.calls) == 1:
+                assert correction["code"] == "REPAIR_EVIDENCE_ARGUMENT_INVALID", correction
+                assert correction["remainingAttempts"] == 2 and "lineCount" in correction["guidance"]
+                sdk = next(file for file in inventory if file["sdk"])
+                return needs([{"tool": "READ_SOURCE", "arguments": {"file": "f8", "first": 1, "lineCount": 1}},
+                              {"tool": "READ_SDK", "arguments": {"file": sdk["id"], "first": 1, "lineCount": 1}},
+                              {"tool": "RESOLVE_SOURCE", "arguments": {"symbol": "Bank", "fromFile": "f8"}}])
+            if len(self.calls) == 2:
+                self.calls.append("TRUNCATED")
+                return Reply("INVALID_OUTPUT", diagnostic="OUTPUT_TOKEN_LIMIT", output_tokens=output_cap)
+            if len(self.calls) == 3:
+                assert correction["code"] == "OUTPUT_TOKEN_LIMIT" and correction["remainingAttempts"] == 2, correction
+                # Shape-valid JSON with whitespace-only search text is rejected by Java.
+                return needs([{"tool": "SEARCH_SOURCE", "arguments": {"text": " ", "offset": 0}}])
+            if len(self.calls) == 4:
+                assert correction["code"] == "REPAIR_EVIDENCE_ARGUMENT_INVALID", correction
+                assert correction["remainingAttempts"] == 1
+                return needs([{"tool": "SEARCH_SOURCE", "arguments": {"text": "class Bank", "offset": 0}},
+                              {"tool": "SNAPSHOT", "arguments": {"id": "anchor", "offset": 0}},
+                              {"tool": "COMPARE", "arguments": {}}])
         if self.scenario == "batch" and not any(turn.get("tool") == "SEARCH_SOURCE" for turn in history):
             sdk = next(file for file in inventory if file.get("path", "").endswith("BankScript.java"))
-            return needs([{"tool": "READ_SDK", "arguments": {"file": sdk["id"], "first": 1, "last": 1}},
+            return needs([{"tool": "READ_SDK", "arguments": {"file": sdk["id"], "first": 1, "lineCount": 1}},
                           {"tool": "SEARCH_SOURCE", "arguments": {"text": "form", "offset": 0}}],
                          "Verify the SDK contract and search related pinned source.")
         if self.scenario == "batchretry":
@@ -105,7 +134,7 @@ class FixtureModel:
             # asserts that both child receipts are durably MISSING and were not
             # rejected as duplicate successful reads.
             if len(self.calls) < 2:
-                return needs([{"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 65535, "last": 65535}}],
+                return needs([{"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 65535, "lineCount": 1}}],
                              "Retry the same bounded lookup because it was unavailable.")
             return abstain("The requested source file is absent from the pinned authorized inventory.")
         if self.scenario == "codingretry" and os.environ.get("C113_TEST_PHASE") != "retry":
@@ -117,7 +146,7 @@ class FixtureModel:
             return needs([{"tool": "SNAPSHOT", "arguments": {"id": "anchor", "offset": 0}}])
         if self.scenario == "selector" and os.environ.get("C113_TEST_PHASE") == "interrupt":
             return needs([{"tool": "COMPARE", "arguments": {}}], "Checkpoint a baseline comparison before patching.")
-        if self.scenario in {"selector", "compact", "codingretry", "batch"}:
+        if self.scenario in {"selector", "compact", "codingretry", "batch", "invalidretry"}:
             source = next(item for item in collected if any("#previous-form" in line for line in item["lines"]))
             if source["path"].startswith("bank-scripts/"):
                 pass
@@ -150,7 +179,7 @@ class FixtureModel:
                     selected = next((file for file in inventory if file["path"].endswith(suffix)), None)
                     if selected:
                         missing.append({"tool": "READ_SOURCE", "arguments": {
-                            "file": selected["id"], "first": 1, "last": 20}})
+                            "file": selected["id"], "first": 1, "lineCount": 20}})
             if missing:
                 return needs(missing, "Inspect the affected callers and their related test expectation.")
             assert len(edits) == 3, "verified source or related test evidence is incomplete"
@@ -160,7 +189,7 @@ class FixtureModel:
                                                              for line in item["lines"])), None)
             if source is None:
                 bank = next(file for file in inventory if file["path"].endswith("/Bank.java"))
-                return needs([{"tool": "READ_SOURCE", "arguments": {"file": bank["id"], "first": 1, "last": 20}}])
+                return needs([{"tool": "READ_SOURCE", "arguments": {"file": bank["id"], "first": 1, "lineCount": 20}}])
             index = next(i for i, line in enumerate(source["lines"])
                          if "return page == null ? 0 : page[0];" in line)
             return patch([{"file": source["file"], "first": source["first"] + index,
@@ -177,7 +206,7 @@ class FixtureModel:
             sdk = next((item for item in collected if item.get("path", "").endswith("BankScript.java")), None)
             if sdk is None:
                 file = next(item for item in inventory if item["path"].endswith("BankScript.java"))
-                return needs([{"tool": "READ_SDK", "arguments": {"file": file["id"], "first": 1, "last": 1}}])
+                return needs([{"tool": "READ_SDK", "arguments": {"file": file["id"], "first": 1, "lineCount": 1}}])
             return patch([{"file": sdk["file"], "first": sdk["first"], "last": sdk["first"],
                            "evidence": sdk["evidence"], "lines": ["class Unauthorized {}"]}],
                          "Attempt an SDK edit for permission rejection.")
@@ -191,22 +220,54 @@ class FixtureModel:
         raise AssertionError(f"No deterministic fixture exists for scenario {self.scenario}")
 
 
+def responses_transport(model):
+    async def respond(request):
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        body = json.loads(request.content)
+        assert body["text"]["format"] == {
+            "type": "json_schema", "name": "codingdecision_v1", "strict": True,
+            "schema": strict_json_schema(CodingDecision),
+        }
+        assert body["tools"] == [] and body["store"] is False
+        reply = await model.complete(body["model"], body["instructions"], body["input"],
+                                     CodingDecision, body["max_output_tokens"])
+        if reply.diagnostic == "OUTPUT_TOKEN_LIMIT":
+            document = response_fixture(message('{"result":', "final_answer"), status="incomplete",
+                                         incomplete_details={"reason": "max_output_tokens"})
+            document["usage"]["output_tokens"] = reply.output_tokens
+            document["usage"]["total_tokens"] = document["usage"]["input_tokens"] + reply.output_tokens
+        else:
+            document = response_fixture(message(reply.text, "final_answer"))
+        return httpx.Response(200, json=document)
+
+    return httpx.MockTransport(respond)
+
+
 async def main():
     assert not os.environ.get("OPENAI_API_KEY")
     api = InvestigationApi(os.environ["INCIDENT_INVESTIGATION_URL"], os.environ["INCIDENT_INVESTIGATION_WORKER_TOKEN"],
                            repair=True)
     model = FixtureModel(os.environ["C113_TEST_CASE"])
     phase = os.environ.get("C113_TEST_PHASE")
+    # Use the actual SDK response parser and disable the fixture-only legacy decision adapter.
+    with patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-managed-test"}):
+        provider = OpenAIProvider()
+    await provider.client.close()
+    provider.client._client = httpx.AsyncClient(transport=responses_transport(model), trust_env=False)
+    os.environ["AI_EXECUTION_MODE"] = "live"
     try:
         if phase == "interrupt":
             try:
-                await investigate_once(InterruptAfterEdit(api), model, repair=True)
+                await investigate_once(InterruptAfterEdit(api), provider, repair=True)
             except InterruptedAfterRecord:
                 assert model.calls == ["NEEDS_MORE_EVIDENCE"]
             else:
                 raise AssertionError("Fixture did not interrupt after the durable evidence batch")
         else:
-            state = await investigate_once(api, model, repair=True)
+            state = await investigate_once(api, provider, repair=True)
+            if model.scenario == "invalidretry":
+                assert model.calls == ["NEEDS_MORE_EVIDENCE", "NEEDS_MORE_EVIDENCE", "TRUNCATED",
+                                       "NEEDS_MORE_EVIDENCE", "NEEDS_MORE_EVIDENCE", "PATCH"], model.calls
             if model.scenario == "compact":
                 assert model.calls == ["PATCH"]
             if model.scenario == "batch":
@@ -226,6 +287,7 @@ async def main():
                 assert state["turns"][-1]["action"]["tool"] == "SUBMIT_PATCH"
                 assert state["turns"][-1]["receipt"]["status"] == "OK"
     finally:
+        await provider.close()
         await api.close()
 
 
