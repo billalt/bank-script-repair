@@ -57,7 +57,7 @@ def fetch(incident, markdown=False, *, base=None, token=None):
             or (parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"))
             or parsed.query or parsed.fragment):
         raise ValueError("Report API URL must use HTTPS or loopback HTTP")
-    token = token or operator_token()
+    token = operator_token() if token is None else token
     if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
         raise ValueError("Set the existing Incident Manager operator token")
     endpoint = f"{base}/incidents/{identifier}" + ("/markdown" if markdown else "")

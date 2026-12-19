@@ -57,8 +57,10 @@ class ReportingCliTest(unittest.TestCase):
         self.assertIn("/incidents/00000000-0000-0000-0000-000000000001", request.full_url)
 
     def test_fetch_rejects_missing_authorization_and_invalid_incident(self):
-        with self.assertRaisesRegex(ValueError, "operator token"):
-            report.fetch(str(uuid.UUID(int=2)), base="http://127.0.0.1/reports", token="")
+        with patch.object(report.urllib.request, "urlopen") as send:
+            with self.assertRaisesRegex(ValueError, "operator token"):
+                report.fetch(str(uuid.UUID(int=2)), base="http://127.0.0.1/reports", token="")
+            send.assert_not_called()
         with self.assertRaises(ValueError):
             report.fetch("not-a-uuid", base="http://127.0.0.1/reports", token="t" * 40)
 
