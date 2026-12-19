@@ -33,7 +33,7 @@ from publisher import LocalPulls, PublishError, git, publish_one
 from review import Client
 from worker import POMS, TREE, expected_snapshot, request as validation_request, validate
 
-from demo_models import InvestigationFixture, RepairFixture
+from demo_models import CompactRepairFixture, InvestigationFixture
 from repair_worker.investigation import InvestigationApi, investigate_once
 from repair_worker.knowledge import FakeEmbedding, HISTORICAL_GUIDANCE, LocalEmbedding, ingest
 from repair_worker.provider import APPROVED_MODELS, OpenAIProvider
@@ -320,15 +320,25 @@ class Meter:
                 self.report.setdefault("offlineModelContext", []).append([
                     {"tool": item.get("tool"), "status": item.get("status")}
                     for item in history if isinstance(item, dict)])
-                decision = json.loads(reply.text).get("action", {})
-                tool = decision.get("tool") if isinstance(decision, dict) else None
-                if isinstance(tool, str):
-                    arguments = decision.get("arguments", {}) if isinstance(decision, dict) else {}
-                    safe_fields = ("file", "first", "last", "lineCount", "evidence", "symbol", "fromFile", "id", "offset")
-                    field_name = "offlineCodingDecisions" if self.repair else "offlineInvestigationDecisions"
-                    self.report.setdefault(field_name, []).append({
-                        "tool": tool[:48], "arguments": {key: arguments[key] for key in safe_fields
-                                                           if isinstance(arguments, dict) and key in arguments}})
+                decoded = json.loads(reply.text)
+                if self.repair and isinstance(decoded.get("result"), dict):
+                    result = decoded["result"]
+                    self.report.setdefault("offlineCodingDecisions", []).append({
+                        "decision": str(result.get("decision", ""))[:48],
+                        "editCount": len(result.get("edits", [])) if isinstance(result.get("edits"), list) else 0,
+                        "evidenceRequestCount": len(result.get("requests", []))
+                        if isinstance(result.get("requests"), list) else 0,
+                    })
+                else:
+                    decision = decoded.get("action", {})
+                    tool = decision.get("tool") if isinstance(decision, dict) else None
+                    if isinstance(tool, str):
+                        arguments = decision.get("arguments", {}) if isinstance(decision, dict) else {}
+                        safe_fields = ("file", "first", "last", "lineCount", "evidence", "symbol", "fromFile", "id", "offset")
+                        field_name = "offlineCodingDecisions" if self.repair else "offlineInvestigationDecisions"
+                        self.report.setdefault(field_name, []).append({
+                            "tool": tool[:48], "arguments": {key: arguments[key] for key in safe_fields
+                                                               if isinstance(arguments, dict) and key in arguments}})
                 if not self.repair:
                     self.report.setdefault("offlineInvestigationContext", []).append([
                         {"tool": item.get("tool"), "status": item.get("status")}
@@ -372,7 +382,8 @@ def current_evidence_ids(context):
 
 
 async def agent(stack, repair, job, details, live, embedding=None):
-    provider = OpenAIProvider(reasoning_effort="low") if live else (RepairFixture() if repair else InvestigationFixture())
+    provider = OpenAIProvider(reasoning_effort="low") if live else (
+        CompactRepairFixture() if repair else InvestigationFixture())
     api = InvestigationApi(stack.url("incident"), stack.workflow["INCIDENT_INVESTIGATION_WORKER_TOKEN"],
                            repair=repair)
     try:

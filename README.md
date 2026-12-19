@@ -56,6 +56,8 @@ For an isolated interactive live OpenAI run, use the exact model-directory and p
 
 `./run.sh investigation test` runs focused investigation and coding contract tests, phase-specific schema validation, batch receipt projection, dashboard action routing, managed source-discovery and budget checks, and isolated retry integration. The compact coding path preserves complete receipts in PostgreSQL and authorizes every edit against current pinned evidence. The 16,000-unit context cap and ten-turn per-job limits remain enforced. The combined rolling AI reservation ceiling is checked transactionally against both persisted agent ledgers. These tests do not contact a model provider. Docker-backed tests require the local daemon; failures are reported rather than treated as passed.
 
+The default `./run.sh demo` uses deterministic providers against the production phase-specific investigation and coding contracts. Coding may request a bounded related-test excerpt, then returns one authorized multi-file patch; independent Java validation, human approval, simulated publication, and downstream reporting remain part of the same workflow.
+
 Investigation now persists a deterministic, citation-grade evidence packet before the first model dispatch. It collects bounded runtime signals, pinned source ranges, sanitized failure/baseline snapshots and provenance. The agent can request additional read-only resolution of Java symbols within the pinned authorized source tree. See [evidence collection and resolution](docs/architecture.md#c113-deterministic-evidence-collection-and-source-resolution).
 
 ## Component 2 · Mock Bank

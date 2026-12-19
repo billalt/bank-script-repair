@@ -917,6 +917,8 @@ Patch edits are supplied together in the final `PATCH` decision. Incident Manage
 
 An operator can retry an eligible terminal coding attempt from the accepted investigation card. Migration V20 changes only the initial-coding uniqueness index; the existing `retry_of` unique lineage, source pin, activation checks, leases, fencing, idempotency, active-job limits, and shared spend reservations remain authoritative. Retries are manual and cannot rerun the accepted investigation. No retry runs automatically.
 
+The default offline demo uses the same compact coding schema as the managed coding worker. Its deterministic fixture consumes the verified collector source and trusted selector, requests a bounded read of the related standalone-entry-point test because that expectation is outside the collector excerpt, then submits the source and affected test edits together. It exercises the production `PATCH`/`NEEDS_MORE_EVIDENCE` wire contract; the legacy action adapter remains limited to older isolated compatibility fixtures.
+
 The seventh live coding attempt abstained because the verified evidence did not establish that the captured layout was the V2 fixture or that the V1 submit selector remained valid in the changed form; the affected test still asserted the old failure. The new contract directs the agent to request missing evidence or abstain instead of guessing. The collector currently does not record an authoritative Mock Bank layout identity in all snapshots, so that fact remains unresolved unless the pinned capture or another authorized receipt proves it. No test expectation or independent oracle is weakened.
 
 ## C11.5 · Hybrid agentic workflow and evidence projection
