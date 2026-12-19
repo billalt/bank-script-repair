@@ -948,6 +948,19 @@ class CompactRepairFixture:
                                  and any(span.get("file") == test_file["id"] and span.get("first", 0) <= 240
                                          <= span.get("last", 0)
                                          for span in turn.get("receipt", {}).get("sourceRanges", []))), None)
+            visible_lines = {}
+            supplemental_evidence = None
+            for excerpt in overview.get("sourceExcerpts", []):
+                if not isinstance(excerpt, dict) or excerpt.get("file") != test_file["id"]:
+                    continue
+                visible_lines.update(visible_source_lines(excerpt))
+                reference = next((item for item in excerpt.get("sourceRefs", [])
+                                  if item.get("first", 0) <= 240 <= item.get("last", 0)
+                                  and isinstance(item.get("evidence"), str)), None)
+                if reference is not None:
+                    supplemental_evidence = reference["evidence"]
+            if supplemental is None and 240 in visible_lines and supplemental_evidence:
+                supplemental = {"visible": True}
             if supplemental is None:
                 return self._reply({
                     "decision": "NEEDS_MORE_EVIDENCE",
@@ -975,13 +988,18 @@ class CompactRepairFixture:
                            ]}
             if not any("assertFailure(" in line and "#loginForm" in line for line in direct_lines):
                 return unsupported("PINNED_V2_EXPECTATION_UNAVAILABLE")
-            receipt = supplemental["receipt"]
-            span = next(span for span in receipt.get("sourceRanges", [])
-                        if span.get("file") == test_file["id"] and span.get("first", 0) <= 240
-                        <= span.get("last", 0))
-            lines = receipt.get("data", {}).get("lines", [])
-            zero_index = 240 - span["first"]
-            if zero_index < 0 or zero_index >= len(lines) or 'if (layout.equals("v1"))' not in lines[zero_index]:
+            if supplemental.get("visible"):
+                supplemental_line = visible_lines[240]
+            else:
+                receipt = supplemental["receipt"]
+                span = next(span for span in receipt.get("sourceRanges", [])
+                            if span.get("file") == test_file["id"] and span.get("first", 0) <= 240
+                            <= span.get("last", 0))
+                lines = receipt.get("data", {}).get("lines", [])
+                zero_index = 240 - span["first"]
+                supplemental_line = lines[zero_index] if 0 <= zero_index < len(lines) else ""
+                supplemental_evidence = receipt["id"]
+            if 'if (layout.equals("v1"))' not in supplemental_line:
                 return unsupported("PINNED_RELATED_LAYOUT_EXPECTATION_UNAVAILABLE")
             evidence = list(dict.fromkeys([item.get("evidence") for item in evidence_items
                                            if item.get("kind") in {"RUNTIME", "SNAPSHOT"}
@@ -993,9 +1011,9 @@ class CompactRepairFixture:
                                                f'page.locator(V1Selectors.LOGIN_FORM + ", #{token}")')]},
                 direct_edit,
                 {"file": test_file["id"], "first": 240, "last": 240,
-                 "evidence": receipt["id"],
-                 "lines": [lines[zero_index].replace('if (layout.equals("v1"))',
-                                                       'if (layout.equals("v1") || layout.equals("v2"))')]},
+                 "evidence": supplemental_evidence,
+                 "lines": [supplemental_line.replace('if (layout.equals("v1"))',
+                                                      'if (layout.equals("v1") || layout.equals("v2"))')]},
             ]
             evidence.extend(edit["evidence"] for edit in edits)
             if any(not isinstance(identifier, str) for identifier in evidence):

@@ -54,10 +54,10 @@ class DemoModelsTest(unittest.TestCase):
 
         context["untrustedEvidence"] = [{"step": 1,
             "choice": {"tool": "READ_SOURCE", "arguments": {"file": "f1", "first": 240, "last": 240}},
-            "receipt": {"id": "r-e1", "status": "OK", "sourceRanges": [
-                {"file": "f1", "first": 240, "last": 240}],
-                "data": {"file": test_file, "range": {"file": "f1", "first": 240, "last": 240},
-                    "lines": ['        if (layout.equals("v1")) {']}}}]
+            "receipt": {"id": "r-e1", "status": "OK"}}]
+        context["evidenceOverview"]["sourceExcerpts"] = [{"file": "f1", "first": 240, "last": 240,
+            "excerpt": '        if (layout.equals("v1")) {', "visibleRanges": [{"first": 240, "last": 240}],
+            "sourceRefs": [{"evidence": "r-e1", "first": 240, "last": 240}]}]
         second = asyncio.run(fixture.complete("gpt-6.2-sol", "instructions", json.dumps(context), None, 1600))
         decision, error = parse_compact_coding_decision(second.text)
         self.assertIsNone(error)
