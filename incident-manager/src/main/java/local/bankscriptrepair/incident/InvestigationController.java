@@ -181,9 +181,8 @@ class InvestigationController {
             var work = queue.work(id, lease, input.ticket());
             if (work.turn().receipt() != null) return jsonResponse(InvestigationQueue.receiptBytes(work.turn().receipt()));
             var action = work.turn().action();
-            var receipt = action.tool() == Tool.EDIT_SOURCE || action.tool() == Tool.SUBMIT_PATCH
+            var receipt = action.tool() == Tool.SUBMIT_PATCH
                     ? JavaRepairWorkspace.receipt("e" + work.turn().step(), action)
-                    : action.tool() == Tool.REQUEST_REPAIR_EVIDENCE ? evidence.executeRepairBatch(work)
                     : evidence.execute(work);
             return jsonResponse(InvestigationQueue.receiptBytes(queue.complete(id, lease, work.turn().ticket(), receipt)));
         } catch (InterruptedException interrupted) {

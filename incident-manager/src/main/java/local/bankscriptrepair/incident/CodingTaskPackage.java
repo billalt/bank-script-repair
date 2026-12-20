@@ -337,7 +337,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         var action = new Action(tool, FailureEvent.JSON.valueToTree(new Read(entry.id(), first, Math.min(last, first + 19))));
         var ticket = UUID.nameUUIDFromBytes((id + ":" + reads.size()).getBytes(StandardCharsets.UTF_8));
         try {
-            var receipt = evidence.execute(new InvestigationQueue.Work(pin, new Turn(ticket, 1, action, null), true));
+            var receipt = evidence.execute(new InvestigationQueue.Work(pin, new Turn(ticket, 1, action, null)));
             if (!"OK".equals(receipt.status()) || !receipt.data().isObject()) return;
             var data = (tools.jackson.databind.node.ObjectNode) receipt.data();
             data.put("role", role);

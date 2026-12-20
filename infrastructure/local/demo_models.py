@@ -8,8 +8,6 @@ import traceback
 from repair_worker.provider import Reply
 
 LOGIN_LOOKUP = "page.locator(V1Selectors.LOGIN_FORM)"
-AFFECTED_TEST_LOOKUP = "v2ReportsMissingV1LoginForm"
-RELATED_LAYOUT_TEST_LOOKUP = "standaloneProcessKeepsOutputSafeWithInheritedDebugSettings"
 
 
 def action(tool, **arguments):
@@ -521,389 +519,6 @@ class InvestigationFixture:
                              "source": [ref]}])
 
 
-class RepairFixture:
-    async def complete(self, model, system, data, schema, output_cap):
-        context = json.loads(data)
-        history = restore_compacted_history(context, "untrustedEvidence")
-        try:
-            require_successful_tools(history)
-        except RuntimeError:
-            return unsupported()
-        snapshots = [turn["receipt"] for turn in history if turn["choice"]["tool"] == "SNAPSHOT"
-                     and turn["receipt"]["id"].startswith(("r-", "c")) and turn["receipt"]["status"] == "OK"]
-        for item in context.get("evidenceOverview", {}).get("collectedEvidence", []):
-            if item.get("kind") == "SNAPSHOT" and item.get("status") == "OK" and isinstance(item.get("evidence"), str):
-                snapshots.append({"id": item["evidence"], "status": "OK", "data": {
-                    "selectorTokens": item.get("selectorTokens", []),
-                    "sanitizedHtml": item.get("sanitizedHtml", ""),
-                    "observation": item.get("observation")}})
-        if not snapshots:
-            return action("SNAPSHOT", id="anchor", offset=0)
-        snapshot = snapshots[-1]
-        current_snapshot_turn = next((turn for turn in reversed(history)
-                                      if turn["choice"].get("tool") == "SNAPSHOT"
-                                      and turn["receipt"].get("id") == snapshot.get("id")), None)
-        current_snapshot_ref = ((current_snapshot_turn or {}).get("choice", {}).get("arguments", {})
-                                .get("id"))
-        already_recalled = {evidence_key(turn["choice"].get("arguments", {}).get("evidence", ""))
-                            for turn in history if turn["choice"]["tool"] == "RECALL_EVIDENCE"}
-        form_evidence = {}
-        verified_dom_ids = set()
-        verified_control_ids = set()
-        def add_forms(entries, evidence):
-            for entry in entries:
-                if (isinstance(entry.get("token"), str) and entry.get("attribute") == "id"
-                        and entry.get("provenance") == "TRUSTED_LITERAL"):
-                    verified_dom_ids.add(entry["token"])
-                    if entry.get("tag") in {"input", "button"}:
-                        verified_control_ids.add(entry["token"])
-                if (isinstance(entry.get("token"), str)
-                        and (entry.get("tag"), entry.get("attribute"), entry.get("provenance")) ==
-                        ("form", "id", "TRUSTED_LITERAL")):
-                    form_evidence.setdefault(entry["token"], set()).add(evidence)
-
-        add_forms(snapshot["data"].get("selectorTokens", []), evidence_key(snapshot["id"]))
-        anchor_ids = {evidence_key(snapshot["id"])}
-        # Parent and child agents can independently read the same authorized
-        # observation. Bind provenance by the immutable observation reference
-        # from the recorded SNAPSHOT action, never by a descriptive label.
-        if current_snapshot_ref is not None:
-            for turn in history:
-                choice = turn.get("choice", {})
-                if (choice.get("tool") == "SNAPSHOT"
-                        and (choice.get("arguments") or {}).get("id") == current_snapshot_ref
-                        and turn.get("receipt", {}).get("status") == "OK"):
-                    anchor_ids.add(evidence_key(turn["receipt"].get("id")))
-            for item in context.get("evidenceOverview", {}).get("snapshots", []):
-                item_ids = [item.get("evidence"), *item.get("alsoReturnedBy", [])]
-                if any(evidence_key(identifier) in anchor_ids for identifier in item_ids):
-                    anchor_ids.update(evidence_key(identifier) for identifier in item_ids)
-        cited_ids = set()
-        def collect_citations(value):
-            if isinstance(value, dict):
-                for key, child in value.items():
-                    if key in {"evidence", "counterEvidence"}:
-                        values = child if isinstance(child, list) else [child]
-                        cited_ids.update(evidence_key(item) for item in values if isinstance(item, str))
-                    collect_citations(child)
-            elif isinstance(value, list):
-                for child in value:
-                    collect_citations(child)
-        collect_citations(context.get("acceptedInvestigation", {}))
-        for turn in history:
-            receipt_id = evidence_key(turn.get("receipt", {}).get("id"))
-            if (turn.get("choice", {}).get("tool") == "SNAPSHOT"
-                    and receipt_id in anchor_ids | cited_ids):
-                add_forms(turn.get("receipt", {}).get("data", {}).get("selectorTokens", []), receipt_id)
-        for entry in context.get("evidenceOverview", {}).get("trustedSelectorTokens", []):
-            evidence = evidence_key(entry.get("evidence"))
-            if evidence in anchor_ids | cited_ids:
-                add_forms([entry], evidence)
-        forms = list(form_evidence)
-        if not forms and evidence_key(snapshot["id"]) not in already_recalled:
-            return recall_action(snapshot["id"], "coding_selector_provenance")
-        if not forms:
-            prior_anchor = next((turn["receipt"].get("id") for turn in reversed(history)
-                                 if turn.get("choice", {}).get("tool") == "SNAPSHOT"
-                                 and evidence_key(turn.get("receipt", {}).get("id")) in anchor_ids
-                                 and evidence_key(turn.get("receipt", {}).get("id")) not in already_recalled), None)
-            if prior_anchor:
-                return recall_action(prior_anchor, "parent_anchor_selector_provenance")
-            recalled_token_count = sum(len(item.get("data", {}).get("selectorTokens", []))
-                                       for item in context.get("evidenceOverview", {}).get("recalledEvidence", [])
-                                       if item.get("tool") == "SNAPSHOT")
-            print("offline selector provenance unavailable "
-                  f"snapshotReceipts={len(snapshots)} anchorReceipts={len(anchor_ids)} "
-                  f"overviewTokens={len(context.get('evidenceOverview', {}).get('trustedSelectorTokens', []))} "
-                  f"recalledSnapshotTokens={recalled_token_count}", flush=True)
-            return unsupported("TRUSTED_SELECTOR_LITERAL_UNAVAILABLE")
-        if len(forms) != 1:
-            return unsupported("TRUSTED_SELECTOR_LITERAL_AMBIGUOUS")
-        replacement, = forms
-        selector_evidence = sorted(form_evidence[replacement])[0]
-        literal_present = bool(replacement)
-        source_reads = [turn["receipt"] for turn in history if turn["choice"]["tool"] == "READ_SOURCE"
-                        and turn["receipt"]["status"] == "OK"]
-        required_source = ("V1Selectors.LOGIN_BUTTON", "V1Selectors.USERNAME", "V1Selectors.PASSWORD")
-        staged = context["stagedEdits"]
-        staged_files = {edit.get("file") for edit in staged if isinstance(edit, dict)}
-        staged_files.update(turn["choice"].get("arguments", {}).get("file") for turn in history
-                            if turn["choice"].get("tool") == "EDIT_SOURCE"
-                            and turn["receipt"]["status"] == "OK")
-        files = source_files(context.get("evidenceOverview", {}))
-        source_file = next((file for file in files
-                            if file.get("path", "").endswith("/MockBankV1LoginIT.java")), None)
-        login_file = next((file for file in files
-                           if file.get("path", "").endswith("/MockBankV1Login.java")), None)
-        if not login_file:
-            login_file = next((receipt.get("data", {}).get("file") for receipt in reversed(source_reads)
-                               if receipt.get("data", {}).get("file", {}).get("path", "")
-                               .endswith("/MockBankV1Login.java")), None)
-        if not login_file:
-            login_receipt = next((receipt for receipt in reversed(source_reads)
-                                  if isinstance(receipt.get("data", {}).get("lines"), list)
-                                  and any(LOGIN_LOOKUP in line for line in receipt["data"]["lines"])), None)
-            if login_receipt:
-                span = (login_receipt.get("sourceRanges") or [{}])[0]
-                login_file = {"id": span.get("file")}
-        if not login_file:
-            selector_search = next((turn for turn in reversed(history)
-                                    if turn["choice"].get("tool") == "SEARCH_SOURCE"
-                                    and turn["choice"].get("arguments", {}).get("text") == LOGIN_LOOKUP
-                                    and turn["receipt"].get("status") == "OK"), None)
-            if not selector_search:
-                return action("SEARCH_SOURCE", text=LOGIN_LOOKUP, offset=0)
-            selector_hit = next((hit for hit in selector_search["receipt"].get("data", {}).get("hits", [])
-                                 if isinstance(hit.get("file"), str)), None)
-            if not selector_hit:
-                return unsupported("PINNED_LOGIN_SELECTOR_NOT_FOUND")
-            login_file = next((file for file in files if file.get("id") == selector_hit["file"]),
-                              {"id": selector_hit["file"]})
-        source_edit_present = bool(login_file and login_file["id"] in staged_files)
-        if not source_edit_present:
-            source = next((receipt for receipt in reversed(source_reads)
-                           if isinstance(receipt.get("data", {}).get("lines"), list)
-                           and receipt["data"]["lines"]
-                           and all(marker in "\n".join(receipt["data"]["lines"])
-                                   for marker in required_source)), None)
-            if source is None:
-                # The deterministic collector may already have located the
-                # failing call site but returned only a narrow citation span.
-                # Read adjacent pinned source directly instead of repeating a
-                # repository search for evidence the packet already names.
-                packet_callsite = next((receipt for receipt in source_reads
-                                        if receipt.get("id", "").startswith("c")
-                                        and any(LOGIN_LOOKUP in line for line in
-                                                receipt.get("data", {}).get("lines", []))), None)
-                if packet_callsite:
-                    span = packet_callsite.get("data", {}).get("range") or packet_callsite["sourceRanges"][0]
-                    packet_lines = packet_callsite.get("data", {}).get("lines", [])
-                    # When the collector already provides the exact call site
-                    # and the only trusted DOM change is the form identifier,
-                    # the receipt is sufficient to stage this one-line edit.
-                    # Requiring a wider read here duplicates evidence and can
-                    # crowd the coding context; aliases remain unusable.
-                    if not verified_control_ids and len(forms) == 1:
-                        revised = [line.replace(
-                            LOGIN_LOOKUP,
-                            f'page.locator(V1Selectors.LOGIN_FORM + ", #{replacement}")')
-                                   for line in packet_lines]
-                        if (LOGIN_LOOKUP in "\n".join(packet_lines)
-                                and any(a != b for a, b in zip(packet_lines, revised, strict=True))):
-                            return action("EDIT_SOURCE", **span, evidence=packet_callsite["id"], lines=revised)
-                    omitted_read = next((turn for turn in reversed(history)
-                                         if turn.get("choice", {}).get("tool") == "READ_SOURCE"
-                                         and turn.get("receipt", {}).get("status") == "OK"
-                                         and not all(marker in "\n".join(turn.get("receipt", {}).get("data", {})
-                                                                               .get("lines", []))
-                                                     for marker in required_source)
-                                         and turn.get("receipt", {}).get("id", "").startswith("r-")
-                                         and any(ref.get("file") == span["file"] for ref in
-                                                 turn.get("receipt", {}).get("sourceRanges", []))
-                                         and evidence_key(turn.get("receipt", {}).get("id")) not in already_recalled),
-                                        None)
-                    if omitted_read:
-                        return recall_action(omitted_read["receipt"]["id"], "omitted_source_receipt")
-                    return action("READ_SOURCE", file=span["file"], first=max(1, span["first"] - 6),
-                                  lineCount=20)
-                selector_search = next((turn for turn in reversed(history)
-                                        if turn["choice"].get("tool") == "SEARCH_SOURCE"
-                                        and turn["choice"].get("arguments", {}).get("text") == LOGIN_LOOKUP
-                                        and turn["receipt"].get("status") == "OK"), None)
-                if not selector_search:
-                    return action("SEARCH_SOURCE", text=LOGIN_LOOKUP, offset=0)
-                selector_hits = selector_search["receipt"].get("data", {}).get("hits", [])
-                selector_hit = next((hit for hit in selector_hits if hit.get("file") == login_file["id"]), None)
-                if not selector_hit:
-                    return unsupported("PINNED_LOGIN_SELECTOR_NOT_FOUND")
-                first = max(1, selector_hit["first"] - 6)
-                return action("READ_SOURCE", file=login_file["id"], first=first, lineCount=20)
-            original = source["data"].get("lines", [])
-            block = "\n".join(original)
-            if LOGIN_LOOKUP not in block:
-                return unsupported("PINNED_LOGIN_SELECTOR_NOT_PRESENT")
-            if not all(marker in block for marker in required_source):
-                return unsupported("PINNED_LOGIN_CONTROLS_NOT_INSPECTED")
-            if not literal_present:
-                return unsupported("TRUSTED_LOGIN_LITERAL_MISSING")
-            source_range = source["data"].get("range") or source["sourceRanges"][0]
-            replacements = {
-                "page.locator(V1Selectors.LOGIN_FORM)":
-                    f'page.locator(V1Selectors.LOGIN_FORM + ", #{replacement}")',
-            }
-            # Extend only controls whose literals are verified in the current
-            # snapshot. The selector-only fixture changes the form ID alone;
-            # the richer synthetic layout may independently change controls.
-            for token, selector, fallback in (
-                ("submit-login", "form.locator(V1Selectors.LOGIN_BUTTON)",
-                 'form.locator(V1Selectors.LOGIN_BUTTON + ", #submit-login")'),
-                ("sign-in-username", "form.locator(V1Selectors.USERNAME)",
-                 'form.locator(V1Selectors.USERNAME + ", #sign-in-username")'),
-                ("sign-in-password", "form.locator(V1Selectors.PASSWORD)",
-                 'form.locator(V1Selectors.PASSWORD + ", #sign-in-password")'),
-            ):
-                if token in verified_dom_ids:
-                    replacements[selector] = fallback
-            revised, changed = [], set()
-            for line in source["data"]["lines"]:
-                updated = line
-                for original, alternate in replacements.items():
-                    if original in updated:
-                        updated = updated.replace(original, alternate)
-                        changed.add(original)
-                revised.append(updated)
-            if LOGIN_LOOKUP not in "\n".join(source["data"]["lines"]) or changed != set(replacements):
-                return unsupported("PINNED_LOGIN_CONTROLS_NOT_INSPECTED")
-            return action("EDIT_SOURCE", **source_range, evidence=source["id"], lines=revised)
-        source_file_id = source_file.get("id") if source_file else None
-        test_reads = [receipt for receipt in source_reads if any(
-            span.get("file") == source_file_id for span in receipt.get("sourceRanges", []))]
-        def affected_test_search(turn):
-            if (turn.get("choice", {}).get("tool") != "SEARCH_SOURCE"
-                    or turn.get("receipt", {}).get("status") != "OK"):
-                return False
-            hits = turn.get("receipt", {}).get("data", {}).get("hits", [])
-            if not isinstance(hits, list):
-                return False
-            return any(hit.get("file") == source_file_id if source_file_id else
-                       hit.get("file") != login_file["id"] for hit in hits if isinstance(hit, dict))
-
-        # Query text is deliberately compacted from old history. Identify the
-        # affected-test search by its distinct pinned file result, preserving
-        # the first such receipt so a later empty duplicate cannot shadow a
-        # recalled successful search.
-        test_search = next((turn for turn in history if affected_test_search(turn)), None)
-        if not test_search and not test_reads:
-            # The bounded prompt may omit the catalog. Search remains an
-            # authorized discovery path; the subsequent read supplies the
-            # pinned path and digest before any test edit is staged.
-            return action("SEARCH_SOURCE", text=AFFECTED_TEST_LOOKUP, offset=0)
-        hits = (test_search or {}).get("receipt", {}).get("data", {}).get("hits", [])
-        overview_hits = context.get("evidenceOverview", {}).get("sourceHits", [])
-        if not hits and (not source_file_id or any(hit.get("file") == source_file_id for hit in overview_hits)):
-            # When the catalog was compacted, a cited overview hit remains a
-            # valid discovery result. Do not substitute a different file's hit
-            # for a known affected test file.
-            hits = overview_hits
-        if (not test_reads and source_file_id and hits
-                and not any(hit.get("file") == source_file_id for hit in hits)):
-            if ((test_search or {}).get("choice", {}).get("arguments", {}).get("text")
-                    != AFFECTED_TEST_LOOKUP):
-                return action("SEARCH_SOURCE", text=AFFECTED_TEST_LOOKUP, offset=0)
-            search_id = (test_search or {}).get("receipt", {}).get("id", "")
-            if test_search and evidence_key(search_id) not in already_recalled:
-                return recall_action(search_id, "affected_test_search")
-            return unsupported("TEST_EXPECTATION_SEARCH_MISSING")
-        if not hits and test_search:
-            search_id = test_search["receipt"].get("id", "")
-            if evidence_key(search_id) not in already_recalled:
-                return recall_action(search_id, "affected_test_search")
-            recalled_search = next((turn for turn in history if turn["choice"].get("tool") == "RECALL_EVIDENCE"
-                                    and evidence_key(turn["choice"].get("arguments", {}).get("evidence", ""))
-                                    == evidence_key(search_id)), None)
-            hits = ((recalled_search or {}).get("receipt", {}).get("data", {})
-                    .get("retrieved", {}).get("hits", []))
-        test_file_id = source_file_id or next(
-            (span.get("file") for receipt in test_reads for span in receipt.get("sourceRanges", [])), None) or next(
-            (hit.get("file") for hit in hits if isinstance(hit.get("file"), str)), None)
-        if not test_file_id:
-            search_id = (test_search or {}).get("receipt", {}).get("id", "")
-            if test_search and evidence_key(search_id) not in already_recalled:
-                return recall_action(search_id, "affected_test_search")
-            return unsupported("TEST_EXPECTATION_SEARCH_MISSING")
-        if not test_reads:
-            test_reads = [receipt for receipt in source_reads if any(
-                span.get("file") == test_file_id for span in receipt.get("sourceRanges", []))]
-        test_edit_present = test_file_id in staged_files
-        if not test_edit_present:
-            if not test_reads:
-                hit = next((item for item in hits if item.get("file") == test_file_id), None)
-                if not hit:
-                    search_id = (test_search or {}).get("receipt", {}).get("id", "")
-                    if test_search and evidence_key(search_id) not in already_recalled:
-                        return recall_action(search_id, "affected_test_search")
-                    return unsupported("TEST_EXPECTATION_SEARCH_MISSING")
-                return action("READ_SOURCE", file=test_file_id, first=max(1, hit["first"] - 1), lineCount=10)
-            test_read = test_reads[-1]
-            lines = test_read.get("data", {}).get("lines", [])
-            contract = "\n".join(lines) if isinstance(lines, list) else ""
-            if not all(marker in contract for marker in
-                       (AFFECTED_TEST_LOOKUP, 'setLayout("v2")', "assertFailure(",
-                        "FailureReason.SELECTOR_MISMATCH", "#loginForm")):
-                return unsupported("TEST_EXPECTATION_CONTRACT_MISMATCH")
-            span = complete_source_span(test_read, lines)
-            if span is None:
-                test_evidence = test_read.get("id")
-                if test_evidence and evidence_key(test_evidence) not in already_recalled:
-                    return recall_action(test_evidence, "complete_affected_test_source")
-                return unsupported("COMPLETE_TEST_SOURCE_RANGE_UNAVAILABLE")
-            revised = [
-                "    @Test",
-                "    void v2SupportsVerifiedReplacementLoginForm() throws Exception {",
-                '        setLayout("v2");',
-                "",
-                "        try (AuthenticatedSession session = login.login(config(DEMO_PASSWORD))) {",
-                '            assertEquals(baseUri.resolve("/accounts"), URI.create(session.page().url()));',
-                "        }",
-                "    }",
-            ]
-            return action("EDIT_SOURCE", **span, evidence=test_read["id"], lines=revised)
-        # A repaired layout changes the expected outcome in every test that
-        # asserted the old V2 failure. Keep the independent debug-safety test,
-        # but make its V2 branch assert the successful path like its V1 branch.
-        # This fixture follows pinned source evidence and does not invent
-        # selectors or edits from the incident classification.
-        related_search = next((turn for turn in history if turn["choice"].get("tool") == "SEARCH_SOURCE"
-                               and turn["choice"].get("arguments", {}).get("text") == RELATED_LAYOUT_TEST_LOOKUP
-                               and turn["receipt"].get("status") == "OK"), None)
-        related_read = next((receipt for receipt in source_reads if any(
-            span.get("file") == test_file_id for span in receipt.get("sourceRanges", []))
-                             and any(RELATED_LAYOUT_TEST_LOOKUP in line
-                                     for line in receipt.get("data", {}).get("lines", []))), None)
-        # The source excerpt is itself the durable evidence of a completed
-        # search/read path. Older search arguments may be compacted from turn
-        # history, so check the visible read before issuing a duplicate search.
-        related_hits = [hit for hit in related_search["receipt"].get("data", {}).get("hits", [])
-                        if hit.get("file") == test_file_id] if related_search else []
-        if not related_read and not related_search:
-            return action("SEARCH_SOURCE", text=RELATED_LAYOUT_TEST_LOOKUP, offset=0)
-        if not related_read and related_hits:
-            hit = related_hits[0]
-            return action("READ_SOURCE", file=test_file_id, first=max(1, hit["first"] - 2), lineCount=20)
-        if related_read:
-            lines = related_read.get("data", {}).get("lines", [])
-            target = next((index for index, line in enumerate(lines)
-                           if 'if (layout.equals("v1"))' in line), None)
-            if target is not None:
-                replacement = lines[target].replace('if (layout.equals("v1"))',
-                                                     'if (layout.equals("v1") || layout.equals("v2"))')
-                span = related_read.get("data", {}).get("range") or related_read["sourceRanges"][0]
-                line_no = span["first"] + target
-                already_staged = any(edit.get("file") == test_file_id
-                                     and type(edit.get("first")) is int
-                                     and type(edit.get("last")) is int
-                                     and edit["first"] <= line_no <= edit["last"]
-                                     for edit in context.get("stagedEdits", []) if isinstance(edit, dict))
-                already_staged = already_staged or any(
-                    turn.get("choice", {}).get("tool") == "EDIT_SOURCE"
-                    and turn.get("choice", {}).get("arguments", {}).get("file") == test_file_id
-                    and type(turn.get("choice", {}).get("arguments", {}).get("first")) is int
-                    and type(turn.get("choice", {}).get("arguments", {}).get("last")) is int
-                    and turn["choice"]["arguments"]["first"] <= line_no <= turn["choice"]["arguments"]["last"]
-                    for turn in history)
-                if not already_staged:
-                    return action("EDIT_SOURCE", file=test_file_id, first=line_no, last=line_no,
-                                  evidence=related_read["id"], lines=[replacement])
-        source_evidence = next((receipt for receipt in reversed(source_reads) if login_file and receipt.get("sourceRanges")
-                                and receipt["sourceRanges"][0].get("file") == login_file["id"]), None)
-        if not source_evidence:
-            return unsupported("PINNED_LOGIN_SOURCE_RECEIPT_MISSING")
-        return action("SUBMIT_PATCH", disposition="PATCH",
-                      summary="Use the verified replacement login form and align its pinned integration expectation.",
-                      evidence=list(dict.fromkeys([snapshot["id"], selector_evidence, source_evidence["id"],
-                                                   *([test_reads[-1]["id"]] if test_reads else [])])))
-
-
 class CompactRepairFixture:
     """Deterministic offline demo provider for the production C11.6 coding contract."""
 
@@ -924,13 +539,16 @@ class CompactRepairFixture:
             evidence_items = [item for item in packet_items
                               if isinstance(item, dict) and item.get("status") == "OK"]
             current_forms = context.get("codingTask", {}).get("verifiedFormMetadata", {}).get("currentForms", [])
-            if current_forms:
-                token = current_forms[0]["trustedId"]
-            else:
+            candidates = {form["trustedId"] for form in current_forms}
+            if not candidates:
                 snapshot = next(item for item in evidence_items if item.get("kind") == "SNAPSHOT")
-                token = next(item["token"] for item in snapshot.get("selectorTokens", [])
-                             if item.get("provenance") == "TRUSTED_LITERAL" and item.get("tag") == "form"
-                             and item.get("attribute") == "id")
+                candidates = {item["token"] for item in snapshot.get("selectorTokens", [])
+                              if item.get("provenance") == "TRUSTED_LITERAL" and item.get("tag") == "form"
+                              and item.get("attribute") == "id"}
+            if len(candidates) != 1:
+                return self._reply({"decision": "ABSTAIN", "evidence": [],
+                    "question": "The verified evidence does not identify exactly one replacement form."})
+            token, = candidates
 
             def prepared_span(path, marker, context_before=0, context_after=0):
                 for excerpt in overview.get("sourceExcerpts", []):
@@ -969,34 +587,19 @@ class CompactRepairFixture:
             # The collector includes the direct V2 expectation. A second
             # expectation in the same pinned test class governs the standalone
             # entry point and must be reviewed before changing the shared login.
-            supplemental = next((turn for turn in context.get("untrustedEvidence", [])
-                                 if turn.get("choice", {}).get("tool") == "READ_SOURCE"
-                                 and turn.get("receipt", {}).get("status") == "OK"
-                                 and any(span.get("file") == test_file["id"] and span.get("first", 0) <= 240
-                                         <= span.get("last", 0)
-                                         for span in turn.get("receipt", {}).get("sourceRanges", []))), None)
             visible_lines = {}
             supplemental_evidence = None
             for excerpt in overview.get("sourceExcerpts", []):
-                if not isinstance(excerpt, dict) or excerpt.get("file") != test_file["id"]:
+                if excerpt.get("file") != test_file["id"]:
                     continue
                 visible_lines.update(visible_source_lines(excerpt))
                 reference = next((item for item in excerpt.get("sourceRefs", [])
-                                  if item.get("first", 0) <= 240 <= item.get("last", 0)
-                                  and isinstance(item.get("evidence"), str)), None)
+                                  if item["first"] <= 240 <= item["last"]), None)
                 if reference is not None:
                     supplemental_evidence = reference["evidence"]
-            if supplemental is None and 240 in visible_lines and supplemental_evidence:
-                supplemental = {"visible": True}
-            if supplemental is None:
-                # Exercise the durable correction before supplying the bounded related-test request.
-                malformed_range = context.get("remainingModelTurns") == 10
-                return self._reply({
-                    "decision": "NEEDS_MORE_EVIDENCE",
-                    "question": "Inspect the related V2 integration expectations before changing shared login behavior.",
-                    "requests": [{"tool": "READ_SOURCE", "arguments": {
-                        "file": test_file["id"], "first": 240, "lineCount": 21 if malformed_range else 1}}],
-                })
+            if 240 not in visible_lines or not supplemental_evidence:
+                return self._reply({"decision": "ABSTAIN", "evidence": [],
+                    "question": "The pinned standalone login integration expectation is missing."})
             direct_test = prepared_span("MockBankV1LoginIT.java", "void v2ReportsMissingV1LoginForm", 1, 7)
             if direct_test is None:
                 direct_test = next(item for item in evidence_items if item.get("kind") == "SOURCE"
@@ -1019,17 +622,7 @@ class CompactRepairFixture:
                            ]}
             if not any("assertFailure(" in line and "#loginForm" in line for line in direct_lines):
                 return unsupported("PINNED_V2_EXPECTATION_UNAVAILABLE")
-            if supplemental.get("visible"):
-                supplemental_line = visible_lines[240]
-            else:
-                receipt = supplemental["receipt"]
-                span = next(span for span in receipt.get("sourceRanges", [])
-                            if span.get("file") == test_file["id"] and span.get("first", 0) <= 240
-                            <= span.get("last", 0))
-                lines = receipt.get("data", {}).get("lines", [])
-                zero_index = 240 - span["first"]
-                supplemental_line = lines[zero_index] if 0 <= zero_index < len(lines) else ""
-                supplemental_evidence = receipt["id"]
+            supplemental_line = visible_lines[240]
             if 'if (layout.equals("v1"))' not in supplemental_line:
                 return unsupported("PINNED_RELATED_LAYOUT_EXPECTATION_UNAVAILABLE")
             evidence = list(dict.fromkeys([item.get("evidence") for item in evidence_items

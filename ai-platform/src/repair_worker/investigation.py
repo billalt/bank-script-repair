@@ -1083,8 +1083,12 @@ def build_graph(api, provider, *, repair=False, history=None):
         await api.call("stop", state["claim"], {"reason": reason})
         return {"next": END}
 
-    def route_initial(state):
+    async def route_initial(state):
         pending = state["turns"] and state["turns"][-1]["receipt"] is None
+        if repair and state["last_step"] > 0:
+            if pending and state["turns"][-1]["action"]["tool"] == final_tool:
+                return {"next": action_node}
+            return await stop(state, "TURN_LIMIT")
         return {"next": action_node if pending else model_node}
 
     async def model(state):
@@ -1097,7 +1101,7 @@ def build_graph(api, provider, *, repair=False, history=None):
         historical = await history.get(state["claim"]) if history is not None else None
         if repair:
             decision_schema = java_repair.RepairDecision
-            context = java_repair.prompt(state["claim"]["repair"], turns, state["last_step"], correction, historical)
+            context = java_repair.prompt(state["claim"]["repair"], historical)
         else:
             decision_schema = available_decision(turns, state["claim"].get("collectedEvidence"))
             context = prompt(turns, state["last_step"], decision_schema, correction, historical,
@@ -1153,25 +1157,22 @@ def build_graph(api, provider, *, repair=False, history=None):
             outcome, diagnostic, usage = "INVALID_OUTPUT", "OUTPUT_USAGE_INVALID", (None, None)
         if outcome == "SUCCESS":
             if repair:
-                action, diagnostic = java_repair.parse_decision(
-                    reply.text, allow_legacy_fixture=os.environ.get("AI_EXECUTION_MODE", "offline") == "offline")
+                action, diagnostic = java_repair.parse_decision(reply.text)
             else:
                 action, diagnostic = parse_decision(reply.text, decision_schema)
-            if action is not None and repair:
-                action, diagnostic = java_repair.reuse_source_ranges(action, turns, state["claim"]["repair"])
             if action is None:
                 outcome = "INVALID_OUTPUT"
-            elif repeated_successful_request(action, turns):
+            elif not repair and repeated_successful_request(action, turns):
                 action = None
                 outcome = "INVALID_OUTPUT"
-                diagnostic = "REPAIR_DUPLICATE_REQUEST" if repair else "INVESTIGATION_DUPLICATE_REQUEST"
+                diagnostic = "INVESTIGATION_DUPLICATE_REQUEST"
         report = {"ticket": ticket["ticket"], "outcome": outcome, "action": action,
                   "inputUsed": usage[0], "outputUsed": usage[1], "diagnostic": diagnostic,
                   "providerStatus": reply.provider_status}
         rejected = await api.call("record", {**state["claim"], "lastStep": ticket["step"]}, report)
         if rejected is not None:
             correction = rejected["correction"]
-            if correction is None:
+            if repair or correction is None:
                 return {"next": END}
             return {"next": model_node, "last_step": ticket["step"], "correction": correction}
         if action is None:
@@ -1192,8 +1193,12 @@ def build_graph(api, provider, *, repair=False, history=None):
     graph.add_node(model_node, model)
     graph.add_node(action_node, tool)
     graph.add_edge(START, load_node)
-    for node, paths in ((load_node, [model_node, action_node]), (model_node, [model_node, action_node, END]),
-                        (action_node, [model_node, END])):
+    transitions = (
+        (load_node, [model_node, action_node, END]),
+        (model_node, [action_node, END] if repair else [model_node, action_node, END]),
+        (action_node, [END] if repair else [model_node, END]),
+    )
+    for node, paths in transitions:
         graph.add_conditional_edges(node, lambda state: state["next"], paths)
     return graph.compile()
 

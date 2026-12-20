@@ -558,7 +558,7 @@ def workflow(stack, report, live, cleanup):
                 "Coding did not pin form flow, helper declarations, tests, and the selector-only behavioral scope")
         info.update(package=package_id, packageDigest=package_digest, preparedSourceReads=int(reads), coreRoles=int(core_roles))
         if not live:
-            require(info["diagnostics"] == [] and info["tools"] == ["SUBMIT_PATCH:OK"],
+            require(info["modelCalls"] == 1 and info["diagnostics"] == [] and info["tools"] == ["SUBMIT_PATCH:OK"],
                     "The prepared coding task did not produce an immediate patch")
         coding_status = parse(base_url + candidate + "/status", token=operator)
         info.update(jobState=coding_status["state"], jobReason=coding_status.get("reason"),

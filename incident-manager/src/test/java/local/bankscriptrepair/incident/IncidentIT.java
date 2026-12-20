@@ -1195,7 +1195,7 @@ class IncidentIT {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"selector", "compact", "batch", "batchretry", "transport", "codingretry", "invalidretry", "multi", "behavior", "abstain", "sdk", "foreign", "forged"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"selector", "transport", "codingretry", "removed-tool", "truncated", "provider-retryable", "multi", "behavior", "abstain", "sdk", "foreign", "forged", "api-tool"})
     @EnabledIfEnvironmentVariable(named = "COMPONENT11_PYTHON", matches = ".+")
     void javaRepairProducesOnlyFencedAndApplicableCandidates(String scenario,
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
@@ -1242,19 +1242,13 @@ class IncidentIT {
         }
         if (scenario.equals("selector")) html = html.replace("</form>",
                 "<input name=\"ngwi-alias-" + "a".repeat(32) + "\"></form>");
-        var longSelectors = java.util.stream.IntStream.range(0, 19)
-                .mapToObj(i -> "trusted-element-" + "s".repeat(36) + i).toList();
-        if (scenario.equals("transport"))
-            html = html.replace("</body>", longSelectors.stream().map(id -> "<div id=\"" + id + "\"></div>")
-                    .collect(java.util.stream.Collectors.joining()) + "</body>");
         boolean pagination = scenario.equals("behavior");
         try (var snapshot = new EvidenceFixture(now(), "<body><div></div></body>", html,
                      pagination ? BankOperation.GET_TRANSACTIONS : BankOperation.LOGIN,
                      pagination ? PageRole.TRANSACTIONS : PageRole.LOGIN_FORM);
              var app = investigationApp(root, snapshot, 900000, sources, true)) {
             var trustedSelectors = new java.util.HashSet<>(List.of("replacement-form", "account-current", "confirm-current"));
-            trustedSelectors.addAll(longSelectors);
-            if (List.of("selector", "compact", "batch", "transport", "codingretry", "invalidretry", "multi").contains(scenario)) {
+            if (List.of("selector", "transport", "codingretry", "multi").contains(scenario)) {
                 assertTrue(DomSanitizer.verifiesSelectorPolicy(snapshot.failureHtml, trustedSelectors));
                 snapshot.selectorPolicy = DomSanitizer.SELECTOR_POLICY_V1;
             }
@@ -1278,14 +1272,27 @@ class IncidentIT {
             assertEquals("OK", runtime.path("status").asText());
             investigationAction(base, claim, "READ_SOURCE", "{\"file\":\"" + script + "\",\"first\":2,\"last\":2}");
             String ref = "{\"file\":\"" + script + "\",\"first\":2,\"last\":2,\"evidence\":\"e3\"}";
+            var references = new java.util.ArrayList<>(List.of(ref));
+            if (scenario.equals("multi")) {
+                for (var file : context.path("data").path("sourceFiles")) {
+                    String path = file.path("path").asText();
+                    if (!(path.endsWith("/Names.java") || path.endsWith("/BankCheck.java"))) continue;
+                    String handle = file.path("id").asText();
+                    var read = investigationAction(base, claim, "READ_SOURCE", "{\"file\":\"" + handle
+                            + "\",\"first\":2,\"last\":2}");
+                    references.add("{\"file\":\"" + handle + "\",\"first\":2,\"last\":2,\"evidence\":\""
+                            + read.path("id").asText() + "\"}");
+                }
+            }
+            String citations = String.join(",", references);
             investigationAction(base, claim, "SUBMIT_FINDINGS", """
                     {"disposition":"FINDINGS","facts":[{"statement":"The recorded operation failed.","evidence":["e2"]}],
                     "hypotheses":[{"cause":"The prior Java behavior does not match the failing operation.",
                     "impact":"The operation stops or returns incomplete results.","evidence":["e2"],"counterEvidence":[],
-                    "source":[%s]}],"unresolved":["The implementation needs the current capture."],
-                    "plan":[{"change":"Inspect current operation evidence and adjust the affected Java.",
+                    "source":[%s]}],"unresolved":[],
+                    "plan":[{"change":"Adjust the affected Java to match the verified operation.",
                     "test":"Verify the operation against an independent synthetic fixture.","source":[%s]}]}
-                    """.formatted(ref, ref));
+                    """.formatted(citations, citations));
 
             String admitRepair = "java-repair/admit/" + parent;
             assertEquals(401, investigationRequest(base, admitRepair, INVESTIGATOR, null, null).statusCode());
@@ -1316,45 +1323,61 @@ class IncidentIT {
                         new InvestigationContract.Advance(ticket)).statusCode());
                 process.environment().put("C113_TEST_PHASE", "recover");
             }
-            String committedReceipt = null;
-            if (scenario.equals("transport")) {
-                process.environment().put("C113_TEST_PHASE", "lose-committed-response");
-                runOfflineWorkflow(process);
-                committedReceipt = db.sql("SELECT receipt::text FROM investigation_turn WHERE job_id=:job AND step=1")
-                        .param("job", job).query(String.class).single();
-                assertTrue(committedReceipt.getBytes(StandardCharsets.UTF_8).length > 8192);
-                assertEquals(1, db.sql("SELECT count(*) FROM investigation_turn WHERE job_id=:job")
-                        .param("job", job).query(Integer.class).single());
-                db.sql("UPDATE investigation_job SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=:id")
-                        .param("id", job).update();
-                process.environment().put("C113_TEST_PHASE", "recover");
-            }
-            boolean legacyInvalid = scenario.equals("invalidretry");
-            if (legacyInvalid) {
+            String historicalReceipt = null;
+            if (scenario.equals("transport") || scenario.equals("api-tool")) {
                 var claimed = investigationRequest(base, "java-repair/claim", INVESTIGATOR, null, null);
                 assertEquals(200, claimed.statusCode(), claimed.body());
                 var coding = FailureEvent.JSON.readValue(claimed.body(), InvestigationContract.RepairClaim.class).claim();
                 var reserved = investigationRequest(base, job + "/reserve", INVESTIGATOR, coding.lease(), null);
+                assertEquals(200, reserved.statusCode(), reserved.body());
                 var ticket = FailureEvent.JSON.readValue(reserved.body(), InvestigationContract.Ticket.class).ticket();
-                var record = investigationRequest(base, job + "/record", INVESTIGATOR, coding.lease(),
-                        new InvestigationContract.Decision(ticket, InvestigationContract.ModelOutcome.INVALID_OUTPUT,
-                                null, 4062, 151, InvestigationContract.Diagnostic.TOOL_DECISION_INVALID));
-                assertEquals(200, record.statusCode(), record.body());
-                assertTrue(FailureEvent.JSON.readTree(record.body()).path("correction").isNull());
+                var second = investigationRequest(base, job + "/reserve", INVESTIGATOR, coding.lease(), null);
+                assertEquals(429, second.statusCode(), second.body());
+                if (scenario.equals("api-tool")) {
+                    var action = new InvestigationContract.Action(InvestigationContract.Tool.READ_SOURCE,
+                            FailureEvent.JSON.readTree("{\"file\":\"" + script + "\",\"first\":2,\"last\":2}"));
+                    var record = investigationRequest(base, job + "/record", INVESTIGATOR, coding.lease(),
+                            new InvestigationContract.Decision(ticket, InvestigationContract.ModelOutcome.SUCCESS,
+                                    action, 200, 30, null));
+                    assertEquals(200, record.statusCode());
+                    assertTrue(FailureEvent.JSON.readTree(record.body()).path("correction").isNull());
+                } else {
+                    // Represent a previously committed legacy batch whose HTTP response was lost.
+                    // The new worker can read it on reclaim but cannot execute it or reserve another turn.
+                    var children = java.util.stream.IntStream.range(0, 3)
+                            .mapToObj(i -> Map.of("tool", "SNAPSHOT", "status", "OK", "arguments", Map.of("offset", i),
+                                    "sourceRanges", List.of(), "data", Map.of("sanitizedHtml", "x".repeat(3000))))
+                            .toList();
+                    historicalReceipt = FailureEvent.JSON.writeValueAsString(Map.of("id", "e1", "status", "OK",
+                            "sourceRanges", List.of(), "data", Map.of("results", children)));
+                    assertTrue(historicalReceipt.getBytes(StandardCharsets.UTF_8).length > 8192);
+                    db.sql("""
+                            UPDATE investigation_turn SET settled_at=clock_timestamp(),outcome='SUCCESS',
+                                action='{"tool":"REQUEST_REPAIR_EVIDENCE","arguments":{}}',
+                                receipt=CAST(:receipt AS jsonb) WHERE ticket=:ticket
+                            """).param("receipt", historicalReceipt).param("ticket", ticket).update();
+                    db.sql("UPDATE investigation_job SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=:id")
+                            .param("id", job).update();
+                    process.environment().put("C113_TEST_PHASE", "legacy-recover");
+                    runOfflineWorkflow(process);
+                }
             } else runOfflineWorkflow(process);
             var status = FailureEvent.JSON.readTree(investigationRequest(base, job + "/status",
                     INVESTIGATION_OPERATOR, null, null).body());
-            if (scenario.equals("codingretry") || legacyInvalid) {
-                String priorState = legacyInvalid ? "BLOCKED" : "ABSTAINED";
+            if (scenario.equals("codingretry")) {
+                String priorState = "ABSTAINED";
+                var parentStatus = FailureEvent.JSON.readTree(investigationRequest(base, parent + "/status",
+                        INVESTIGATION_OPERATOR, null, null).body());
+                var requirement = parentStatus.path("codingEvidenceRequirements").get(0);
+                assertEquals(job.toString(), requirement.path("codingJob").asText());
+                assertEquals(status.path("result").path("summary").asText(), requirement.path("question").asText());
                 assertEquals(priorState, status.path("state").asText());
                 int parentTurns = db.sql("SELECT count(*) FROM investigation_turn WHERE job_id=:id")
                         .param("id", parent).query(Integer.class).single();
                 UUID requestId = UUID.randomUUID();
                 String retryPath = "java-repair/retry/" + job;
-                var retryBody = Map.of("requestId", requestId, "providerReady", legacyInvalid);
+                var retryBody = Map.of("requestId", requestId, "providerReady", false);
                 assertEquals(401, investigationRequest(base, retryPath, INVESTIGATOR, null, retryBody).statusCode());
-                if (legacyInvalid) assertEquals(409, investigationRequest(base, retryPath, INVESTIGATION_OPERATOR,
-                        null, Map.of("requestId", requestId)).statusCode());
                 String priorPin = db.sql("SELECT pin::text FROM investigation_job WHERE job_id=:id")
                         .param("id", job).query(String.class).single();
                 var retry = investigationRequest(base, retryPath, INVESTIGATION_OPERATOR, null, retryBody);
@@ -1368,7 +1391,7 @@ class IncidentIT {
                 assertEquals(job, db.sql("SELECT retry_of FROM investigation_job WHERE job_id=:id")
                         .param("id", successor).query(UUID.class).single());
                 assertEquals(409, investigationRequest(base, retryPath, INVESTIGATION_OPERATOR, null,
-                        Map.of("requestId", UUID.randomUUID(), "providerReady", legacyInvalid)).statusCode());
+                        Map.of("requestId", UUID.randomUUID(), "providerReady", false)).statusCode());
                 assertEquals(priorState, FailureEvent.JSON.readTree(investigationRequest(base, job + "/status",
                         INVESTIGATION_OPERATOR, null, null).body()).path("state").asText());
                 job = successor;
@@ -1378,65 +1401,32 @@ class IncidentIT {
                         INVESTIGATION_OPERATOR, null, null).body());
                 assertEquals(parentTurns, db.sql("SELECT count(*) FROM investigation_turn WHERE job_id=:id")
                         .param("id", parent).query(Integer.class).single());
-                if (legacyInvalid) {
-                    assertEquals(List.of("REPAIR_EVIDENCE_ARGUMENT_INVALID", "OUTPUT_TOKEN_LIMIT",
-                                    "REPAIR_EVIDENCE_ARGUMENT_INVALID"),
-                            db.sql("""
-                                    SELECT diagnostic FROM investigation_turn
-                                    WHERE job_id=:job AND outcome='CORRECTABLE_OUTPUT' AND action IS NULL
-                                    AND receipt IS NULL AND settled_at IS NOT NULL ORDER BY step
-                                    """).param("job", job).query(String.class).list());
-                    assertEquals(1600, db.sql("SELECT output_used FROM investigation_turn WHERE job_id=:job AND step=3")
-                            .param("job", job).query(Integer.class).single());
-                    var batch = db.sql("SELECT receipt::text FROM investigation_turn WHERE job_id=:job AND step=2")
-                            .param("job", job).query(String.class).single();
-                    var children = FailureEvent.JSON.readTree(batch).path("data").path("results");
-                    assertEquals("f8", children.get(0).path("arguments").path("file").asText());
-                    assertEquals("MISSING", children.get(0).path("status").asText());
-                    assertEquals("OK", children.get(1).path("status").asText());
-                    assertEquals("f8", children.get(2).path("arguments").path("fromFile").asText());
-                    assertEquals("OUTSIDE_AUTHORIZED_SOURCE", children.get(2).path("data")
-                            .path("resolutionStatus").asText());
-                }
             }
             if (scenario.equals("transport")) {
-                assertEquals(committedReceipt, db.sql("SELECT receipt::text FROM investigation_turn WHERE job_id=:job AND step=1")
-                        .param("job", job).query(String.class).single());
-                assertEquals(List.of(1L, 2L), db.sql("SELECT fence FROM investigation_turn WHERE job_id=:job ORDER BY step")
-                        .param("job", job).query(Long.class).list());
+                assertEquals(FailureEvent.JSON.readTree(historicalReceipt), FailureEvent.JSON.readTree(
+                        db.sql("SELECT receipt::text FROM investigation_turn WHERE job_id=:job AND step=1")
+                                .param("job", job).query(String.class).single()));
             }
+            assertEquals(1, db.sql("SELECT count(*) FROM investigation_turn WHERE job_id=:job")
+                    .param("job", job).query(Integer.class).single());
             String candidatePath = "java-repair/" + job + "/candidate";
             assertEquals(401, investigationRequest(base, candidatePath, INVESTIGATOR, null, null).statusCode());
             var reply = investigationRequest(base, candidatePath, INVESTIGATION_OPERATOR, null, null);
-            if (List.of("abstain", "batchretry", "sdk", "foreign", "forged").contains(scenario)) {
-                boolean unauthorized = List.of("sdk", "foreign").contains(scenario);
-                assertEquals(unauthorized ? "BLOCKED" : "ABSTAINED", status.path("state").asText());
-                if (scenario.equals("batchretry")) {
-                    var batchReceipts = db.sql("SELECT receipt::text FROM investigation_turn WHERE job_id=:job " +
-                                    "AND action->>'tool'='REQUEST_REPAIR_EVIDENCE' ORDER BY step")
-                            .param("job", job).query(String.class).list().stream()
-                            .map(value -> FailureEvent.JSON.readValue(value, InvestigationContract.Receipt.class)).toList();
-                    long unavailableReads = batchReceipts.stream().flatMap(receipt -> {
-                                var values = receipt.data().path("results");
-                                var statuses = new java.util.ArrayList<String>();
-                                for (var value : values) statuses.add(value.path("status").asText());
-                                return statuses.stream();
-                            }).filter("OUT_OF_RANGE"::equals).count();
-                    assertEquals(2, unavailableReads, "Both unavailable child reads should be durably recorded and safely " +
-                            "repeatable; receipts=" + FailureEvent.JSON.writeValueAsString(batchReceipts)
-                            + "; turns=" + status.path("turns"));
-                    assertEquals(0, db.sql("SELECT count(*) FROM investigation_turn WHERE job_id=:job " +
-                                    "AND diagnostic='REPAIR_DUPLICATE_REQUEST'").param("job", job)
-                            .query(Integer.class).single());
+            if (List.of("abstain", "sdk", "foreign", "forged", "removed-tool", "truncated",
+                    "provider-retryable", "api-tool", "transport").contains(scenario)) {
+                assertEquals(scenario.equals("abstain") ? "ABSTAINED" : "BLOCKED", status.path("state").asText());
+                switch (scenario) {
+                    case "sdk", "foreign", "api-tool" -> {
+                        assertEquals("REPAIR_AUTHORIZATION_DENIED", status.path("diagnostic").asText());
+                        assertEquals(409, investigationRequest(base, "java-repair/retry/" + job, INVESTIGATION_OPERATOR,
+                                null, Map.of("requestId", UUID.randomUUID(), "providerReady", true)).statusCode());
+                    }
+                    case "forged" -> assertEquals("REPAIR_EDIT_INVALID", status.path("diagnostic").asText());
+                    case "removed-tool" -> assertEquals("OUTPUT_SCHEMA_INVALID", status.path("diagnostic").asText());
+                    case "truncated" -> assertEquals("OUTPUT_TOKEN_LIMIT", status.path("diagnostic").asText());
+                    case "provider-retryable" -> assertEquals("RETRYABLE", status.path("reason").asText());
+                    case "transport" -> assertEquals("TURN_LIMIT", status.path("reason").asText());
                 }
-                if (unauthorized) {
-                    assertEquals("REPAIR_AUTHORIZATION_DENIED", status.path("diagnostic").asText());
-                    assertEquals(409, investigationRequest(base, "java-repair/retry/" + job, INVESTIGATION_OPERATOR,
-                            null, Map.of("requestId", UUID.randomUUID(), "providerReady", true)).statusCode());
-                }
-                if (scenario.equals("forged")) assertEquals(1, db.sql(
-                        "SELECT count(*) FROM investigation_turn WHERE diagnostic='REPAIR_EDIT_INVALID'")
-                        .query(Integer.class).single());
                 assertEquals(409, reply.statusCode());
                 assertEquals(0, db.sql("SELECT count(*) FROM java_repair_candidate").query(Integer.class).single());
                 assertEquals(0, db.sql("SELECT count(*) FROM investigation_turn WHERE action->>'tool'='EDIT_SOURCE'")
@@ -1465,7 +1455,7 @@ class IncidentIT {
             assertEquals(0, db.sql("SELECT count(*) FROM repair_job").query(Integer.class).single());
             assertEquals(0, db.sql("SELECT count(*) FROM investigation_turn WHERE settled_at IS NULL").query(Integer.class).single());
             if (scenario.equals("selector"))
-                assertEquals(112000, db.sql("SELECT sum(cost_micro) FROM investigation_turn WHERE job_id=:id")
+                assertEquals(56000, db.sql("SELECT sum(cost_micro) FROM investigation_turn WHERE job_id=:id")
                         .param("id", job).query(Integer.class).single());
         }
     }

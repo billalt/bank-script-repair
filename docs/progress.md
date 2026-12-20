@@ -1,5 +1,13 @@
 # Project progress
 
+### C11.7 · Single-call Coding Agent · 2026-12-20
+
+- Coding consumes the verified task package and makes one structured Responses API call. The schema permits only `PATCH` or `ABSTAIN`. Investigation and deterministic evidence collection own evidence acquisition.
+- Incident Manager enforces the single reservation, binds the candidate to its package and source pins, and applies a recorded final decision on fenced recovery. On abstention it stores a `CODING_INPUT` evidence requirement against the accepted investigation and exposes it in authenticated status. The workflow preserves the original investigation and starts no automatic retry.
+- The existing independent validator, human approval, RAG eligibility, and shared rolling reservation limit remain enforced. This change requires no database migration or paid inference.
+- Verification passed 90 focused Python tests, 13 coding workflow integration cases, six investigation retry cases, the shared budget concurrency check, the dashboard build and tests, and the full offline demo. The demo produced a three-edit patch from one coding dispatch and passed independent validation and revalidation before synthetic approval and publication.
+- A read-only reconstruction using the latest live package retained 67 visible Java source lines, verified form metadata, and behavioral scope in 14,407 input units against the 15,232-unit target. The package preview was READY with nine prepared reads and an empty missing-evidence list.
+
 ### C11.7 · Stable form-repair evidence · 2026-12-20
 
 - Version 2 packages retain cited Java for the form lookup, submit control, credential entry, authentication and navigation, the locator helper's exactly-one-match check, positive and negative login tests, and the standalone CLI expectations. The validator's verified selector-only baseline overlay is separate from the pinned native accounts and transaction templates, whose element identities differ.

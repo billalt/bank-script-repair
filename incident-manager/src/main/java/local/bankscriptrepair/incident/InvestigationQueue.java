@@ -33,8 +33,10 @@ class InvestigationQueue {
     private final boolean offline;
 
     record Admission(UUID diagnosis, UUID job, int version) {}
-    record Status(String state, String reason, JsonNode result, List<Turn> turns, String diagnostic) {}
-    record Work(Pin pin, Turn turn, boolean repair) {}
+    record EvidenceRequirement(UUID codingJob, String question) {}
+    record Status(String state, String reason, JsonNode result, List<Turn> turns, String diagnostic,
+                  List<EvidenceRequirement> codingEvidenceRequirements) {}
+    record Work(Pin pin, Turn turn) {}
     record Capacity(long reservedMicro, long requestsPerMinute, long unsettledRecent) {}
     static final class LimitExceeded extends ResponseStatusException {
         final String code;
@@ -336,6 +338,7 @@ class InvestigationQueue {
                     findings(job.parent()), collectedEvidence(job.parent(), job.pin()))) throw RepairQueue.conflict();
         }
         var last = last(id);
+        if (job.parent() != null && last != null) throw new LimitExceeded("TURN_LIMIT");
         var turns = history(id);
         if (pending(turns) != null || (last != null && last.uncertainLive())) throw RepairQueue.conflict();
         int step = last == null ? 1 : last.step() + 1;
@@ -409,7 +412,8 @@ class InvestigationQueue {
                 diagnostic = reject.diagnostic;
             }
         }
-        boolean correctable = outcome == ModelOutcome.INVALID_OUTPUT && diagnostic != null && diagnostic.correctable();
+        boolean correctable = job.parent() == null && outcome == ModelOutcome.INVALID_OUTPUT
+                && diagnostic != null && diagnostic.correctable();
         jdbc.sql("""
                 UPDATE investigation_turn SET settled_at=clock_timestamp(), outcome=:outcome, action=CAST(:action AS jsonb),
                     input_used=:input,output_used=:output,diagnostic=:diagnostic,provider_status=:providerStatus WHERE ticket=:ticket
@@ -426,7 +430,7 @@ class InvestigationQueue {
             extend(id);
             return new Rejection(diagnostic, correction);
         }
-        if (outcome != ModelOutcome.SUCCESS && outcome != ModelOutcome.RETRYABLE) {
+        if (outcome != ModelOutcome.SUCCESS && (job.parent() != null || outcome != ModelOutcome.RETRYABLE)) {
             finish(id, "BLOCKED", outcome.name(), null);
         } else extend(id);
         return outcome == ModelOutcome.INVALID_OUTPUT ? new Rejection(diagnostic, null) : null;
@@ -434,30 +438,12 @@ class InvestigationQueue {
 
     private void validateAction(Job job, int step, Action action) {
         try {
-            if (action.tool() != null) {
-                boolean allowed = switch (action.tool()) {
-                    case EDIT_SOURCE, SUBMIT_PATCH, REQUEST_REPAIR_EVIDENCE -> job.parent() != null;
-                    case SUBMIT_FINDINGS, REQUEST_EVIDENCE -> job.parent() == null;
-                    default -> true;
-                };
-                if (!allowed) throw new DecisionRejected(job.parent() == null
-                        ? Diagnostic.TOOL_DECISION_INVALID : Diagnostic.REPAIR_AUTHORIZATION_DENIED);
-            }
+            if (job.parent() != null && action.tool() != Tool.SUBMIT_PATCH)
+                throw new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED);
+            if (job.parent() == null && (action.tool() == Tool.EDIT_SOURCE || action.tool() == Tool.SUBMIT_PATCH
+                    || action.tool() == Tool.REQUEST_REPAIR_EVIDENCE))
+                throw new DecisionRejected(Diagnostic.TOOL_DECISION_INVALID);
             action.validate();
-            if (action.tool() == Tool.EDIT_SOURCE)
-                JavaRepairWorkspace.validateEdit(action.args(JavaRepairWorkspace.Edit.class), parentEvidence(job),
-                        history(job.id()), job.pin(), evidence);
-            if (action.tool() == Tool.REQUEST_REPAIR_EVIDENCE) {
-                var batch = action.args(RepairEvidenceRequest.class);
-                var previous = new java.util.ArrayList<>(history(job.id()));
-                var task = storedPackage(job.id());
-                if (task != null) previous.addAll(task.additionalEvidence());
-                previous.addAll(parentEvidence(job));
-                for (var request : batch.requests()) {
-                    if (repeatedSuccessfulRepairRequest(request, previous))
-                        throw new DecisionRejected(Diagnostic.REPAIR_DUPLICATE_REQUEST);
-                }
-            }
             if (action.tool() == Tool.RECALL_EVIDENCE) {
                 var requested = action.args(EvidenceRecall.class).evidence().replaceFirst("^r-", "");
                 boolean authorized = java.util.stream.Stream.concat(history(job.id()).stream(),
@@ -467,8 +453,14 @@ class InvestigationQueue {
                 if (!authorized) throw new DecisionRejected(job.parent() == null
                         ? Diagnostic.TOOL_DECISION_INVALID : Diagnostic.REPAIR_AUTHORIZATION_DENIED);
             }
-            if (action.tool() == Tool.SUBMIT_PATCH)
-                candidate(job, action.args(JavaRepairWorkspace.Submission.class), history(job.id()));
+            if (action.tool() == Tool.SUBMIT_PATCH) {
+                var submission = action.args(JavaRepairWorkspace.Submission.class);
+                boolean patch = submission.disposition() == JavaRepairWorkspace.Disposition.PATCH;
+                if (submission.edits() == null || patch == submission.edits().isEmpty()
+                        || !patch && submission.summary() != null && submission.summary().length() > 320)
+                    throw new DecisionRejected(Diagnostic.REPAIR_SUBMISSION_INVALID);
+                candidate(job, submission, history(job.id()));
+            }
             if (action.tool() == Tool.SUBMIT_FINDINGS) {
                 var findings = action.args(Findings.class);
                 var history = history(job.id());
@@ -483,13 +475,7 @@ class InvestigationQueue {
             var diagnostic = Diagnostic.TOOL_DECISION_INVALID;
             if (action.tool() == Tool.SUBMIT_FINDINGS) diagnostic = Diagnostic.FINDINGS_INVALID;
             if (job.parent() != null) {
-                diagnostic = action.tool() == null ? Diagnostic.OUTPUT_SCHEMA_INVALID : switch (action.tool()) {
-                    case REQUEST_REPAIR_EVIDENCE, READ_SOURCE, READ_SDK, SEARCH_SOURCE, RESOLVE_SOURCE, SNAPSHOT, COMPARE
-                        -> Diagnostic.REPAIR_EVIDENCE_ARGUMENT_INVALID;
-                    case EDIT_SOURCE -> Diagnostic.REPAIR_EDIT_INVALID;
-                    case SUBMIT_PATCH -> Diagnostic.REPAIR_SUBMISSION_INVALID;
-                    default -> Diagnostic.REPAIR_AUTHORIZATION_DENIED;
-                };
+                diagnostic = Diagnostic.REPAIR_SUBMISSION_INVALID;
             }
             throw new DecisionRejected(diagnostic);
         }
@@ -500,9 +486,10 @@ class InvestigationQueue {
         var job = owns(id, lease);
         var turns = history(id);
         var turn = turns.stream().filter(t -> t.ticket().equals(ticket)).findFirst().orElseThrow(RepairQueue::conflict);
-        if (turn.receipt() == null && !turn.equals(pending(turns))) throw RepairQueue.conflict();
+        if (turn.receipt() == null && (!turn.equals(pending(turns))
+                || job.parent() != null && turn.action().tool() != Tool.SUBMIT_PATCH)) throw RepairQueue.conflict();
         extend(id);
-        return new Work(job.pin(), turn, job.parent() != null);
+        return new Work(job.pin(), turn);
     }
 
     @Transactional
@@ -511,7 +498,8 @@ class InvestigationQueue {
         var turns = history(id);
         var turn = turns.stream().filter(t -> ticket.equals(t.ticket())).findFirst().orElseThrow(RepairQueue::conflict);
         if (turn.receipt() != null) return turn.receipt();
-        if (!turn.equals(pending(turns))) throw RepairQueue.conflict();
+        if (!turn.equals(pending(turns)) || job.parent() != null && turn.action().tool() != Tool.SUBMIT_PATCH)
+            throw RepairQueue.conflict();
         if (turn.action().tool() == Tool.REQUEST_EVIDENCE) {
             var request = turn.action().args(Request.class);
             jdbc.sql("""
@@ -542,6 +530,13 @@ class InvestigationQueue {
         if (candidate != null) {
             jdbc.sql("INSERT INTO java_repair_candidate(job_id,candidate) VALUES (:id,CAST(:candidate AS jsonb))")
                     .param("id", job.id()).param("candidate", FailureEvent.JSON.writeValueAsString(candidate)).update();
+        } else {
+            // Route the requirement to the accepted investigation without changing its findings or dispatching a model.
+            jdbc.sql("""
+                    INSERT INTO investigation_evidence_request(request_id,job_id,kind,question)
+                    VALUES (:ticket,:parent,'CODING_INPUT',left(:question,320))
+                    """).param("ticket", turn.ticket()).param("parent", job.parent())
+                    .param("question", submission.summary()).update();
         }
         finish(job.id(), candidate == null ? "ABSTAINED" : "COMPLETED", null, json(submission));
         return receipt;
@@ -668,13 +663,20 @@ class InvestigationQueue {
         var run = pin.anchor().run();
         if (!evidence.authorizes(run.bankId(), run.artifactDigest(), pin.source())) throw RepairQueue.conflict();
         var turns = history(id);
+        var requirements = jdbc.sql("""
+                SELECT t.job_id, r.question FROM investigation_evidence_request r
+                JOIN investigation_turn t ON t.ticket=r.request_id
+                WHERE r.job_id=:id AND r.kind='CODING_INPUT'
+                ORDER BY r.created_at DESC LIMIT 16
+                """).param("id", id).query((row, n) ->
+                        new EvidenceRequirement(row.getObject(1, UUID.class), row.getString(2))).list();
         return jdbc.sql("""
                 SELECT state,reason,result::text,
                     (SELECT diagnostic FROM investigation_turn WHERE job_id=:id ORDER BY step DESC LIMIT 1)
                 FROM investigation_job WHERE job_id=:id
                 """)
                 .param("id", id).query((r,n) -> new Status(r.getString(1), r.getString(2),
-                        decode(r.getString(3), JsonNode.class), turns, r.getString(4)))
+                        decode(r.getString(3), JsonNode.class), turns, r.getString(4), requirements))
                 .optional().orElseThrow(RepairQueue::conflict);
     }
 

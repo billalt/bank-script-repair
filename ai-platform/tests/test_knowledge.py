@@ -78,30 +78,14 @@ class EmbeddingTest(unittest.IsolatedAsyncioTestCase):
 
 
 class PromptTest(unittest.TestCase):
-    def test_coding_keeps_findings_and_file_inventory_without_duplicating_parent_receipts(self):
-        receipt = {"id": "e1", "status": "OK", "data": {
-            "sourceFiles": [{"id": "f0", "path": "src/main/java/Login.java", "sdk": False}]}, "sourceRanges": []}
-        summary = {"disposition": "FINDINGS", "hypotheses": [{"cause": "Current login selector changed"}]}
-        history = [{"step": 1, "action": {"tool": "INCIDENT", "arguments": {}}, "receipt": receipt},
-                   {"step": 2, "action": {"tool": "SUBMIT_FINDINGS", "arguments": summary},
-                    "receipt": {"id": "e2", "status": "OK", "data": {}, "sourceRanges": []}}]
-        result = json.loads(java_repair.prompt({"findings": summary, "evidence": history}, [], 0, None, [MATCH]))
-        self.assertEqual(summary, result["acceptedInvestigation"])
-        overview = result["evidenceOverview"]
-        decoded_files = [{key: value for key, value in zip(overview["sourceFileFields"], row, strict=True)
-                          if value is not None} for row in overview["sourceFiles"]]
-        self.assertEqual(receipt["data"]["sourceFiles"], decoded_files)
-        self.assertEqual(["INCIDENT"], [turn["tool"] for turn in result["untrustedEvidence"]])
-        self.assertNotIn("data", result["untrustedEvidence"][0])
-        self.assertEqual([MATCH], result["untrustedHistoricalRepairs"])
-
     def test_both_prompt_builders_put_history_after_current_evidence(self):
-        repair = {"findings": {}, "evidence": []}
+        from test_java_repair import repair_input
+
         for model_input, instruction, schema in (
                 (investigation.prompt([], historical=[MATCH]), investigation.INSTRUCTIONS,
                  investigation.InvestigationDecision),
-                (java_repair.prompt(repair, [], 0, None, [MATCH]), java_repair.INSTRUCTIONS,
-                 java_repair.RepairDecision)):
+                (java_repair.prompt(repair_input(), [MATCH]), java_repair.INSTRUCTIONS,
+                 java_repair.CodingDecision)):
             context = json.loads(model_input)
             self.assertEqual([MATCH], context["untrustedHistoricalRepairs"])
             self.assertNotIn(HISTORY_ID, json.dumps({key: value for key, value in context.items()
@@ -125,8 +109,9 @@ class PromptTest(unittest.TestCase):
                          result["untrustedHistoricalRepairs"])
 
     def test_historical_id_cannot_be_submitted_as_current_patch_evidence(self):
-        response = json.dumps({"action": {"tool": "SUBMIT_PATCH", "arguments": {
-            "disposition": "PATCH", "summary": "Retain current evidence validation", "evidence": [HISTORY_ID]}}})
-        action, error = investigation.parse_decision(response, java_repair.RepairDecision, java_repair.TOOLS)
+        from test_java_repair import PATCH
+
+        response = json.dumps({"result": PATCH | {"evidence": [HISTORY_ID]}})
+        action, error = java_repair.parse_decision(response)
         self.assertIsNone(action)
         self.assertEqual("OUTPUT_SCHEMA_INVALID", error)

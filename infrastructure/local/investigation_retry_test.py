@@ -74,12 +74,11 @@ def main():
                     timeout=600,
                 )
                 if transport_only:
-                    print("Transport regression passed: >8192-byte committed receipt, lost HTTP response, "
-                          "fenced reclaim, reused receipt and one next model reservation")
+                    print("Transport regression passed: fenced reclaim reads the historical >8192-byte coding "
+                          "receipt without replaying the tool or reserving a second model call")
                     return
-                print("Coding workflow integration passed: one-dispatch PATCH, bounded batched evidence, "
-                      "legacy invalid-output retry, Responses API mock transport, durable corrections, "
-                      "pinned candidate construction and independent Java oracle")
+                print("Coding workflow integration passed: one dispatch, Responses API mock transport, "
+                      "fenced recovery, durable abstention handoff, pinned candidates and independent Java oracle")
                 method = "IncidentIT#terminalInvestigationRetryCreatesIdempotentAttemptWithSameEvidenceAndZeroOfflineReservation"
                 stack.cmd(
                     ["./mvnw", "-B", "-pl", "incident-manager", "-am", "-Pdocker-it",

@@ -55,7 +55,7 @@ final class InvestigationContract {
             case "CONTEXT_LIMIT", "TURN_LIMIT", "CORRECTION_EXHAUSTED" -> true;
             case "WORKER_LIMIT" -> turns < MAX_TURNS;
             case "INVALID_OUTPUT" -> turns > 0 && providerReady && legacyRepairDiagnostic;
-            case "PROVIDER_FAILED" -> turns > 0 && providerReady;
+            case "PROVIDER_FAILED", "RETRYABLE" -> turns > 0 && providerReady;
             case "BUDGET_LIMIT", "CODING_EVIDENCE_MISSING", "INVALID_RESTORED_STATE" -> providerReady;
             default -> false;
         };
