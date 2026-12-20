@@ -92,10 +92,10 @@ class InvestigationController {
     }
 
     @PostMapping("/claim")
-    ResponseEntity<Claim> claim(HttpServletRequest request) {
+    ResponseEntity<byte[]> claim(HttpServletRequest request) {
         authorize(request, worker);
         var claimed = nextClaim(false);
-        return claimed == null ? ResponseEntity.noContent().build() : noStore(claimed.claim());
+        return claimed == null ? ResponseEntity.noContent().build() : claimResponse(claimed.claim());
     }
 
     @PostMapping("/java-repair/admit/{investigation}")
@@ -105,6 +105,16 @@ class InvestigationController {
         return noStore(queue.admitRepair(investigation));
     }
 
+    @GetMapping("/java-repair/{id}/package-preview")
+    ResponseEntity<Map<String, Object>> packagePreview(@PathVariable("id") UUID id, HttpServletRequest request) {
+        authorize(request, operator);
+        var task = queue.previewPackage(id);
+        return noStore(Map.of("readinessStatus", task.readinessStatus(), "missingEvidence", task.missingEvidence(),
+                "sourceRevision", task.sourceRevision(), "artifactDigest", task.artifactDigest(),
+                "activationEpoch", task.activationEpoch(), "investigationId", task.investigationId(),
+                "preparedReads", task.additionalEvidence().size()));
+    }
+
     @GetMapping("/java-repair/{id}/candidate")
     ResponseEntity<JavaRepairWorkspace.Candidate> candidate(@PathVariable("id") UUID id, HttpServletRequest request) {
         authorize(request, operator);
@@ -112,10 +122,10 @@ class InvestigationController {
     }
 
     @PostMapping("/java-repair/claim")
-    ResponseEntity<RepairClaim> claimRepair(HttpServletRequest request) {
+    ResponseEntity<byte[]> claimRepair(HttpServletRequest request) {
         authorize(request, worker);
         var claimed = nextClaim(true);
-        return claimed == null ? ResponseEntity.noContent().build() : noStore(claimed);
+        return claimed == null ? ResponseEntity.noContent().build() : claimResponse(claimed);
     }
 
     private RepairClaim nextClaim(boolean repair) {
@@ -162,20 +172,20 @@ class InvestigationController {
     }
 
     @PostMapping("/{id}/advance")
-    ResponseEntity<Receipt> advance(@PathVariable("id") UUID id, HttpServletRequest request) {
+    ResponseEntity<byte[]> advance(@PathVariable("id") UUID id, HttpServletRequest request) {
         var lease = lease(request);
         var input = body(request, Advance.class);
         require(input.ticket() != null);
         if (!readers.tryAcquire()) throw unavailable();
         try {
             var work = queue.work(id, lease, input.ticket());
-            if (work.turn().receipt() != null) return noStore(work.turn().receipt());
+            if (work.turn().receipt() != null) return jsonResponse(InvestigationQueue.receiptBytes(work.turn().receipt()));
             var action = work.turn().action();
             var receipt = action.tool() == Tool.EDIT_SOURCE || action.tool() == Tool.SUBMIT_PATCH
                     ? JavaRepairWorkspace.receipt("e" + work.turn().step(), action)
                     : action.tool() == Tool.REQUEST_REPAIR_EVIDENCE ? evidence.executeRepairBatch(work)
                     : evidence.execute(work);
-            return noStore(queue.complete(id, lease, work.turn().ticket(), receipt));
+            return jsonResponse(InvestigationQueue.receiptBytes(queue.complete(id, lease, work.turn().ticket(), receipt)));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw unavailable();
@@ -234,6 +244,18 @@ class InvestigationController {
         }
     }
 
+    private static ResponseEntity<byte[]> claimResponse(Object claim) {
+        byte[] encoded = FailureEvent.JSON.writeValueAsBytes(claim);
+        if (encoded.length > CLAIM_RESPONSE_BYTES)
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "TRANSPORT_RESPONSE_LIMIT");
+        return jsonResponse(encoded);
+    }
+
+    private static ResponseEntity<byte[]> jsonResponse(byte[] encoded) {
+        return ResponseEntity.ok().contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                .header("Cache-Control", "no-store").body(encoded);
+    }
+
     static <T> ResponseEntity<T> noStore(T value) {
         return ResponseEntity.ok().header("Cache-Control", "no-store").body(value);
     }
@@ -245,6 +267,10 @@ class InvestigationController {
             response.header("Investigation-Diagnostic", rejected.diagnostic.name());
             return response.body(Map.of("code", rejected.diagnostic.name()));
         }
+        String reason = error.getReason();
+        if ("TRANSPORT_RESPONSE_LIMIT".equals(reason) || "LEASE_EXPIRED".equals(reason)
+                || "ABSOLUTE_DEADLINE_EXCEEDED".equals(reason))
+            return response.header("Investigation-Diagnostic", reason).body(Map.of("code", reason));
         return response.body(Map.of("code", "INVESTIGATION_REQUEST_REJECTED"));
     }
 

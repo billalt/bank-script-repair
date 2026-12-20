@@ -545,10 +545,15 @@ def workflow(stack, report, live, cleanup):
         candidate = parse(base_url + "java-repair/admit/" + job, token=operator, method="POST")["job"]
         info["candidate"] = candidate
         agent_stage(stack, True, candidate, info, live)
+        package = stack.db("SELECT package_id,package_digest,manifest->>'readinessStatus',"
+                           "jsonb_array_length(manifest->'additionalEvidence') FROM coding_task_package "
+                           f"WHERE coding_job='{uuid.UUID(candidate)}'")
+        package_id, package_digest, readiness, reads = package.split("|")
+        require(readiness == "READY" and int(reads) > 0, "Coding did not use a ready enriched task package")
+        info.update(package=package_id, packageDigest=package_digest, preparedSourceReads=int(reads))
         if not live:
-            require(info["diagnostics"] == ["REPAIR_EVIDENCE_ARGUMENT_INVALID"]
-                    and info["tools"] == ["REQUEST_REPAIR_EVIDENCE:OK", "SUBMIT_PATCH:OK"],
-                    "Coding did not record the expected correction, evidence receipt and patch")
+            require(info["diagnostics"] == [] and info["tools"] == ["SUBMIT_PATCH:OK"],
+                    "The prepared coding task did not produce an immediate patch")
         coding_status = parse(base_url + candidate + "/status", token=operator)
         info.update(jobState=coding_status["state"], jobReason=coding_status.get("reason"),
                     lastDiagnostic=coding_status.get("diagnostic"))

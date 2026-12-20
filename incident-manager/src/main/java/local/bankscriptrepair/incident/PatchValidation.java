@@ -84,7 +84,7 @@ class PatchValidation {
                   AND v.candidate_hash=encode(sha256(convert_to(c.candidate::text,'UTF8')),'hex')
                 RETURNING v.claim_key,v.profile,c.candidate::text
                 """).query((r, i) -> new Claim(r.getObject(1, UUID.class), Profile.valueOf(r.getString(2)),
-                        FailureEvent.JSON.readValue(r.getString(3), JavaRepairWorkspace.Candidate.class)))
+                        JavaRepairWorkspace.decodeCandidate(r.getString(3))))
                 .optional().orElse(null);
     }
 

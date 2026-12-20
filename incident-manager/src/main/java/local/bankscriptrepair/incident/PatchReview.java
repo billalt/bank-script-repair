@@ -112,7 +112,7 @@ class PatchReview {
         if (sha.equals(original.diffSha256())) throw RepairQueue.conflict();
         var revised = new JavaRepairWorkspace.Candidate(original.version(), change.request(), original.investigation(),
                 original.incident(), original.epoch(), original.source(), change.summary(), original.evidence(),
-                change.files(), sha, change.diff());
+                change.files(), sha, change.diff(), original.codingPackageDigest());
         var encoded = FailureEvent.JSON.writeValueAsString(revised);
         if (encoded.getBytes(StandardCharsets.UTF_8).length > 61000) throw RepairQueue.invalid();
         int inserted = jdbc.sql("""

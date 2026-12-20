@@ -62,11 +62,12 @@ case "${1:-help}" in
         ./run.sh dashboard test
         exec python3 -B infrastructure/local/investigation_retry_test.py
         ;;
-      *) echo "Usage: ./run.sh investigation test" >&2; exit 2 ;;
+      transport-test) exec python3 -B infrastructure/local/investigation_retry_test.py --transport-only ;;
+      *) echo "Usage: ./run.sh investigation test|transport-test" >&2; exit 2 ;;
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|knowledge prepare|smoke|index|test|investigation test|help"
+    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|knowledge prepare|smoke|index|test|investigation test|transport-test|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

@@ -21,6 +21,31 @@ import static org.junit.jupiter.api.Assertions.*;
 class InvestigationSourceDiscoveryTest {
     @TempDir Path temporary;
 
+    @Test void pinnedFormMetadataRequiresUniqueShapeAndTrustedFormIdentity() {
+        String sanitized = """
+                <body><form id="new-form"><label><input id="ngwi-alias-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"></label><button id="ngwi-alias-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"></button></form></body>
+                """;
+        String fixture = """
+                <form id="new-form" method="post" action="/login"><label><input type="password" value="never-copy"></label><button type="submit">OK</button></form>
+                """;
+        var template = new VerifiedFormEvidence.Template("templates/layout.html", "a".repeat(64), fixture);
+        var result = VerifiedFormEvidence.describe(sanitized, true, List.of(template)).getFirst();
+        assertEquals("PINNED_TEMPLATE_STRUCTURE_MATCH", result.provenance());
+        assertEquals("post", result.method());
+        assertEquals("/login", result.action());
+        assertEquals(List.of("password", "submit"), result.controls().stream().map(VerifiedFormEvidence.Control::type).toList());
+        assertTrue(result.controls().stream().allMatch(control -> control.trustedId() == null));
+        assertFalse(FailureEvent.JSON.writeValueAsString(result).contains("never-copy"));
+        assertNull(VerifiedFormEvidence.describe(sanitized, false, List.of(template)).getFirst().method());
+        assertTrue(VerifiedFormEvidence.describe(sanitized + sanitized, true, List.of(template)).stream()
+                .allMatch(form -> form.trustedId() == null && form.method() == null));
+        assertNull(VerifiedFormEvidence.describe(sanitized, true, List.of(template, template)).getFirst().method());
+        assertNull(VerifiedFormEvidence.describe(sanitized.replace("<label>", "<div>").replace("</label>", "</div>"),
+                true, List.of(template)).getFirst().method());
+        assertTrue(VerifiedFormEvidence.sameControls(sanitized, sanitized.replace("new-form", "old-form")));
+        assertFalse(VerifiedFormEvidence.sameControls(sanitized, sanitized.replace("aaaa", "bbbb")));
+    }
+
     @Test void collectorSelectorMetadataSurvivesHtmlPreviewLimitWithoutTrustingAliasesOrRedactedValues() {
         String trusted = "current-login-form";
         var executable = List.of(trusted, "current-user-control", "current-password-control", "current-submit-control");

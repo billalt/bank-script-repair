@@ -1195,7 +1195,7 @@ class IncidentIT {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"selector", "compact", "batch", "batchretry", "codingretry", "invalidretry", "multi", "behavior", "abstain", "sdk", "foreign", "forged"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"selector", "compact", "batch", "batchretry", "transport", "codingretry", "invalidretry", "multi", "behavior", "abstain", "sdk", "foreign", "forged"})
     @EnabledIfEnvironmentVariable(named = "COMPONENT11_PYTHON", matches = ".+")
     void javaRepairProducesOnlyFencedAndApplicableCandidates(String scenario,
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
@@ -1242,13 +1242,19 @@ class IncidentIT {
         }
         if (scenario.equals("selector")) html = html.replace("</form>",
                 "<input name=\"ngwi-alias-" + "a".repeat(32) + "\"></form>");
+        var longSelectors = java.util.stream.IntStream.range(0, 19)
+                .mapToObj(i -> "trusted-element-" + "s".repeat(36) + i).toList();
+        if (scenario.equals("transport"))
+            html = html.replace("</body>", longSelectors.stream().map(id -> "<div id=\"" + id + "\"></div>")
+                    .collect(java.util.stream.Collectors.joining()) + "</body>");
         boolean pagination = scenario.equals("behavior");
         try (var snapshot = new EvidenceFixture(now(), "<body><div></div></body>", html,
                      pagination ? BankOperation.GET_TRANSACTIONS : BankOperation.LOGIN,
                      pagination ? PageRole.TRANSACTIONS : PageRole.LOGIN_FORM);
              var app = investigationApp(root, snapshot, 900000, sources, true)) {
-            var trustedSelectors = java.util.Set.of("replacement-form", "account-current", "confirm-current");
-            if (List.of("selector", "compact", "batch", "codingretry", "invalidretry", "multi").contains(scenario)) {
+            var trustedSelectors = new java.util.HashSet<>(List.of("replacement-form", "account-current", "confirm-current"));
+            trustedSelectors.addAll(longSelectors);
+            if (List.of("selector", "compact", "batch", "transport", "codingretry", "invalidretry", "multi").contains(scenario)) {
                 assertTrue(DomSanitizer.verifiesSelectorPolicy(snapshot.failureHtml, trustedSelectors));
                 snapshot.selectorPolicy = DomSanitizer.SELECTOR_POLICY_V1;
             }
@@ -1308,6 +1314,19 @@ class IncidentIT {
                         .param("id", job).update();
                 assertEquals(409, investigationRequest(base, job + "/advance", INVESTIGATOR, lease,
                         new InvestigationContract.Advance(ticket)).statusCode());
+                process.environment().put("C113_TEST_PHASE", "recover");
+            }
+            String committedReceipt = null;
+            if (scenario.equals("transport")) {
+                process.environment().put("C113_TEST_PHASE", "lose-committed-response");
+                runOfflineWorkflow(process);
+                committedReceipt = db.sql("SELECT receipt::text FROM investigation_turn WHERE job_id=:job AND step=1")
+                        .param("job", job).query(String.class).single();
+                assertTrue(committedReceipt.getBytes(StandardCharsets.UTF_8).length > 8192);
+                assertEquals(1, db.sql("SELECT count(*) FROM investigation_turn WHERE job_id=:job")
+                        .param("job", job).query(Integer.class).single());
+                db.sql("UPDATE investigation_job SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=:id")
+                        .param("id", job).update();
                 process.environment().put("C113_TEST_PHASE", "recover");
             }
             boolean legacyInvalid = scenario.equals("invalidretry");
@@ -1380,6 +1399,12 @@ class IncidentIT {
                             .path("resolutionStatus").asText());
                 }
             }
+            if (scenario.equals("transport")) {
+                assertEquals(committedReceipt, db.sql("SELECT receipt::text FROM investigation_turn WHERE job_id=:job AND step=1")
+                        .param("job", job).query(String.class).single());
+                assertEquals(List.of(1L, 2L), db.sql("SELECT fence FROM investigation_turn WHERE job_id=:job ORDER BY step")
+                        .param("job", job).query(Long.class).list());
+            }
             String candidatePath = "java-repair/" + job + "/candidate";
             assertEquals(401, investigationRequest(base, candidatePath, INVESTIGATOR, null, null).statusCode());
             var reply = investigationRequest(base, candidatePath, INVESTIGATION_OPERATOR, null, null);
@@ -1423,6 +1448,8 @@ class IncidentIT {
                 assertEquals(1, candidate.version());
                 assertEquals(job, candidate.job());
                 assertEquals(parent, candidate.investigation());
+                assertEquals(db.sql("SELECT package_digest FROM coding_task_package WHERE coding_job=:job")
+                        .param("job", job).query(String.class).single(), candidate.codingPackageDigest());
                 assertEquals("c".repeat(40), candidate.source().commit());
                 assertEquals(ReleaseEvidence.sha256(candidate.diff().getBytes(StandardCharsets.UTF_8)), candidate.diffSha256());
                 assertEquals(scenario.equals("multi") ? 3 : 1, candidate.files().size());

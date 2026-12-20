@@ -20,6 +20,14 @@ final class InvestigationContract {
     static final int INPUT_CAP = 16000;
     static final int OUTPUT_CAP = 1600;
 
+    static final int MAX_REPAIR_READS = 3;
+    static final int TOOL_RECEIPT_BYTES = 6_500;
+    // Three complete child receipts, repeated citation ranges, and the validated request envelope.
+    static final int ADVANCE_RESPONSE_BYTES = 24_576;
+    // A coding claim can contain two histories (coding and parent), two collector
+    // packets, the source catalog, and the package manifest.
+    static final int CLAIM_RESPONSE_BYTES = 2 * MAX_TURNS * (8_192 + ADVANCE_RESPONSE_BYTES + 256) + 131_072;
+
     static boolean retryableInvestigationAttempt(String state, String reason, int turns, boolean settled,
                                                   boolean providerReady) {
         if ("EXPIRED".equals(state) || "ABSTAINED".equals(state)) return true;
@@ -48,6 +56,7 @@ final class InvestigationContract {
             case "WORKER_LIMIT" -> turns < MAX_TURNS;
             case "INVALID_OUTPUT" -> turns > 0 && providerReady && legacyRepairDiagnostic;
             case "PROVIDER_FAILED" -> turns > 0 && providerReady;
+            case "CODING_EVIDENCE_MISSING", "INVALID_RESTORED_STATE" -> providerReady;
             default -> false;
         };
     }
@@ -72,7 +81,7 @@ final class InvestigationContract {
     enum RequestKind { RUN_OBSERVATIONS, BASELINE, SOURCE, BEHAVIORAL_ORACLE }
     enum Disposition { FINDINGS, ABSTAIN }
     enum StopReason { CONTEXT_LIMIT, TURN_LIMIT, CORRECTION_EXHAUSTED, BUDGET_LIMIT, RATE_LIMIT,
-        CONCURRENCY_LIMIT, PROVIDER_SCHEMA_INVALID }
+        CONCURRENCY_LIMIT, PROVIDER_SCHEMA_INVALID, INVALID_RESTORED_STATE }
     enum ModelOutcome { SUCCESS, RETRYABLE, REFUSAL, INVALID_OUTPUT, PROVIDER_FAILED }
     enum Diagnostic {
         PROVIDER_MODEL, PROVIDER_CONNECTION, PROVIDER_HTTP_RETRYABLE, PROVIDER_HTTP_TERMINAL,
@@ -118,7 +127,7 @@ final class InvestigationContract {
     record RepairClaim(Claim claim, RepairContext repair) {}
     record RepairContext(UUID investigation, Findings findings, List<Turn> evidence,
                          InvestigationEvidence.Packet collectedEvidence,
-                         List<InvestigationEvidence.SourceFile> sourceFiles) {}
+                         List<InvestigationEvidence.SourceFile> sourceFiles, CodingTaskPackage taskPackage) {}
     record Correction(Diagnostic diagnostic, int remainingAttempts) {}
     record Rejection(Diagnostic diagnostic, Correction correction) {}
     record Ticket(UUID ticket, int step, int inputCap, int outputCap) {}
@@ -212,7 +221,11 @@ final class InvestigationContract {
     record Fact(String statement, List<String> evidence) {}
     record Hypothesis(String cause, String impact, List<String> evidence, List<String> counterEvidence,
                       List<SourceCitation> source) {}
-    record RepairStep(String change, String test, List<SourceCitation> source) {}
+    record RepairStep(String change, String test, List<SourceCitation> source, String preserve, String negativeTest) {
+        RepairStep(String change, String test, List<SourceCitation> source) {
+            this(change, test, source, null, null);
+        }
+    }
     record Findings(Disposition disposition, List<Fact> facts, List<Hypothesis> hypotheses,
                     List<String> unresolved, List<RepairStep> plan) {}
     record Action(Tool tool, JsonNode arguments) {
@@ -252,7 +265,7 @@ final class InvestigationContract {
                 case REQUEST_REPAIR_EVIDENCE -> {
                     var batch = args(RepairEvidenceRequest.class);
                     text(batch.question(), 320);
-                    require(batch.requests() != null && !batch.requests().isEmpty() && batch.requests().size() <= 3);
+                    require(batch.requests() != null && !batch.requests().isEmpty() && batch.requests().size() <= MAX_REPAIR_READS);
                     var signatures = new HashSet<String>();
                     for (var request : batch.requests()) {
                         require(request != null);
@@ -267,11 +280,21 @@ final class InvestigationContract {
 
         <T> T args(Class<T> type) {
             try {
-                return FailureEvent.JSON.treeToValue(arguments, type);
+                return FailureEvent.JSON.treeToValue(type == Findings.class ? findingsWithDefaults(arguments) : arguments, type);
             } catch (tools.jackson.core.JacksonException e) {
                 throw RepairQueue.invalid();
             }
         }
+    }
+
+    static JsonNode findingsWithDefaults(JsonNode findings) {
+        var normalized = findings.deepCopy();
+        for (var step : normalized.path("plan")) {
+            if (!(step instanceof tools.jackson.databind.node.ObjectNode object)) continue;
+            if (!object.has("preserve")) object.putNull("preserve");
+            if (!object.has("negativeTest")) object.putNull("negativeTest");
+        }
+        return normalized;
     }
 
     static void validateFindings(Findings f, List<Turn> history) {
@@ -323,6 +346,8 @@ final class InvestigationContract {
             requireFinding(!step.change().contains("ngwi-alias-") && !step.change().contains("```"),
                     Diagnostic.FINDINGS_TEXT_UNSAFE);
             findingText(step.test());
+            if (step.preserve() != null) findingText(step.preserve());
+            if (step.negativeTest() != null) findingText(step.negativeTest());
             source(step.source(), history, packet, true);
         }
     }

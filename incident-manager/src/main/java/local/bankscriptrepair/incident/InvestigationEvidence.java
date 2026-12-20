@@ -55,6 +55,8 @@ class InvestigationEvidence {
     record SourceVisit(Entry file, String className, int depth, List<Integer> anchors, String caller) {}
     private record ResolveVisit(Entry file, String className, int depth) {}
     private static final int MAX_FILES = 32;
+    @Value("${incident.investigation.behavioral-template-root:}")
+    private String behavioralTemplateRoot = "";
     private final int maxFiles;
     private final int maxInitialFiles;
     private final int maxDepth;
@@ -722,7 +724,7 @@ class InvestigationEvidence {
         return sha256(FailureEvent.JSON.writeValueAsBytes(canonical(FailureEvent.JSON.valueToTree(unsigned))));
     }
 
-    private static tools.jackson.databind.JsonNode canonical(tools.jackson.databind.JsonNode value) {
+    static tools.jackson.databind.JsonNode canonical(tools.jackson.databind.JsonNode value) {
         if (value.isObject()) {
             var result = FailureEvent.JSON.createObjectNode();
             var names = new ArrayList<String>();
@@ -909,6 +911,57 @@ class InvestigationEvidence {
         } catch (Exception unavailable) {
             add(items, kind, "UNAVAILABLE", revision, manifest, ref.contentSha256(), null, 0, 0, Map.of());
         }
+    }
+
+    record FormEvidence(List<VerifiedFormEvidence.Form> current, List<VerifiedFormEvidence.Form> baseline,
+                        boolean unchangedSanitizedControls) {}
+
+    FormEvidence verifiedForms(Pin pin) {
+        var current = verifiedFormSnapshot(pin.anchor());
+        var baseline = verifiedFormSnapshot(pin.baseline());
+        List<VerifiedFormEvidence.Template> templates;
+        try {
+            templates = behavioralTemplates(pin.source());
+        } catch (IOException | IllegalArgumentException unavailable) {
+            templates = List.of();
+        }
+        String left = current == null ? "" : new String(current.html(), StandardCharsets.US_ASCII);
+        String right = baseline == null ? "" : new String(baseline.html(), StandardCharsets.US_ASCII);
+        boolean currentVerified = current != null && current.verifiedSelectorPolicy();
+        boolean baselineVerified = baseline != null && baseline.verifiedSelectorPolicy();
+        return new FormEvidence(VerifiedFormEvidence.describe(left, currentVerified, templates),
+                VerifiedFormEvidence.describe(right, baselineVerified, templates),
+                currentVerified && baselineVerified && VerifiedFormEvidence.sameControls(left, right));
+    }
+
+    private SnapshotEvidenceClient.VerifiedSnapshot verifiedFormSnapshot(EvidenceReference ref) {
+        if (ref == null) return null;
+        try {
+            return snapshots.verifiedSnapshot(ref);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private List<VerifiedFormEvidence.Template> behavioralTemplates(ReleaseEvidence.Source source) throws IOException {
+        if (repository == null || !behavioralTemplateRoot.matches("[a-z0-9][a-z0-9/_-]{1,120}/")) return List.of();
+        var root = behavioralTemplateRoot;
+        var templates = new ArrayList<VerifiedFormEvidence.Template>();
+        var tree = git(List.of("ls-tree", "-r", "-z", source.commit(), "--", root), 65_536);
+        for (var row : new String(tree, StandardCharsets.UTF_8).split(String.valueOf((char) 0))) {
+            int tab = row.indexOf('\t');
+            if (tab < 0 || !row.substring(0, tab).matches("100644 blob [a-f0-9]{40,64}")) continue;
+            String path = row.substring(tab + 1);
+            if (!path.startsWith(root) || !path.substring(root.length()).matches("[a-zA-Z0-9_/.-]{1,160}\\.html"))
+                continue;
+            if (templates.size() == 32) return List.of();
+            var bytes = git(List.of("show", source.commit() + ":" + path), 24_576);
+            templates.add(new VerifiedFormEvidence.Template(path, sha256(bytes), FailureEvent.utf8(bytes)));
+        }
+        return List.copyOf(templates);
     }
 
     static List<DomSanitizer.SelectorToken> selectorMetadata(String verifiedSanitizedHtml, boolean verifiedPolicy) {
@@ -1337,7 +1390,7 @@ class InvestigationEvidence {
 
     private static Receipt receipt(String id, String status, Object data, List<SourceRange> ranges) {
         var result = new Receipt(id, status, FailureEvent.JSON.valueToTree(data), ranges);
-        if (FailureEvent.JSON.writeValueAsBytes(result).length <= 6500) return result;
+        if (FailureEvent.JSON.writeValueAsBytes(result).length <= TOOL_RECEIPT_BYTES) return result;
         return new Receipt(id, "TOOL_OUTPUT_LIMIT", FailureEvent.JSON.valueToTree(Map.of()), List.of());
     }
 }

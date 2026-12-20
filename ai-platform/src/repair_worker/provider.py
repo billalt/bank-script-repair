@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal, Protocol
@@ -150,7 +151,10 @@ class OpenAIProvider:
         usage = response.usage
         details = getattr(usage, "input_tokens_details", None)
         output_details = getattr(usage, "output_tokens_details", None)
-        audit = dict(request_id=response._request_id,
+        request_id = response._request_id
+        audit = dict(request_id=request_id if isinstance(request_id, str)
+                     and re.fullmatch(r"req_[A-Za-z0-9]{1,96}", request_id) else None,
+                     provider_status=_response_status.get(),
                      input_tokens=usage.input_tokens if usage else None,
                      output_tokens=usage.output_tokens if usage else None,
                      cached_input_tokens=details.cached_tokens if details else None,

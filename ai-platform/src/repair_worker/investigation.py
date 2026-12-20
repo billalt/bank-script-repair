@@ -102,6 +102,8 @@ class RepairStep(Strict):
     change: str = Field(min_length=1, max_length=320)
     test: str = Field(min_length=1, max_length=320)
     source: list[Cite] = Field(min_length=1, max_length=3)
+    preserve: str | None = Field(default=None, min_length=1, max_length=320)
+    negativeTest: str | None = Field(default=None, min_length=1, max_length=320)
 
 
 class Findings(Strict):
@@ -218,7 +220,8 @@ INSTRUCTIONS = (
     "preserve authentication, and do not use history as current evidence. Separate facts, hypotheses, counter-evidence "
     "and unresolved questions. Findings need runtime support and source citations for each hypothesis/plan item. Use "
     "distinct references and disjoint support/counter-evidence. Keep prose single-line and <=320 UTF-8 bytes. Plans "
-    "state a Java change and independent test. Abstention requires a concrete unresolved question and empty plan. "
+    "state a Java change, independent positive test, preserved behavior, and a negative test where relevant. Use null "
+    "when preserved behavior or a negative test cannot be established. Abstention requires a concrete unresolved question. "
     "Never guess findings, references, lines, secrets or selectors; abstain when evidence is insufficient."
 )
 MAX_TURNS = 10
@@ -245,8 +248,17 @@ CORRECTION_GUIDANCE = {
     "INVESTIGATION_SOURCE_PENDING": "Check the recorded script-entry line in its uniquely identified application source file.",
     "INVESTIGATION_DUPLICATE_REQUEST": "This identical request already succeeded. Use its receipt and choose new evidence or submit a supported result.",
 }
-# Ten checkpoint turns may each contain an 8 KiB action and an 8 KiB receipt.
-CLAIM_RESPONSE_BYTES = MAX_TURNS * (8192 * 2 + 256) + 4096
+# Mirrors InvestigationContract. These are wire bounds, independent of INPUT_CAP.
+ADVANCE_RESPONSE_BYTES = 24_576
+CLAIM_RESPONSE_BYTES = 2 * MAX_TURNS * (8192 + ADVANCE_RESPONSE_BYTES + 256) + 131_072
+API_DIAGNOSTICS = {"TRANSPORT_RESPONSE_LIMIT", "LEASE_EXPIRED", "ABSOLUTE_DEADLINE_EXCEEDED"}
+
+
+class InvestigationApiFailure(ApiFailure):
+    def __init__(self, status, code, *, response_size=None, transport_limit=None):
+        super().__init__(status, code)
+        self.response_size = response_size
+        self.transport_limit = transport_limit
 
 
 class InvestigationApi:
@@ -272,45 +284,67 @@ class InvestigationApi:
             route = f"{UUID(claim['job'])}/{action}"
             lease = claim["lease"]
             headers = {"Investigation-Lease": str(UUID(lease["key"])), "Investigation-Fence": str(int(lease["fence"]))}
+        operation = "knowledge" if knowledge else action
+        limit = {"knowledge": 24_576, "advance": ADVANCE_RESPONSE_BYTES, "claim": CLAIM_RESPONSE_BYTES}.get(
+            operation, 8192)
+        started = monotonic()
+        data = bytearray()
+        status = None
         try:
             async with self.http.stream("POST", route, headers=headers, json=body) as response:
-                if response.status_code == 204:
+                status = response.status_code
+                if status == 204:
                     return None
-                if response.status_code == 429 and action == "reserve":
-                    if response.headers.get("content-encoding", "identity").lower() != "identity":
-                        raise ApiFailure(422)
-                    raw = bytearray()
-                    async for chunk in response.aiter_raw(chunk_size=4096):
-                        if len(raw) + len(chunk) > 8192:
-                            raise ApiFailure(422)
-                        raw.extend(chunk)
-                    result = json.loads(raw, object_pairs_hook=strict_object)
-                    code = result.get("code") if isinstance(result, dict) else None
-                    if not isinstance(code, str):
-                        raise ApiFailure(422)
-                    raise ApiFailure(429, code)
-                if response.status_code != 200:
-                    operation = action if action in {"claim", "reserve", "record", "advance", "stop"} else "knowledge"
-                    print(f"investigation API operation={operation} rejected status={response.status_code}", flush=True)
-                    raise ApiFailure(response.status_code)
+                if status != 200 and not (status == 429 and action == "reserve"):
+                    diagnostic = response.headers.get("investigation-diagnostic")
+                    raise InvestigationApiFailure(status, diagnostic if diagnostic in API_DIAGNOSTICS
+                                                  else "INTERNAL_API_FAILURE")
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
-                    raise ApiFailure(422)
-                data = bytearray()
-                limit = 24576 if knowledge else 8192
-                if action == "claim":
-                    limit = CLAIM_RESPONSE_BYTES * (2 if self.repair else 1)
+                    raise InvestigationApiFailure(422, "INVALID_API_RESPONSE")
                 async for chunk in response.aiter_raw(chunk_size=4096):
-                    if len(data) + len(chunk) > limit:
-                        raise ApiFailure(422)
+                    size = len(data) + len(chunk)
+                    if size > limit:
+                        raise InvestigationApiFailure(status, "TRANSPORT_RESPONSE_LIMIT",
+                                                      response_size=size, transport_limit=limit)
                     data.extend(chunk)
                 result = json.loads(data, object_pairs_hook=strict_object)
+                if status == 429:
+                    code = result.get("code") if isinstance(result, dict) else None
+                    raise InvestigationApiFailure(429, code if code in {
+                        "BUDGET_LIMIT", "RATE_LIMIT", "CONCURRENCY_LIMIT", "TURN_LIMIT", "CORRECTION_EXHAUSTED"
+                    } else "INVALID_API_RESPONSE")
                 if self.repair and action == "claim":
                     return {**result["claim"], "repair": result["repair"]}
                 return result
-        except (httpx.HTTPError, TimeoutError) as error:
-            raise ApiFailure(503) from error
-        except (ValueError, AttributeError, KeyError, TypeError) as error:
-            raise ApiFailure(422) from error
+        except (httpx.HTTPError, TimeoutError, ValueError, AttributeError, KeyError, TypeError, RecursionError,
+                InvestigationApiFailure) as error:
+            if not isinstance(error, InvestigationApiFailure):
+                if isinstance(error, (httpx.HTTPError, TimeoutError)):
+                    failure = InvestigationApiFailure(503, "INTERNAL_API_FAILURE")
+                else:
+                    failure = InvestigationApiFailure(422, "INVALID_API_RESPONSE")
+            else:
+                failure = error
+            if failure.status != 429:
+                self.diagnostic(operation, failure, claim, status, len(data), limit, started)
+            if failure is error:
+                raise
+            raise failure from error
+
+    def diagnostic(self, operation, failure, claim, status, size, limit, started):
+        fence = claim["lease"]["fence"] if claim else None
+        step = claim.get("lastStep") if claim else None
+        print(json.dumps({
+            "component": "incident-manager-client", "agent": "coding" if self.repair else "investigation",
+            "job": claim["job"] if claim else None, "operation": operation,
+            "modelStep": step + (operation == "reserve") if type(step) is int else None,
+            "httpStatus": status, "failure": failure.code,
+            "responseBytes": failure.response_size if failure.response_size is not None else size,
+            "transportLimit": limit, "fence": fence, "recoveryAttempt": fence - 1 if fence is not None else None,
+            "leaseState": ("EXPIRED" if failure.code in {"LEASE_EXPIRED", "ABSOLUTE_DEADLINE_EXCEEDED"}
+                           else "PRESENTED" if claim else "UNCLAIMED"),
+            "durationMs": round(1000 * (monotonic() - started)),
+        }, separators=(",", ":")), flush=True)
 
     async def close(self):
         await self.http.aclose()
@@ -1022,6 +1056,9 @@ def build_graph(api, provider, *, repair=False, history=None):
         from . import java_repair
     instructions = java_repair.INSTRUCTIONS if repair else INSTRUCTIONS
     final_tool = "SUBMIT_PATCH" if repair else "SUBMIT_FINDINGS"
+    load_node = "load_coding_package" if repair else "restore"
+    model_node = "generate_patch" if repair else "model"
+    action_node = "apply_recorded_decision" if repair else "tool"
 
     async def stop(state, reason):
         await api.call("stop", state["claim"], {"reason": reason})
@@ -1029,7 +1066,7 @@ def build_graph(api, provider, *, repair=False, history=None):
 
     def route_initial(state):
         pending = state["turns"] and state["turns"][-1]["receipt"] is None
-        return {"next": "tool" if pending else "model"}
+        return {"next": action_node if pending else model_node}
 
     async def model(state):
         turns = state["turns"]
@@ -1083,6 +1120,14 @@ def build_graph(api, provider, *, repair=False, history=None):
                           else "PROVIDER_PROTOCOL")
         action = None
         outcome, diagnostic = reply.outcome, reply.diagnostic
+        if isinstance(api, InvestigationApi) and (reply.request_id is not None or diagnostic is not None):
+            print(json.dumps({
+                "component": "model-provider", "agent": "coding" if repair else "investigation",
+                "job": state["claim"]["job"], "modelStep": ticket["step"], "operation": "complete",
+                "httpStatus": reply.provider_status, "outcome": outcome, "failure": diagnostic,
+                "fence": state["claim"]["lease"]["fence"], "requestId": reply.request_id,
+                "durationMs": round(1000 * (monotonic() - started)),
+            }, separators=(",", ":")), flush=True)
         usage = (reply.input_tokens, reply.output_tokens)
         if any(n is not None and (type(n) is not int or n < 0 or n > cap)
                for n, cap in zip(usage, (INPUT_CAP, OUTPUT_CAP), strict=True)):
@@ -1102,40 +1147,82 @@ def build_graph(api, provider, *, repair=False, history=None):
         report = {"ticket": ticket["ticket"], "outcome": outcome, "action": action,
                   "inputUsed": usage[0], "outputUsed": usage[1], "diagnostic": diagnostic,
                   "providerStatus": reply.provider_status}
-        rejected = await api.call("record", state["claim"], report)
+        rejected = await api.call("record", {**state["claim"], "lastStep": ticket["step"]}, report)
         if rejected is not None:
             correction = rejected["correction"]
             if correction is None:
                 return {"next": END}
-            return {"next": "model", "last_step": ticket["step"], "correction": correction}
+            return {"next": model_node, "last_step": ticket["step"], "correction": correction}
         if action is None:
             return {"next": END}
         return {"turns": [*turns, {"step": ticket["step"], "ticket": ticket["ticket"], "action": action,
-                                  "receipt": None}], "last_step": ticket["step"], "next": "tool", "correction": None}
+                                  "receipt": None}], "last_step": ticket["step"], "next": action_node, "correction": None}
 
     async def tool(state):
         turns = state["turns"]
-        receipt = await api.call("advance", state["claim"], {"ticket": turns[-1]["ticket"]})
+        claim = {**state["claim"], "lastStep": turns[-1]["step"]}
+        receipt = await api.call("advance", claim, {"ticket": turns[-1]["ticket"]})
         applied = {**turns[-1], "receipt": receipt}
         return {"turns": [*turns[:-1], applied],
-                "next": END if applied["action"]["tool"] == final_tool else "model"}
+                "next": END if applied["action"]["tool"] == final_tool else model_node}
 
     graph = StateGraph(State)
-    graph.add_node("restore", route_initial)
-    graph.add_node("model", model)
-    graph.add_node("tool", tool)
-    graph.add_edge(START, "restore")
-    for node, paths in (("restore", ["model", "tool"]), ("model", ["model", "tool", END]), ("tool", ["model", END])):
+    graph.add_node(load_node, route_initial)
+    graph.add_node(model_node, model)
+    graph.add_node(action_node, tool)
+    graph.add_edge(START, load_node)
+    for node, paths in ((load_node, [model_node, action_node]), (model_node, [model_node, action_node, END]),
+                        (action_node, [model_node, END])):
         graph.add_conditional_edges(node, lambda state: state["next"], paths)
     return graph.compile()
+
+
+def validate_claim(claim, repair):
+    if claim["version"] != 1 or claim["model"] not in APPROVED_MODELS or bool(claim.get("repair")) != repair:
+        raise ValueError("Invalid claim envelope")
+    last_step, turns = claim["lastStep"], claim["turns"]
+    if type(last_step) is not int or not 0 <= last_step <= MAX_TURNS or not isinstance(turns, list):
+        raise ValueError("Invalid checkpoint")
+    previous = 0
+    for turn in turns:
+        step, action, receipt = turn["step"], turn["action"], turn["receipt"]
+        if (type(step) is not int or not previous < step <= last_step or not isinstance(action, dict)
+                or not isinstance(action.get("arguments"), dict) or not isinstance(action.get("tool"), str)
+                or (receipt is None and (step != last_step or turn is not turns[-1]))
+                or (receipt is not None and (not isinstance(receipt, dict) or receipt.get("id") != f"e{step}"
+                                             or not isinstance(receipt.get("data"), dict)))):
+            raise ValueError("Invalid checkpoint turn")
+        previous = step
 
 
 async def investigate_once(api, provider, *, repair=False, embedding=None):
     claim = await api.call("claim")
     if claim is None:
         return None
-    if claim["version"] != 1 or claim["model"] not in APPROVED_MODELS or bool(claim.get("repair")) != repair:
-        raise ApiFailure(422)
+    try:
+        validate_claim(claim, repair)
+        if repair and isinstance(api, InvestigationApi):
+            package = claim["repair"]["taskPackage"]
+            if (package["schemaVersion"] != 1 or package["readinessStatus"] != "READY"
+                    or package["investigationId"] != claim["repair"]["investigation"]
+                    or not re.fullmatch("[0-9a-f]{64}", package["packageDigest"])):
+                raise ValueError("Invalid coding package")
+    except (AttributeError, KeyError, ValueError, TypeError) as error:
+        if isinstance(api, InvestigationApi):
+            failure = InvestigationApiFailure(422, "INVALID_RESTORED_STATE")
+            # Only send a stop if the lease and identity themselves are usable.
+            try:
+                UUID(claim["job"])
+                UUID(claim["lease"]["key"])
+                if type(claim["lease"]["fence"]) is not int or not 1 <= claim["lease"]["fence"] <= 5:
+                    raise ValueError("Invalid lease")
+            except (AttributeError, KeyError, ValueError, TypeError):
+                api.diagnostic("restore", failure, None, None, None, None, monotonic())
+            else:
+                api.diagnostic("restore", failure, {**claim, "lastStep": None}, None, None, None, monotonic())
+                await api.call("stop", {**claim, "lastStep": 0}, {"reason": "INVALID_RESTORED_STATE"})
+            raise failure from error
+        raise ApiFailure(422, "INVALID_RESTORED_STATE") from error
     history = History(api, embedding) if embedding else None
     with tracing_context(enabled=False):
         state = await build_graph(api, provider, repair=repair, history=history).ainvoke(
@@ -1154,8 +1241,8 @@ async def run_worker(*, repair=False):
                            repair=repair)
     mode = os.environ.get("AI_EXECUTION_MODE", "offline")
     if mode == "offline":
-        from demo_models import InvestigationFixture, RepairFixture
-        provider = RepairFixture() if repair else InvestigationFixture()
+        from demo_models import CompactRepairFixture, InvestigationFixture
+        provider = CompactRepairFixture() if repair else InvestigationFixture()
     elif mode == "live":
         if os.environ.get("AI_INVESTIGATION_OPENAI_ENABLED") != "true" or not os.environ.get("OPENAI_API_KEY"):
             raise RuntimeError("Live OpenAI mode was not explicitly configured")

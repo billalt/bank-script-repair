@@ -17,7 +17,7 @@ import static local.bankscriptrepair.incident.InvestigationContract.*;
 final class JavaRepairWorkspace {
     private static final java.util.regex.Pattern EDITABLE = java.util.regex.Pattern.compile(
             "(?:bank-scripts/[A-Za-z0-9_][-A-Za-z0-9_.]{0,63}/)?src/(?:main|test)/java/.+");
-    private static final java.util.regex.Pattern EVIDENCE_ID = java.util.regex.Pattern.compile("(?:r-)?(?:e(?:[1-9]|10)|c(?:[1-9]|1[0-6]))");
+    private static final java.util.regex.Pattern EVIDENCE_ID = java.util.regex.Pattern.compile("(?:r-)?(?:e(?:[1-9]|10)|[cp](?:[1-9]|1[0-6]))");
     private static final int MAX_PATCH_BYTES = 48000;
 
     record Edit(String file, int first, int last, String evidence, List<String> lines) {}
@@ -29,7 +29,15 @@ final class JavaRepairWorkspace {
     }
     record FileChange(String path, String originalSha256, String candidateSha256) {}
     record Candidate(int version, UUID job, UUID investigation, UUID incident, long epoch, ReleaseEvidence.Source source,
-                     String summary, List<String> evidence, List<FileChange> files, String diffSha256, String diff) {}
+                     String summary, List<String> evidence, List<FileChange> files, String diffSha256, String diff,
+                     String codingPackageDigest) {}
+    static Candidate decodeCandidate(String json) {
+        var tree = FailureEvent.JSON.readTree(json);
+        if (tree instanceof tools.jackson.databind.node.ObjectNode object && !object.has("codingPackageDigest"))
+            object.putNull("codingPackageDigest");
+        return FailureEvent.JSON.treeToValue(tree, Candidate.class);
+    }
+
     private record Change(String path, String original, String proposed, String diff) {}
 
     static void validateEdit(Edit edit, List<Turn> parent, List<Turn> history, Pin pin, InvestigationEvidence evidence) {
@@ -40,8 +48,9 @@ final class JavaRepairWorkspace {
                         || c >= 0xD800 && c <= 0xDFFF))) {
             throw new DecisionRejected(Diagnostic.REPAIR_EDIT_INVALID);
         }
-        if (containsCredential(String.join("\n", edit.lines())))
-            throw new DecisionRejected(Diagnostic.FINDINGS_TEXT_UNSAFE);
+        String replacement = String.join("\n", edit.lines());
+        if (replacement.contains("ngwi-alias-")) throw new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED);
+        if (containsCredential(replacement)) throw new DecisionRejected(Diagnostic.FINDINGS_TEXT_UNSAFE);
         try {
             var entry = evidence.inventory(pin.source()).stream().filter(file -> file.id().equals(edit.file()))
                     .findFirst().orElseThrow(() -> new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED));
@@ -67,7 +76,7 @@ final class JavaRepairWorkspace {
     }
 
     static Candidate submission(Submission submission, UUID job, UUID investigation, Pin pin, List<Turn> parent,
-                                List<Turn> history, InvestigationEvidence evidence) {
+                                List<Turn> history, InvestigationEvidence evidence, CodingTaskPackage task) {
         if (submission.summary() != null && containsCredential(submission.summary()))
             throw new DecisionRejected(Diagnostic.FINDINGS_TEXT_UNSAFE);
         try {
@@ -90,6 +99,8 @@ final class JavaRepairWorkspace {
         try {
             var staged = edits(history);
             if (submission.edits() != null) for (var edit : submission.edits()) {
+                if (task.sourceFiles().stream().noneMatch(file -> file.id().equals(edit.file()) && file.editable()))
+                    throw new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED);
                 validateEdit(edit, parent, history, pin, evidence);
                 add(staged, edit);
             }
@@ -101,6 +112,8 @@ final class JavaRepairWorkspace {
                 if (changes == null) continue;
                 if (!editable(entry)) throw new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED);
                 String original = evidence.sourceText(entry);
+                if (task.sourceFiles().stream().noneMatch(file -> file.id().equals(entry.id()) && file.editable()
+                        && file.digest().equals(entry.digest()))) throw new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED);
                 var file = change(entry.path(), original, List.copyOf(changes.values()));
                 if (original.equals(file.proposed())) continue;
                 if (containsCredential(file.proposed())) throw new DecisionRejected(Diagnostic.FINDINGS_TEXT_UNSAFE);
@@ -114,7 +127,7 @@ final class JavaRepairWorkspace {
             var candidate = new Candidate(VERSION, job, investigation, pin.incident(), pin.epoch(), pin.source(),
                     submission.summary(), List.copyOf(references),
                     files.stream().map(file -> new FileChange(file.path(), digest(file.original()),
-                            digest(file.proposed()))).toList(), digest(diff), diff);
+                            digest(file.proposed()))).toList(), digest(diff), diff, task.packageDigest());
             if (FailureEvent.JSON.writeValueAsBytes(candidate).length > 61000)
                 throw new DecisionRejected(Diagnostic.REPAIR_SUBMISSION_INVALID);
             return candidate;

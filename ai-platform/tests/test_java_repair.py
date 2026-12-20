@@ -14,6 +14,44 @@ def turn(step, tool, arguments, data, ranges=()):
 
 
 class JavaRepairPolicyTest(unittest.TestCase):
+    def test_prepared_source_and_runtime_fit_before_optional_history(self):
+        files = [{"id": f"f{index}", "path": f"bank/src/{'test' if index == 2 else 'main'}/java/Part{index}.java",
+                  "digest": "d" * 64, "sdk": False, "editable": index != 1} for index in range(3)]
+        reads = []
+        for index, (file, first, role) in enumerate([
+            (files[0], 21, "CITED_DECLARATION"), (files[1], 1, "CITED_DECLARATION"),
+            (files[2], 35, "CITED_DECLARATION"), (files[2], 81, "AFFECTED_TEST_BEHAVIOR"),
+            (files[2], 70, "AFFECTED_TEST_BRANCH"),
+        ], start=1):
+            span = {"file": file["id"], "first": first, "last": first + 7}
+            read = turn(0, "READ_SOURCE", span, {"file": file, "range": span, "role": role,
+                "anchorFirst": first, "anchorLast": first, "editable": file["editable"],
+                "lines": [f"    verifyPart{index}();" + " " * 52] * 8}, [span])
+            read["receipt"]["id"] = f"p{index}"
+            reads.append(read)
+        zero = {"kind": "MATCH_COUNT", "count": 0, "sequence": 4, "document": 1}
+        scope = {"operation": "LOGIN", "failureClassification": "SELECTOR_MISMATCH", "affectedTests": ["f2"],
+                 "preservedBehavior": ["Authenticate only recognized credentials."],
+                 "negativeTests": ["Reject invalid credentials."]}
+        repair = {"findings": {"disposition": "FINDINGS", "facts": [
+                    {"statement": "A bounded observation. " + "x" * 260, "evidence": ["c1"]} for _ in range(5)],
+                    "plan": [{"change": "Use a verified form.", "test": "Run both layouts.",
+                              "source": [{"file": "f0", "first": 21, "last": 21, "evidence": "c2"}]}]},
+                  "evidence": [], "sourceFiles": files,
+                  "taskPackage": {"repairSpecification": scope, "additionalEvidence": reads,
+                                  "currentForms": [], "baselineForms": []},
+                  "collectedEvidence": {"items": [{"id": "c1", "kind": "RUNTIME", "status": "OK",
+                       "data": {"failureKind": "SCRIPT_FAILURE", "frames": [],
+                                "events": [{"kind": "NAVIGATION_OK", "detail": "x" * 1000}] * 12 + [zero]}}]}}
+        content, report = build_prompt(repair, [], 0, None,
+                                       historical=[{"id": str(i), "repair": "x" * 200} for i in range(20)])
+        self.assertIsNotNone(content)
+        view = json.loads(content)["evidenceOverview"]
+        self.assertEqual(["p1", "p2", "p3", "p4", "p5"], [item["evidence"] for item in view["sourceExcerpts"]])
+        runtime = next(item for item in view["collectedEvidence"] if item["evidence"] == "c1")
+        self.assertEqual([zero], runtime["runtime"]["events"])
+        self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
+
     def test_search_receipts_and_test_inventory_survive_coding_context_allocation(self):
         search = turn(1, "SEARCH_SOURCE", {"text": "sampleTest", "offset": 0},
                      {"hits": [{"file": "f-test", "first": 24, "last": 24}]})

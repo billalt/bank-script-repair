@@ -247,7 +247,11 @@ class InvestigationQueue {
             return null;
         }
         if (job.expired() || job.fence() >= 5) {
-            finish(id, "EXPIRED", "RECOVERY_LIMIT", null);
+            String reason = job.expired() ? "ABSOLUTE_DEADLINE_EXCEEDED" : "RECOVERY_ATTEMPTS_EXCEEDED";
+            org.slf4j.LoggerFactory.getLogger(InvestigationQueue.class).warn(
+                    "job={} agent={} component=incident-manager operation=claim failure={} fence={} lease=EXPIRED",
+                    id, job.parent() == null ? "investigation" : "coding", reason, job.fence());
+            finish(id, "EXPIRED", reason, null);
             return null;
         }
         lockQuota();
@@ -256,6 +260,18 @@ class InvestigationQueue {
                 FROM investigation_job WHERE state='RUNNING' AND lease_until>clock_timestamp()
                 """).param("bank", binding.bank()).query(Boolean.class).single();
         if (!room) return null;
+        RepairContext repair = null;
+        if (job.parent() != null) {
+            var packet = collectedEvidence(job.parent(), job.pin());
+            var findings = findings(job.parent());
+            var parent = parentEvidence(job);
+            var task = taskPackage(job, packet, findings, parent);
+            if (!"READY".equals(task.readinessStatus())) {
+                finish(id, "BLOCKED", "CODING_EVIDENCE_MISSING", null);
+                return null;
+            }
+            repair = new RepairContext(job.parent(), findings, parent, packet, task.sourceFiles(), task);
+        }
         UUID key = UUID.randomUUID();
         long fence = job.fence() + 1;
         jdbc.sql("""
@@ -264,16 +280,59 @@ class InvestigationQueue {
                 """).param("key", key).param("fence", fence).param("id", id).update();
         var last = last(id);
         int lastStep = last == null ? 0 : last.step();
-        var repair = job.parent() == null ? null : new RepairContext(job.parent(), findings(job.parent()),
-                parentEvidence(job), collectedEvidence(job.parent(), job.pin()), evidence.sourceFiles(job.pin()));
-        var collected = collectedEvidence(id, job.pin());
+        var collected = job.parent() == null ? collectedEvidence(id, job.pin()) : null;
         return new RepairClaim(new Claim(VERSION, id, new Lease(key, fence), job.model(), lastStep,
                 history(id), correction(id, lastStep), collected), repair);
+    }
+
+    private CodingTaskPackage taskPackage(Job job, InvestigationEvidence.Packet packet, Findings findings, List<Turn> parent) {
+        var stored = storedPackage(job.id());
+        if (stored != null) {
+            if (!stored.verifies(job.parent(), job.pin(), findings, packet)) throw RepairQueue.conflict();
+            return stored;
+        }
+        var task = CodingTaskPackage.prepare(job.parent(), job.pin(), findings, packet, parent, evidence);
+        jdbc.sql("""
+                INSERT INTO coding_task_package(package_id,coding_job,investigation_id,package_digest,manifest)
+                VALUES (:package,:job,:investigation,:digest,CAST(:manifest AS jsonb))
+                """).param("package", task.packageId()).param("job", job.id()).param("investigation", job.parent())
+                .param("digest", task.packageDigest()).param("manifest", FailureEvent.JSON.writeValueAsString(task)).update();
+        return task;
+    }
+
+    private CodingTaskPackage storedPackage(UUID id) {
+        return jdbc.sql("SELECT manifest::text,package_id,package_digest FROM coding_task_package WHERE coding_job=:id")
+                .param("id", id).query((row, index) -> {
+                    var task = decode(row.getString(1), CodingTaskPackage.class);
+                    if (!task.packageId().equals(row.getObject(2, UUID.class))
+                            || !task.packageDigest().equals(row.getString(3))) throw RepairQueue.conflict();
+                    return task;
+                }).optional().orElse(null);
+    }
+
+    @Transactional
+    public CodingTaskPackage previewPackage(UUID priorId) {
+        requireRepairEnabled();
+        var job = job(priorId, false);
+        if (job.parent() == null) throw RepairQueue.conflict();
+        var parent = job(job.parent(), false);
+        var binding = binding(parent.diagnosis());
+        if (!"COMPLETED".equals(parent.state()) || !active(binding) || !pinMatches(job, binding) || !pinMatches(parent, binding))
+            throw RepairQueue.conflict();
+        var accepted = findings(job.parent());
+        if (accepted.disposition() != Disposition.FINDINGS) throw RepairQueue.conflict();
+        return CodingTaskPackage.prepare(job.parent(), job.pin(), accepted, collectedEvidence(job.parent(), job.pin()),
+                parentEvidence(job), evidence);
     }
 
     @Transactional
     public Ticket reserve(UUID id, Lease lease) {
         var job = owns(id, lease);
+        if (job.parent() != null) {
+            var task = storedPackage(id);
+            if (task == null || !"READY".equals(task.readinessStatus()) || !task.verifies(job.parent(), job.pin(),
+                    findings(job.parent()), collectedEvidence(job.parent(), job.pin()))) throw RepairQueue.conflict();
+        }
         var last = last(id);
         var turns = history(id);
         if (pending(turns) != null || (last != null && last.uncertainLive())) throw RepairQueue.conflict();
@@ -462,7 +521,7 @@ class InvestigationQueue {
             receipt = finishRepair(job, turn, turns, receipt);
         } else extend(id);
         jdbc.sql("UPDATE investigation_turn SET receipt=CAST(:receipt AS jsonb) WHERE ticket=:ticket")
-                .param("receipt", json(receipt)).param("ticket", ticket).update();
+                .param("receipt", new String(receiptBytes(receipt), StandardCharsets.UTF_8)).param("ticket", ticket).update();
         return receipt;
     }
 
@@ -539,18 +598,23 @@ class InvestigationQueue {
 
     private Findings findings(UUID id) {
         return jdbc.sql("SELECT result::text FROM investigation_job WHERE job_id=:id AND state='COMPLETED'")
-                .param("id", id).query((r, n) -> decode(r.getString(1), Findings.class)).single();
+                .param("id", id).query((r, n) -> FailureEvent.JSON.treeToValue(findingsWithDefaults(FailureEvent.JSON.readTree(r.getString(1))), Findings.class)).single();
     }
 
     private JavaRepairWorkspace.Candidate candidate(Job job, JavaRepairWorkspace.Submission submission, List<Turn> turns) {
-        return JavaRepairWorkspace.submission(submission, job.id(), job.parent(), job.pin(), parentEvidence(job), turns, evidence);
+        var parent = new java.util.ArrayList<>(parentEvidence(job));
+        var task = storedPackage(job.id());
+        if (task == null || !"READY".equals(task.readinessStatus()) || !task.verifies(job.parent(), job.pin(),
+                findings(job.parent()), collectedEvidence(job.parent(), job.pin()))) throw RepairQueue.conflict();
+        parent.addAll(task.additionalEvidence());
+        return JavaRepairWorkspace.submission(submission, job.id(), job.parent(), job.pin(), parent, turns, evidence, task);
     }
 
     JavaRepairWorkspace.Candidate candidate(UUID id) {
         requireRepairEnabled();
         if (!"COMPLETED".equals(status(id).state())) throw RepairQueue.conflict();
         return jdbc.sql("SELECT candidate::text FROM java_repair_candidate WHERE job_id=:id")
-                .param("id", id).query((r, n) -> decode(r.getString(1), JavaRepairWorkspace.Candidate.class))
+                .param("id", id).query((r, n) -> JavaRepairWorkspace.decodeCandidate(r.getString(1)))
                 .optional().orElseThrow(RepairQueue::conflict);
     }
 
@@ -573,6 +637,8 @@ class InvestigationQueue {
     void requireCurrentCandidate(UUID id, JavaRepairWorkspace.Candidate candidate) {
         var job = job(id, false);
         var binding = binding(job.diagnosis());
+        var task = storedPackage(id);
+        if (task != null && !task.packageDigest().equals(candidate.codingPackageDigest())) throw RepairQueue.conflict();
         if (!"COMPLETED".equals(job.state()) || !id.equals(candidate.job())
                 || !job.pin().incident().equals(candidate.incident()) || job.pin().epoch() != candidate.epoch()
                 || !java.util.Objects.equals(job.parent(), candidate.investigation()) || !job.pin().source().equals(candidate.source())
@@ -620,8 +686,10 @@ class InvestigationQueue {
         var b = binding(initial.diagnosis());
         if (!active(b) || !pinMatches(initial, b)) throw RepairQueue.conflict();
         var job = job(id, true);
-        if (!job.live() || !"RUNNING".equals(job.state()) || !lease.key().equals(job.key()) || lease.fence() != job.fence())
+        if (!"RUNNING".equals(job.state()) || !lease.key().equals(job.key()) || lease.fence() != job.fence())
             throw RepairQueue.conflict();
+        if (!job.live()) throw new ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT,
+                job.expired() ? "ABSOLUTE_DEADLINE_EXCEEDED" : "LEASE_EXPIRED");
         return job;
     }
 
@@ -763,6 +831,14 @@ class InvestigationQueue {
     }
 
     private static boolean within(Integer tokens, int cap) { return tokens == null || tokens >= 0 && tokens <= cap; }
+
+    static byte[] receiptBytes(Receipt receipt) {
+        byte[] encoded = FailureEvent.JSON.writeValueAsBytes(receipt);
+        if (encoded.length > ADVANCE_RESPONSE_BYTES)
+            throw new ResponseStatusException(org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR,
+                    "TRANSPORT_RESPONSE_LIMIT");
+        return encoded;
+    }
 
     private static String json(Object payload) {
         String json = FailureEvent.JSON.writeValueAsString(payload);

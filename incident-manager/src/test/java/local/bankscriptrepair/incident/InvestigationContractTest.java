@@ -76,9 +76,17 @@ class InvestigationContractTest {
                 "A distinct pinned source range remains requestable");
     }
 
+    @Test void codingCannotPromoteSanitizedAliasesToSelectors() {
+        var edit = new JavaRepairWorkspace.Edit("f0", 1, 1, "p1",
+                List.of("page.locator(\"#ngwi-alias-" + "a".repeat(32) + "\");"));
+        var error = assertThrows(DecisionRejected.class, () ->
+                JavaRepairWorkspace.validateEdit(edit, List.of(), List.of(), null, null));
+        assertEquals(Diagnostic.REPAIR_AUTHORIZATION_DENIED, error.diagnostic);
+    }
+
     @Test void stopReasonsRemainSpecificAndTypedForDurableJobHistory() throws Exception {
         assertEquals(List.of("CONTEXT_LIMIT", "TURN_LIMIT", "CORRECTION_EXHAUSTED", "BUDGET_LIMIT",
-                        "RATE_LIMIT", "CONCURRENCY_LIMIT", "PROVIDER_SCHEMA_INVALID"),
+                        "RATE_LIMIT", "CONCURRENCY_LIMIT", "PROVIDER_SCHEMA_INVALID", "INVALID_RESTORED_STATE"),
                 java.util.Arrays.stream(StopReason.values()).map(Enum::name).toList());
         var stop = FailureEvent.JSON.readValue("{\"reason\":\"CONTEXT_LIMIT\"}", InvestigationController.Stop.class);
         assertEquals(StopReason.CONTEXT_LIMIT, stop.reason());

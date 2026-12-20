@@ -739,6 +739,7 @@ class Stack:
             "INCIDENT_INVESTIGATION_SYNTHETIC_SCOPE": f"mock-bank:{artifact_revision}",
             "INCIDENT_INVESTIGATION_BLOBS": str(configured_manifest / "blobs"),
             "INCIDENT_INVESTIGATION_REPOSITORY": str(ROOT),
+            "INCIDENT_BEHAVIORAL_TEMPLATE_ROOT": "mock-bank/app/templates/",
             "INCIDENT_INVESTIGATION_WORKER_TOKEN": settings.get("INVESTIGATION_WORKER_TOKEN", "x" * 48),
             "INCIDENT_INVESTIGATION_OPERATOR_TOKEN": settings.get("INVESTIGATION_OPERATOR_TOKEN", "y" * 48),
             "INCIDENT_INVESTIGATION_DAILY_MICRO": str(reservation),

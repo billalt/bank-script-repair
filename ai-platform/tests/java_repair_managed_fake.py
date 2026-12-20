@@ -33,6 +33,28 @@ class InterruptAfterEdit:
         return reply
 
 
+class InterruptAfterCommit:
+    def __init__(self, api):
+        self.api = api
+
+    async def call(self, action, claim=None, body=None):
+        result = await self.api.call(action, claim, body)
+        if action == "advance":
+            assert len(json.dumps(result, separators=(",", ":")).encode()) > 8192
+            raise InterruptedAfterRecord
+        return result
+
+
+class AssertRestoredReceipt:
+    def __init__(self, api):
+        self.api = api
+
+    async def call(self, action, claim=None, body=None):
+        if action == "advance" and claim["lastStep"] == 1:
+            raise AssertionError("The graph executed a completed tool")
+        return await self.api.call(action, claim, body)
+
+
 class FixtureModel:
     def __init__(self, scenario):
         self.scenario = scenario
@@ -122,6 +144,11 @@ class FixtureModel:
                 return needs([{"tool": "SEARCH_SOURCE", "arguments": {"text": "class Bank", "offset": 0}},
                               {"tool": "SNAPSHOT", "arguments": {"id": "anchor", "offset": 0}},
                               {"tool": "COMPARE", "arguments": {}}])
+        if self.scenario == "transport":
+            if os.environ.get("C113_TEST_PHASE") == "lose-committed-response":
+                return needs([{"tool": "SNAPSHOT", "arguments": {"id": "anchor", "offset": offset}}
+                              for offset in (0, 1, 2)])
+            assert envelope["remainingModelTurns"] == 9
         if self.scenario == "batch" and not any(turn.get("tool") == "SEARCH_SOURCE" for turn in history):
             sdk = next(file for file in inventory if file.get("path", "").endswith("BankScript.java"))
             return needs([{"tool": "READ_SDK", "arguments": {"file": sdk["id"], "first": 1, "lineCount": 1}},
@@ -146,7 +173,7 @@ class FixtureModel:
             return needs([{"tool": "SNAPSHOT", "arguments": {"id": "anchor", "offset": 0}}])
         if self.scenario == "selector" and os.environ.get("C113_TEST_PHASE") == "interrupt":
             return needs([{"tool": "COMPARE", "arguments": {}}], "Checkpoint a baseline comparison before patching.")
-        if self.scenario in {"selector", "compact", "codingretry", "batch", "invalidretry"}:
+        if self.scenario in {"selector", "compact", "codingretry", "batch", "invalidretry", "transport"}:
             source = next(item for item in collected if any("#previous-form" in line for line in item["lines"]))
             if source["path"].startswith("bank-scripts/"):
                 pass
@@ -256,15 +283,17 @@ async def main():
     provider.client._client = httpx.AsyncClient(transport=responses_transport(model), trust_env=False)
     os.environ["AI_EXECUTION_MODE"] = "live"
     try:
-        if phase == "interrupt":
+        if phase in {"interrupt", "lose-committed-response"}:
             try:
-                await investigate_once(InterruptAfterEdit(api), provider, repair=True)
+                boundary = InterruptAfterEdit(api) if phase == "interrupt" else InterruptAfterCommit(api)
+                await investigate_once(boundary, provider, repair=True)
             except InterruptedAfterRecord:
                 assert model.calls == ["NEEDS_MORE_EVIDENCE"]
             else:
                 raise AssertionError("Fixture did not interrupt after the durable evidence batch")
         else:
-            state = await investigate_once(api, provider, repair=True)
+            boundary = AssertRestoredReceipt(api) if model.scenario == "transport" else api
+            state = await investigate_once(boundary, provider, repair=True)
             if model.scenario == "invalidretry":
                 assert model.calls == ["NEEDS_MORE_EVIDENCE", "NEEDS_MORE_EVIDENCE", "TRUNCATED",
                                        "NEEDS_MORE_EVIDENCE", "NEEDS_MORE_EVIDENCE", "PATCH"], model.calls
