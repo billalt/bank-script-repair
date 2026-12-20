@@ -5,6 +5,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
 import java.util.UUID;
 
 import tools.jackson.databind.JsonNode;
@@ -17,7 +19,11 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                          List<String> missingEvidence, Specification repairSpecification, List<String> evidenceIds,
                          List<InvestigationEvidence.SourceFile> sourceFiles, List<Turn> additionalEvidence,
                          List<VerifiedFormEvidence.Form> currentForms, List<VerifiedFormEvidence.Form> baselineForms,
-                         boolean unchangedSanitizedControls) {
+                         boolean unchangedSanitizedControls, InvestigationEvidence.BehavioralScope behavioralScope) {
+    private static final Pattern METHOD = Pattern.compile("^\\s+(?:(?:public|private|protected|static|final) +)*"
+            + "(?:<[^>]+> +)?[\\w.$<>?]+ +[\\w$]+\\s*\\([^;]*");
+    private static final Pattern RECEIVER = Pattern.compile("\\b(?:var|[A-Z][\\w$]*)\\s+([\\w$]+)\\s*=\\s*new\\s+([A-Z][\\w$]*)\\s*\\(");
+    private static final Pattern QUALIFIED = Pattern.compile("\\b([A-Z][\\w$]*)\\.([A-Z][A-Z_0-9]*)\\b");
     private static final int MAX_ADDITIONAL_READS = 16;
 
     record Specification(String operation, String failureClassification, List<String> affectedTests,
@@ -27,10 +33,11 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                                      List<Turn> parent, InvestigationEvidence evidence) {
         var missing = new LinkedHashSet<String>();
         var verifiedSource = new java.util.LinkedHashMap<String, InvestigationEvidence.Entry>();
+        var pinnedLines = new java.util.LinkedHashMap<String, List<String>>();
         try {
             for (var entry : evidence.inventory(pin.source())) {
                 try {
-                    evidence.sourceText(entry);
+                    pinnedLines.put(entry.id(), evidence.sourceText(entry).lines().toList());
                     verifiedSource.put(entry.id(), entry);
                 } catch (IOException | IllegalArgumentException unavailable) {
                     // This handle cannot be used for readiness or exposed by the package.
@@ -66,6 +73,12 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         if (!has(parent, Tool.RUN_EVIDENCE)) missing.add("RUNTIME_FAILURE");
         boolean layout = pin.classification() != null
                 && pin.classification().category() == local.bankscriptrepair.hintsdk.FailureContext.Category.LAYOUT_CANDIDATE;
+        if (pin.classification() == null)
+            layout = packet.items().stream().filter(item -> "RUNTIME".equals(item.kind()) && "OK".equals(item.status()))
+                    .flatMap(item -> item.data().path("events").valueStream())
+                    .anyMatch(event -> "MATCH_COUNT".equals(event.path("kind").asText())
+                            && event.path("count").asInt(-1) == 0
+                            && pin.anchor().pageRole().name().equals(event.path("pageRole").asText()));
         if (layout && !hasSnapshot(parent, "anchor")) missing.add("CURRENT_SNAPSHOT");
         if (layout && pin.baseline() != null && !hasSnapshot(parent, "baseline")) missing.add("PINNED_BASELINE");
 
@@ -114,6 +127,13 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
             if (tests.isEmpty()) missing.add("AFFECTED_TEST_BEHAVIOR");
         }
 
+        var scope = layout ? evidence.behavioralScope(pin, forms) : null;
+        if (layout && currentForms.stream().anyMatch(form -> !form.controls().isEmpty()) && evidence.hasBehavioralProfile()) {
+            if (scope == null) missing.add("BEHAVIORAL_SCOPE");
+            var complete = enrichFormFlow(id, pin, evidence, verifiedSource, pinnedLines, references, tests, literalIds, reads);
+            if (!complete) missing.add("COMPLETE_FORM_REPAIR_SOURCE");
+        }
+
         var preserved = findings.plan().stream().map(RepairStep::preserve).filter(java.util.Objects::nonNull).toList();
         var negativeTests = findings.plan().stream().map(RepairStep::negativeTest).filter(java.util.Objects::nonNull).toList();
         var specification = new Specification(pin.anchor().operation().name(),
@@ -123,23 +143,23 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                 negativeTests.isEmpty() ? List.of("Verify the relevant rejection path and reject ambiguity.") : negativeTests);
         var files = verifiedSource.values().stream().map(entry -> new InvestigationEvidence.SourceFile(entry.id(),
                 entry.path(), entry.sdk(), JavaRepairWorkspace.editable(entry), entry.digest())).toList();
-        var unsigned = new CodingTaskPackage(id, 1, pin.incident(), investigation, pin.source().commit(),
+        var unsigned = new CodingTaskPackage(id, 2, pin.incident(), investigation, pin.source().commit(),
                 pin.source().manifestSha256(), pin.source().bundleDigest(), pin.epoch(), packet.digest(), digest(findings), "",
                 missing.isEmpty() ? "READY" : "BLOCKED", List.copyOf(missing), specification,
-                parent.stream().map(turn -> turn.receipt().id()).toList(), files, List.copyOf(reads), currentForms, baselineForms, forms.unchangedSanitizedControls());
+                parent.stream().map(turn -> turn.receipt().id()).toList(), files, List.copyOf(reads), currentForms, baselineForms, forms.unchangedSanitizedControls(), scope);
         if (FailureEvent.JSON.writeValueAsBytes(unsigned).length > 48_000) {
             // Keep the pin and the reason for blocking. The collector and parent receipts remain independently durable.
             missing.add("PACKAGE_TRANSPORT_LIMIT");
-            unsigned = new CodingTaskPackage(id, 1, pin.incident(), investigation, pin.source().commit(),
+            unsigned = new CodingTaskPackage(id, 2, pin.incident(), investigation, pin.source().commit(),
                     pin.source().manifestSha256(), pin.source().bundleDigest(), pin.epoch(), packet.digest(), digest(findings), "",
                     "BLOCKED", List.copyOf(missing), specification, unsigned.evidenceIds(), files, List.of(),
-                    List.of(), List.of(), false);
+                    List.of(), List.of(), false, scope);
         }
         return unsigned.withDigest(digest(unsigned));
     }
 
     boolean verifies(UUID investigation, Pin pin, Findings findings, InvestigationEvidence.Packet packet) {
-        return schemaVersion == 1 && investigationId.equals(investigation) && incidentId.equals(pin.incident())
+        return (schemaVersion == 1 || schemaVersion == 2) && investigationId.equals(investigation) && incidentId.equals(pin.incident())
                 && sourceRevision.equals(pin.source().commit()) && sourceManifestDigest.equals(pin.source().manifestSha256())
                 && artifactDigest.equals(pin.source().bundleDigest()) && activationEpoch == pin.epoch()
                 && collectorDigest.equals(packet.digest()) && findingsDigest.equals(digest(findings))
@@ -150,7 +170,150 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         return new CodingTaskPackage(packageId, schemaVersion, incidentId, investigationId, sourceRevision,
                 sourceManifestDigest, artifactDigest, activationEpoch, collectorDigest, findingsDigest, digest,
                 readinessStatus, missingEvidence, repairSpecification, evidenceIds, sourceFiles, additionalEvidence,
-                currentForms, baselineForms, unchangedSanitizedControls);
+                currentForms, baselineForms, unchangedSanitizedControls, behavioralScope);
+    }
+
+    private static boolean enrichFormFlow(UUID id, Pin pin, InvestigationEvidence evidence,
+                                          Map<String, InvestigationEvidence.Entry> files, Map<String, List<String>> source,
+                                          java.util.Set<SourceCitation> references, java.util.Set<String> tests,
+                                          java.util.Set<String> literalIds, List<Turn> reads) {
+        var callSite = references.stream().filter(ref -> files.containsKey(ref.file()) && !isTest(files.get(ref.file()).path()))
+                .filter(ref -> source.get(ref.file()).get(ref.first() - 1).contains(".locator(")).findFirst().orElse(null);
+        if (callSite == null) return false;
+        var code = source.get(callSite.file());
+        int start = Math.max(0, callSite.first() - 12), end = Math.min(code.size(), callSite.first() + 24);
+        var flow = new java.util.TreeSet<Integer>();
+        var receivers = new java.util.LinkedHashMap<String, String>();
+        var selectors = new java.util.LinkedHashSet<String>();
+        for (int line = start; line < end; line++) {
+            String text = code.get(line);
+            var receiver = RECEIVER.matcher(text);
+            if (receiver.find()) receivers.put(receiver.group(1), receiver.group(2));
+            if (line + 1 < callSite.first()) continue;
+            if (text.matches(".*(?:\\.locator\\(|getAttribute\\(|\\.fill\\(|\\.status\\(|\\.blocked\\(|\\.navigate\\(|throw |\\bResponse\\s).*")) {
+                flow.add(line + 1);
+                if (text.contains("||") || text.stripTrailing().endsWith(",")) flow.add(line + 2);
+            }
+            if (text.strip().equals("}") && flow.contains(line)) flow.add(line + 1);
+            if (text.contains(".locator(")) {
+                var selector = QUALIFIED.matcher(text);
+                while (selector.find()) selectors.add(selector.group());
+            }
+        }
+        var core = new ArrayList<Turn>();
+        boolean flowCovered = addCore(core, id, pin, evidence, files.get(callSite.file()), List.copyOf(flow), "FORM_FLOW");
+        var dependencies = new java.util.LinkedHashMap<String, java.util.TreeSet<Integer>>();
+        boolean locatorContract = false;
+        for (var receiver : receivers.entrySet()) {
+            for (String member : List.of("read", "fill")) {
+                if (flow.stream().noneMatch(line -> code.get(line - 1).contains(receiver.getKey() + "." + member + "(")))
+                    continue;
+                var declaration = findMember(files, source, receiver.getValue(), member);
+                if (declaration == null) continue;
+                var lines = source.get(declaration.file());
+                var selected = dependencies.computeIfAbsent(declaration.file(), key -> new java.util.TreeSet<>());
+                selected.add(declaration.first());
+                for (int i = declaration.first(); i < Math.min(lines.size(), declaration.first() + 10); i++) {
+                    if (METHOD.matcher(lines.get(i)).matches() && lines.get(i).contains(" throws ")) break;
+                    if (lines.get(i).matches(".*(?:\\.count\\(|!=\\s*1|throw |return |\\.fill\\(|\\bread\\().*"))
+                        selected.add(i + 1);
+                    if (lines.get(i).contains(".count(")) locatorContract = true;
+                }
+            }
+        }
+        boolean selectorsCovered = !selectors.isEmpty();
+        for (var selector : selectors) {
+            var parts = selector.split("\\.");
+            var declaration = findMember(files, source, parts[0], parts[1]);
+            if (declaration == null) selectorsCovered = false;
+            else dependencies.computeIfAbsent(declaration.file(), key -> new java.util.TreeSet<>()).add(declaration.first());
+        }
+        for (var entry : dependencies.entrySet())
+            selectorsCovered &= addCore(core, id, pin, evidence, files.get(entry.getKey()), List.copyOf(entry.getValue()),
+                    "REFERENCED_DECLARATION");
+
+        boolean positive = false, negative = false, affected = false;
+        for (String file : tests) {
+            var lines = source.get(file);
+            if (lines == null) continue;
+            var selected = new java.util.TreeSet<Integer>();
+            for (int first = 0; first < lines.size(); first++) {
+                if (!lines.get(first).matches("\\s+(?:(?:public|protected|private) )?void [\\w$]+\\(.*")) continue;
+                int last = first + 1;
+                String declaration = lines.get(first);
+                String indentation = declaration.substring(0, declaration.length() - declaration.stripLeading().length());
+                while (last < lines.size() && !lines.get(last).stripTrailing().equals(indentation + "}")
+                        && last - first < 60) last++;
+                if (last >= lines.size() || last - first == 60) continue;
+                String body = String.join("\n", lines.subList(first, last));
+                boolean usesOperation = body.toLowerCase(java.util.Locale.ROOT)
+                        .contains("." + pin.anchor().operation().name().toLowerCase(java.util.Locale.ROOT) + "(");
+                boolean stale = literalIds.stream().anyMatch(token -> body.contains("\"#" + token + "\""));
+                boolean rejected = !negative && usesOperation && body.contains("assertThrows") && body.matches("(?s).*FailureReason\\.[A-Z_]*AUTH[A-Z_]*.*");
+                boolean accepted = !positive && usesOperation && body.contains("try (") && body.contains("assertEquals");
+                if (!stale && !rejected && !accepted) continue;
+                affected |= stale;
+                negative |= rejected;
+                positive |= accepted;
+                selected.add(first + 1);
+                if (first > 0 && lines.get(first - 1).stripLeading().startsWith("@")) selected.add(first);
+                for (int i = first + 1; i < last; i++) {
+                    String line = lines.get(i).strip();
+                    if (line.matches(".*(?:set[A-Z][\\w]*\\(|try \\(|assertThrows|assertFailure\\(|\\bif \\(|\\} else \\{|run[A-Z][\\w]*\\(|\\.exitCode\\(|failureReason|\\.url\\(|assertOmitted).*")
+                            || literalIds.stream().anyMatch(token -> line.contains("\"#" + token + "\""))
+                            || (rejected && line.startsWith("assertFalse("))
+                            || (usesOperation && line.toLowerCase(java.util.Locale.ROOT)
+                            .contains("." + pin.anchor().operation().name().toLowerCase(java.util.Locale.ROOT) + "(")))
+                        selected.add(i + 1);
+                }
+                if (stale && usesOperation) for (int i = first; i <= last; i++) selected.add(i + 1);
+                first = last;
+            }
+            if (!addCore(core, id, pin, evidence, files.get(file), List.copyOf(selected), "AFFECTED_TEST_BEHAVIOR")) return false;
+        }
+        if (!(flowCovered && selectorsCovered && locatorContract && positive && negative && affected)) return false;
+        reads.clear();
+        reads.addAll(core);
+        return true;
+    }
+
+    private static SourceRange findMember(Map<String, InvestigationEvidence.Entry> files, Map<String, List<String>> source,
+                                          String owner, String member) {
+        var entries = files.values().stream().filter(entry -> entry.path().endsWith("/" + owner + ".java")).toList();
+        if (entries.size() != 1) return null;
+        String file = entries.getFirst().id();
+        var lines = source.get(file);
+        Pattern declaration = Pattern.compile("^\\s+.*[ \\t]" + Pattern.quote(member) + "\\s*(?:=|\\()");
+        var matches = new ArrayList<Integer>();
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            if (declaration.matcher(line).find() && (line.contains(" final ") || METHOD.matcher(line).matches())) matches.add(i + 1);
+        }
+        return matches.size() == 1 ? new SourceRange(file, matches.getFirst(), matches.getFirst()) : null;
+    }
+
+    private static boolean addCore(List<Turn> core, UUID id, Pin pin, InvestigationEvidence evidence,
+                                   InvestigationEvidence.Entry entry, List<Integer> selected, String role) {
+        if (selected.isEmpty()) return true;
+        var pending = new java.util.TreeSet<>(selected);
+        while (!pending.isEmpty()) {
+            int first = pending.getFirst(), last = Math.min(first + 19, pending.getLast());
+            int before = core.size();
+            addRead(core, id, pin, evidence, entry, first, last, first, first, role);
+            if (core.size() == before) return false;
+            var receipt = core.getLast().receipt();
+            var range = receipt.sourceRanges().getFirst();
+            var data = (tools.jackson.databind.node.ObjectNode) receipt.data();
+            data.set("coreLines", FailureEvent.JSON.valueToTree(List.copyOf(pending.headSet(range.last(), true))));
+            pending.headSet(range.last(), true).clear();
+        }
+        return true;
+    }
+
+    static CodingTaskPackage decode(String json) {
+        var tree = (tools.jackson.databind.node.ObjectNode) FailureEvent.JSON.readTree(json);
+        if (tree.path("schemaVersion").asInt() == 1 && !tree.has("behavioralScope")) tree.putNull("behavioralScope");
+        return FailureEvent.JSON.treeToValue(tree, CodingTaskPackage.class);
     }
 
     private static boolean has(List<Turn> evidence, Tool tool) {
@@ -189,7 +352,10 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
     }
 
     private static String digest(Object value) {
-        JsonNode canonical = InvestigationEvidence.canonical(FailureEvent.JSON.valueToTree(value));
+        JsonNode tree = FailureEvent.JSON.valueToTree(value);
+        if (value instanceof CodingTaskPackage task && task.schemaVersion() == 1)
+            ((tools.jackson.databind.node.ObjectNode) tree).remove("behavioralScope");
+        JsonNode canonical = InvestigationEvidence.canonical(tree);
         return FailureEvent.digest(FailureEvent.JSON.writeValueAsBytes(canonical));
     }
 }

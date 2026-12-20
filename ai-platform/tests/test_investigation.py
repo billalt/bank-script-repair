@@ -665,7 +665,8 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(repeated_successful_request(action, [missing]),
                           "A successful batch envelope must not hide an unsuccessful child")
         successful = {"action": action, "receipt": {"id": "e2", "status": "OK", "data": {
-            "results": [{"tool": "READ_SOURCE", "status": "OK", "arguments": child["arguments"]}]}}}
+            "results": [{"tool": "READ_SOURCE", "status": "OK", "arguments": child["arguments"],
+                         "sourceRanges": [child["arguments"]]}]}}}
         self.assertEqual("e2", repeated_successful_request(action, [successful]))
         different = {"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": 10, "last": 10}}
         requested_other = {"tool": "REQUEST_REPAIR_EVIDENCE", "arguments": {

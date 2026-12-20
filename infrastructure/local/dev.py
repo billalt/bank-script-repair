@@ -1,5 +1,6 @@
 """Local development stack. All mutable state belongs to one checkout and profile."""
 import argparse
+import ast
 import base64
 from contextlib import ExitStack
 import datetime
@@ -708,6 +709,15 @@ class Stack:
         ])
         return [path]
 
+    def behavioral_profile(self):
+        source = BANK / "app/validation_layout.py"
+        raw = source.read_bytes()
+        statement = next(node for node in ast.parse(raw).body if isinstance(node, ast.Assign)
+                         and any(isinstance(target, ast.Name) and target.id == "SELECTOR_PROFILE_SCOPE"
+                                 for target in node.targets))
+        return json.dumps({"description": ast.literal_eval(statement.value),
+                           "path": str(source.relative_to(ROOT)), "digest": hashlib.sha256(raw).hexdigest()})
+
     def incident_environment(self):
         password = hmac.new(self.env["SNAPSHOT_DB_PASSWORD"].encode(), b"ngwi-local-incident-db-v1", "sha256").hexdigest()
         artifact_revision = getattr(getattr(self, "revision", None), "name", "")
@@ -740,6 +750,7 @@ class Stack:
             "INCIDENT_INVESTIGATION_BLOBS": str(configured_manifest / "blobs"),
             "INCIDENT_INVESTIGATION_REPOSITORY": str(ROOT),
             "INCIDENT_BEHAVIORAL_TEMPLATE_ROOT": "mock-bank/app/templates/",
+            "INCIDENT_BEHAVIORAL_PROFILE": self.behavioral_profile(),
             "INCIDENT_INVESTIGATION_WORKER_TOKEN": settings.get("INVESTIGATION_WORKER_TOKEN", "x" * 48),
             "INCIDENT_INVESTIGATION_OPERATOR_TOKEN": settings.get("INVESTIGATION_OPERATOR_TOKEN", "y" * 48),
             "INCIDENT_INVESTIGATION_DAILY_MICRO": str(reservation),

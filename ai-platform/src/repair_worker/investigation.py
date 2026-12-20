@@ -569,7 +569,7 @@ def _request_signature(action):
 
 
 def repeated_successful_request(action, turns):
-    """Return the previous receipt ID for an identical successful evidence request."""
+    """Return the receipt ID for an overlapping read or identical successful request."""
     if not isinstance(action, dict) or action.get("tool") in {"SUBMIT_FINDINGS", "SUBMIT_PATCH", "EDIT_SOURCE", "RECALL_EVIDENCE"}:
         return None
     if action.get("tool") == "REQUEST_REPAIR_EVIDENCE":
@@ -582,9 +582,19 @@ def repeated_successful_request(action, turns):
             prior = prior_action.get("arguments", {}).get("requests", [])
             results = (receipt.get("data") or {}).get("results", [])
             for request, result in zip(prior, results):
-                if (result.get("status") == "OK"
-                        and _request_signature(request) in {_request_signature(item) for item in requested}):
-                    return receipt.get("id")
+                if result.get("status") != "OK":
+                    continue
+                for item in requested:
+                    tool = request.get("tool")
+                    if tool != item.get("tool"):
+                        continue
+                    if tool in {"READ_SOURCE", "READ_SDK"}:
+                        desired = item["arguments"]
+                        if any(span["file"] == desired["file"] and span["first"] <= desired["last"]
+                               and span["last"] >= desired["first"] for span in result.get("sourceRanges", [])):
+                            return receipt.get("id")
+                    elif _request_signature(request) == _request_signature(item):
+                        return receipt.get("id")
         return None
     signature = _request_signature(action)
     return next((turn["receipt"]["id"] for turn in turns if turn.get("receipt")
@@ -596,11 +606,20 @@ def repeated_successful_request(action, turns):
 
 def source_citations(excerpt):
     visible = excerpt.get("visibleRanges")
+    if "visibleLines" in excerpt:
+        visible = []
+        for number, _ in excerpt["visibleLines"]:
+            if visible and visible[-1]["last"] + 1 == number:
+                visible[-1]["last"] = number
+            else:
+                visible.append({"first": number, "last": number})
     if visible is None:
         visible = [{"first": excerpt["first"], "last": excerpt["last"]}]
     citations = []
-    for source in excerpt.get("sourceRefs", [{"evidence": excerpt["evidence"],
-                                                "first": excerpt["first"], "last": excerpt["last"]}]):
+    sources = excerpt.get("sourceRefs")
+    if sources is None:
+        sources = [{"evidence": excerpt["evidence"], "first": excerpt["first"], "last": excerpt["last"]}]
+    for source in sources:
         for span in visible:
             first, last = max(source["first"], span["first"]), min(source["last"], span["last"])
             if first <= last:
@@ -1138,6 +1157,8 @@ def build_graph(api, provider, *, repair=False, history=None):
                     reply.text, allow_legacy_fixture=os.environ.get("AI_EXECUTION_MODE", "offline") == "offline")
             else:
                 action, diagnostic = parse_decision(reply.text, decision_schema)
+            if action is not None and repair:
+                action, diagnostic = java_repair.reuse_source_ranges(action, turns, state["claim"]["repair"])
             if action is None:
                 outcome = "INVALID_OUTPUT"
             elif repeated_successful_request(action, turns):
@@ -1203,7 +1224,7 @@ async def investigate_once(api, provider, *, repair=False, embedding=None):
         validate_claim(claim, repair)
         if repair and isinstance(api, InvestigationApi):
             package = claim["repair"]["taskPackage"]
-            if (package["schemaVersion"] != 1 or package["readinessStatus"] != "READY"
+            if (package["schemaVersion"] not in (1, 2) or package["readinessStatus"] != "READY"
                     or package["investigationId"] != claim["repair"]["investigation"]
                     or not re.fullmatch("[0-9a-f]{64}", package["packageDigest"])):
                 raise ValueError("Invalid coding package")

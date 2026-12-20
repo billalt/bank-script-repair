@@ -57,6 +57,9 @@ class InvestigationEvidence {
     private static final int MAX_FILES = 32;
     @Value("${incident.investigation.behavioral-template-root:}")
     private String behavioralTemplateRoot = "";
+    @Value("${incident.investigation.behavioral-profile:}")
+    private String behavioralProfile = "";
+
     private final int maxFiles;
     private final int maxInitialFiles;
     private final int maxDepth;
@@ -932,6 +935,49 @@ class InvestigationEvidence {
         return new FormEvidence(VerifiedFormEvidence.describe(left, currentVerified, templates),
                 VerifiedFormEvidence.describe(right, baselineVerified, templates),
                 currentVerified && baselineVerified && VerifiedFormEvidence.sameControls(left, right));
+    }
+
+    record BehavioralProfile(String description, String path, String digest) {}
+    record BehavioralScope(BehavioralProfile validator, List<String> nativeDifferences) {}
+
+    boolean hasBehavioralProfile() { return !behavioralProfile.isBlank(); }
+
+    BehavioralScope behavioralScope(Pin pin, FormEvidence forms) {
+        if (!hasBehavioralProfile() || forms.baseline().size() != 1 || forms.current().size() != 1) return null;
+        try {
+            var profile = FailureEvent.JSON.readValue(behavioralProfile, BehavioralProfile.class);
+            if (profile.path() == null || !profile.path().matches("[\\w/-]{1,160}\\.py")
+                    || !FailureEvent.hash(profile.digest()) || repository == null) return null;
+            InvestigationContract.text(profile.description(), 320);
+            var path = repository.resolve(profile.path());
+            if (!sha256(ReleaseEvidence.read(path, 24_576)).equals(profile.digest())) return null;
+            var before = forms.baseline().getFirst().templatePath();
+            var after = forms.current().getFirst().templatePath();
+            if (before == null || after == null) {
+                return forms.unchangedSanitizedControls() ? new BehavioralScope(profile, List.of()) : null;
+            }
+            var templates = behavioralTemplates(pin.source());
+            var baseline = Path.of(before).getParent();
+            var current = Path.of(after).getParent();
+            var identifiers = Pattern.compile("\\bid\\s*=\\s*[\"']([A-Za-z_][A-Za-z0-9_-]{0,63})[\"']");
+            var differences = new ArrayList<String>();
+            for (var left : templates) {
+                var original = Path.of(left.path());
+                if (!baseline.equals(original.getParent()) || left.path().equals(before)) continue;
+                String sibling = current.resolve(original.getFileName()).toString();
+                for (var right : templates) {
+                    if (!right.path().equals(sibling)) continue;
+                    var originalIds = identifiers.matcher(left.markup()).results().map(m -> m.group(1)).toList();
+                    var currentIds = identifiers.matcher(right.markup()).results().map(m -> m.group(1)).toList();
+                    if (!originalIds.equals(currentIds))
+                        differences.add(original.getFileName() + " has different pinned native element IDs");
+                    break;
+                }
+            }
+            return new BehavioralScope(profile, differences.stream().limit(4).toList());
+        } catch (IOException | RuntimeException unavailable) {
+            return null;
+        }
     }
 
     private SnapshotEvidenceClient.VerifiedSnapshot verifiedFormSnapshot(EvidenceReference ref) {

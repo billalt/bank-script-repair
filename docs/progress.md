@@ -1,5 +1,13 @@
 # Project progress
 
+### C11.7 · Stable form-repair evidence · 2026-12-20
+
+- Version 2 packages retain cited Java for the form lookup, submit control, credential entry, authentication and navigation, the locator helper's exactly-one-match check, positive and negative login tests, and the standalone CLI expectations. The validator's verified selector-only baseline overlay is separate from the pinned native accounts and transaction templates, whose element identities differ.
+- Source coverage is based on successful returned ranges. Fully covered requests reuse prior evidence and partially covered requests dispatch only missing ranges. Regression tests cover clipped and overlapping reads, receipt citation preservation, and core source compaction.
+- Reconstructed all six prompts and the continuation for the stored live job `de06daa4-7b0e-497c-bf21-54225526dd35` against the original accepted investigation and the new package. The same cited core, all 15 checked source anchors, and the behavioral scope remained visible in every prompt within the unchanged 15,232-unit allocation target. The isolated workflow reached mocked step 7. The original live history and budget ledger were preserved.
+- `./run.sh investigation test` passed 13 PostgreSQL/Kafka coding cases, six investigation retry cases, the shared reservation concurrency check, and the focused Python, Java, and dashboard suites. The managed offline demo passed all 25 stages in 156.923 seconds. Its first coding turn produced a three-edit package-bound patch through the production decision parser without an evidence request. Independent validation, revalidation, synthetic approval, simulated publication, indexing, and dashboard checks passed.
+- Verification and deployment used no paid inference. The next live retry requires fresh operator authorization and sufficient budget. A native downstream extraction repair is outside this login change.
+
 ### C11.7 · Coding recovery and prepared handoff · 2026-12-19
 
 - Both historical jobs stopped after a settled step 2, with the action persisted and the receipt absent. The replayed first receipts matched the stored JSON values. The second batches serialized to 7,555 and 8,777 compact bytes. Both crossed the generic 7,200-byte queue guard before commit and returned HTTP 400. The second would also cross the former 8,192-byte Python advance limit. Five fences were used. A pending step prevented reservation 3. Original provider request and response bodies and intermediate lease timestamps were unavailable.

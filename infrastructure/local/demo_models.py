@@ -45,6 +45,9 @@ def source_files(overview):
 
 def visible_source_lines(excerpt):
     """Map only explicitly visible excerpt lines to their pinned source numbers."""
+    if "visibleLines" in excerpt:
+        indent = " " * excerpt.get("indent", 0)
+        return {number: indent + line if line else line for number, line in excerpt["visibleLines"]}
     marker = "… source lines omitted …"
     text_lines = [line for line in excerpt.get("excerpt", "").splitlines() if line != marker]
     visible = excerpt.get("visibleRanges")
@@ -920,14 +923,38 @@ class CompactRepairFixture:
             packet_items = packet if isinstance(packet, list) else packet.get("items", [])
             evidence_items = [item for item in packet_items
                               if isinstance(item, dict) and item.get("status") == "OK"]
-            snapshot = next(item for item in evidence_items if item.get("kind") == "SNAPSHOT")
-            token = next(item["token"] for item in snapshot.get("selectorTokens", [])
-                         if item.get("provenance") == "TRUSTED_LITERAL" and item.get("tag") == "form"
-                         and item.get("attribute") == "id")
-            login = next(item for item in evidence_items if item.get("kind") == "SOURCE"
-                         and item.get("role") == "FAILURE_REFERENCE"
-                         and "MockBankV1Login.java" in file_by_id.get(item.get("file"), {}).get("path", "")
-                         and any("V1Selectors.LOGIN_FORM" in line for line in item.get("lines", [])))
+            current_forms = context.get("codingTask", {}).get("verifiedFormMetadata", {}).get("currentForms", [])
+            if current_forms:
+                token = current_forms[0]["trustedId"]
+            else:
+                snapshot = next(item for item in evidence_items if item.get("kind") == "SNAPSHOT")
+                token = next(item["token"] for item in snapshot.get("selectorTokens", [])
+                             if item.get("provenance") == "TRUSTED_LITERAL" and item.get("tag") == "form"
+                             and item.get("attribute") == "id")
+
+            def prepared_span(path, marker, context_before=0, context_after=0):
+                for excerpt in overview.get("sourceExcerpts", []):
+                    file_id = excerpt["file"]
+                    if not file_by_id.get(file_id, {}).get("path", "").endswith(path):
+                        continue
+                    visible = visible_source_lines(excerpt)
+                    for number, line in visible.items():
+                        if marker not in line:
+                            continue
+                        first, last = number - context_before, number + context_after
+                        ref = next((r for r in excerpt.get("sourceRefs", [])
+                                    if r["first"] <= first <= last <= r["last"]), None)
+                        if ref and all(n in visible for n in range(first, last + 1)):
+                            return {"file": file_id, "first": first, "last": last, "evidence": ref["evidence"],
+                                    "lines": [visible[n] for n in range(first, last + 1)]}
+                return None
+
+            login = prepared_span("MockBankV1Login.java", "page.locator(V1Selectors.LOGIN_FORM)")
+            if login is None:
+                login = next(item for item in evidence_items if item.get("kind") == "SOURCE"
+                             and item.get("role") == "FAILURE_REFERENCE"
+                             and "MockBankV1Login.java" in file_by_id.get(item.get("file"), {}).get("path", "")
+                             and any("V1Selectors.LOGIN_FORM" in line for line in item.get("lines", [])))
             login_line_index = next(index for index, line in enumerate(login["lines"])
                                     if "V1Selectors.LOGIN_FORM" in line)
             login_line = login["lines"][login_line_index]
@@ -935,10 +962,10 @@ class CompactRepairFixture:
                        ('getAttribute("method")', 'matchesTarget(', 'page.locator(V1Selectors.LOGIN_FORM)')):
                 return unsupported("PINNED_LOGIN_CALLSITE_UNAVAILABLE")
             login_path = file_by_id.get(login.get("file"), {}).get("path", "")
-            if not login_path.endswith("/MockBankV1Login.java"):
+            if not login_path.endswith("MockBankV1Login.java"):
                 return unsupported("PINNED_LOGIN_SOURCE_UNAVAILABLE")
             test_file = next(item for item in files if item.get("path", "").endswith(
-                "/MockBankV1LoginIT.java"))
+                "MockBankV1LoginIT.java"))
             # The collector includes the direct V2 expectation. A second
             # expectation in the same pinned test class governs the standalone
             # entry point and must be reviewed before changing the shared login.
@@ -970,7 +997,9 @@ class CompactRepairFixture:
                     "requests": [{"tool": "READ_SOURCE", "arguments": {
                         "file": test_file["id"], "first": 240, "lineCount": 21 if malformed_range else 1}}],
                 })
-            direct_test = next(item for item in evidence_items if item.get("kind") == "SOURCE"
+            direct_test = prepared_span("MockBankV1LoginIT.java", "void v2ReportsMissingV1LoginForm", 1, 7)
+            if direct_test is None:
+                direct_test = next(item for item in evidence_items if item.get("kind") == "SOURCE"
                                and item.get("role") == "RELATED_TEST"
                                and item.get("file") == test_file["id"]
                                and any("v2ReportsMissingV1LoginForm" in line for line in item.get("lines", [])))

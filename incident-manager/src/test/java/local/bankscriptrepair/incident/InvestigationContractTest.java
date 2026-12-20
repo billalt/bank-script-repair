@@ -66,7 +66,8 @@ class InvestigationContractTest {
 
         var successful = new Turn(UUID.randomUUID(), 1, action, new Receipt("e1", "OK",
                 FailureEvent.JSON.readTree("""
-                        {"results":[{"tool":"READ_SOURCE","status":"OK","data":{}}]}
+                        {"results":[{"tool":"READ_SOURCE","status":"OK","data":{},
+                          "sourceRanges":[{"file":"f0","first":1,"last":2}]}]}
                         """), List.of()));
         assertTrue(repeatedSuccessfulRepairRequest(requested, List.of(successful)));
         var otherRange = new RepairReadRequest(Tool.READ_SOURCE, FailureEvent.JSON.readTree("""
@@ -80,6 +81,17 @@ class InvestigationContractTest {
         assertTrue(retryableCodingAttempt("BLOCKED", "BUDGET_LIMIT", 6, true, true, false));
         assertFalse(retryableCodingAttempt("BLOCKED", "BUDGET_LIMIT", 6, true, false, false));
         assertFalse(retryableCodingAttempt("BLOCKED", "BUDGET_LIMIT", 6, false, true, false));
+    }
+
+    @Test void codingReadOverlapUsesReturnedCoverage() {
+        var prior = new Read("f0", 10, 20);
+        var action = new Action(Tool.READ_SOURCE, FailureEvent.JSON.valueToTree(prior));
+        var receipt = new Receipt("p1", "OK", FailureEvent.JSON.createObjectNode(), List.of(new SourceRange("f0", 10, 16)));
+        var history = List.of(new Turn(java.util.UUID.randomUUID(), 0, action, receipt));
+        var overlap = new RepairReadRequest(Tool.READ_SOURCE, FailureEvent.JSON.valueToTree(new Read("f0", 15, 19)));
+        var remainder = new RepairReadRequest(Tool.READ_SOURCE, FailureEvent.JSON.valueToTree(new Read("f0", 17, 20)));
+        assertTrue(repeatedSuccessfulRepairRequest(overlap, history));
+        assertFalse(repeatedSuccessfulRepairRequest(remainder, history));
     }
 
     @Test void codingCannotPromoteSanitizedAliasesToSelectors() {

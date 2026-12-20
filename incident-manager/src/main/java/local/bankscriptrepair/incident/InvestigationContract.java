@@ -201,17 +201,38 @@ final class InvestigationContract {
     }
     record RepairEvidenceRequest(String question, List<RepairReadRequest> requests) {}
 
+    static boolean sourceRead(Tool tool) {
+        return tool == Tool.READ_SOURCE || tool == Tool.READ_SDK;
+    }
+
     static boolean repeatedSuccessfulRepairRequest(RepairReadRequest requested, List<Turn> history) {
+        if (sourceRead(requested.tool())) {
+            var range = new Action(requested.tool(), requested.arguments()).args(Read.class);
+            for (var turn : history) {
+                var receipt = turn.receipt();
+                if (receipt == null || !"OK".equals(receipt.status())) continue;
+                if (turn.action().tool() == requested.tool() && receipt.sourceRanges().stream().anyMatch(span ->
+                        span.file().equals(range.file()) && span.first() <= range.last() && span.last() >= range.first()))
+                    return true;
+                if (turn.action().tool() != Tool.REQUEST_REPAIR_EVIDENCE) continue;
+                for (var result : receipt.data().path("results")) {
+                    if (!requested.tool().name().equals(result.path("tool").asText())
+                            || !"OK".equals(result.path("status").asText())) continue;
+                    for (var span : result.path("sourceRanges"))
+                        if (range.file().equals(span.path("file").asText())
+                                && span.path("first").asInt() <= range.last() && span.path("last").asInt() >= range.first())
+                            return true;
+                }
+            }
+            return false;
+        }
         for (var turn : history) {
             if (turn.action() == null || turn.action().tool() != Tool.REQUEST_REPAIR_EVIDENCE
                     || turn.receipt() == null || !"OK".equals(turn.receipt().status())) continue;
-            var prior = turn.action().args(RepairEvidenceRequest.class).requests();
-            var results = turn.receipt().data().path("results");
-            for (int i = 0; i < prior.size() && i < results.size(); i++) {
-                var item = prior.get(i);
-                if (item.tool() == requested.tool() && item.arguments().equals(requested.arguments())
-                        && "OK".equals(results.get(i).path("status").asText())) return true;
-            }
+            for (var result : turn.receipt().data().path("results"))
+                if (requested.tool().name().equals(result.path("tool").asText())
+                        && requested.arguments().equals(result.path("arguments"))
+                        && "OK".equals(result.path("status").asText())) return true;
         }
         return false;
     }

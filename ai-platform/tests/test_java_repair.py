@@ -3,7 +3,7 @@ import unittest
 from repair_worker.investigation import parse_decision
 from repair_worker.investigation import repeated_successful_request
 from repair_worker.investigation import source_citations
-from repair_worker.java_repair import INSTRUCTIONS, TOOLS, RepairDecision, build_prompt, prompt
+from repair_worker.java_repair import INSTRUCTIONS, TOOLS, RepairDecision, build_prompt, prompt, reuse_source_ranges, _repair_core
 from repair_worker.provider import input_cap
 from repair_worker.investigation import INPUT_CAP, CONTEXT_HEADROOM
 
@@ -14,6 +14,36 @@ def turn(step, tool, arguments, data, ranges=()):
 
 
 class JavaRepairPolicyTest(unittest.TestCase):
+    def test_overlapping_reads_dispatch_only_uncovered_lines(self):
+        def read(first, last):
+            return {"tool": "READ_SOURCE", "arguments": {"file": "f0", "first": first, "last": last}}
+        result = {"tool": "READ_SOURCE", "arguments": read(10, 20)["arguments"], "status": "OK",
+                  "sourceRanges": [{"file": "f0", "first": 10, "last": 16}], "data": {}}
+        history = [turn(1, "REQUEST_REPAIR_EVIDENCE", {"requests": [read(10, 20)]}, {"results": [result]})]
+        repair = {"evidence": []}
+        action = {"tool": "REQUEST_REPAIR_EVIDENCE", "arguments": {"requests": [read(7, 19), read(15, 21)]}}
+        normalized, diagnostic = reuse_source_ranges(action, history, repair)
+        self.assertIsNone(diagnostic)
+        self.assertEqual([read(7, 9), read(17, 19), read(20, 21)], normalized["arguments"]["requests"])
+        action["arguments"]["requests"] = [read(11, 16)]
+        self.assertEqual((None, "REPAIR_DUPLICATE_REQUEST"), reuse_source_ranges(action, history, repair))
+
+    def test_core_merges_overlapping_reads_and_preserves_both_citations(self):
+        file = {"id": "f0", "digest": "a" * 64}
+        receipts = []
+        for index, first in enumerate((4, 5), start=1):
+            span = {"file": "f0", "first": first, "last": first + 2}
+            read = turn(0, "READ_SOURCE", span, {"file": file, "range": span,
+                        "coreLines": [first, first + 1, first + 2],
+                        "lines": [f"line {n}" for n in range(first, first + 3)]}, [span])
+            read["receipt"]["id"] = f"p{index}"
+            receipts.append(read)
+        excerpt, = _repair_core(receipts)
+        self.assertEqual([[n, f"line {n}"] for n in range(4, 8)], excerpt["visibleLines"])
+        self.assertEqual([{"evidence": "p1", "file": "f0", "first": 4, "last": 6},
+                          {"evidence": "p2", "file": "f0", "first": 5, "last": 7}], source_citations(excerpt))
+        self.assertEqual(file["digest"], excerpt["digest"])
+
     def test_prepared_source_and_runtime_fit_before_optional_history(self):
         files = [{"id": f"f{index}", "path": f"bank/src/{'test' if index == 2 else 'main'}/java/Part{index}.java",
                   "digest": "d" * 64, "sdk": False, "editable": index != 1} for index in range(3)]

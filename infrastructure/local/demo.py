@@ -546,11 +546,17 @@ def workflow(stack, report, live, cleanup):
         info["candidate"] = candidate
         agent_stage(stack, True, candidate, info, live)
         package = stack.db("SELECT package_id,package_digest,manifest->>'readinessStatus',"
-                           "jsonb_array_length(manifest->'additionalEvidence') FROM coding_task_package "
+                           "jsonb_array_length(manifest->'additionalEvidence'),"
+                           "manifest->'behavioralScope' IS NOT NULL AND manifest->'behavioralScope' <> 'null'::jsonb,"
+                           "(SELECT count(DISTINCT read->'receipt'->'data'->>'role') "
+                           " FROM jsonb_array_elements(manifest->'additionalEvidence') read "
+                           " WHERE read->'receipt'->'data' ? 'coreLines') FROM coding_task_package "
                            f"WHERE coding_job='{uuid.UUID(candidate)}'")
-        package_id, package_digest, readiness, reads = package.split("|")
+        package_id, package_digest, readiness, reads, scoped, core_roles = package.split("|")
         require(readiness == "READY" and int(reads) > 0, "Coding did not use a ready enriched task package")
-        info.update(package=package_id, packageDigest=package_digest, preparedSourceReads=int(reads))
+        require(scoped == "t" and int(core_roles) == 3,
+                "Coding did not pin form flow, helper declarations, tests, and the selector-only behavioral scope")
+        info.update(package=package_id, packageDigest=package_digest, preparedSourceReads=int(reads), coreRoles=int(core_roles))
         if not live:
             require(info["diagnostics"] == [] and info["tools"] == ["SUBMIT_PATCH:OK"],
                     "The prepared coding task did not produce an immediate patch")

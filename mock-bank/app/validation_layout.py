@@ -2,6 +2,10 @@
 
 from jinja2 import ChoiceLoader, DictLoader
 
+SELECTOR_PROFILE_SCOPE = (
+    "Selector-only validation overlays the baseline templates on both routes. The affected page changes one selector, "
+    "while downstream extraction still uses the baseline layouts. Native downstream layouts are outside this validation profile."
+)
 REPLACEMENT_FORM = "sign-in-form"
 
 

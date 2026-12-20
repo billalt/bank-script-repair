@@ -305,7 +305,7 @@ class InvestigationQueue {
     private CodingTaskPackage storedPackage(UUID id) {
         return jdbc.sql("SELECT manifest::text,package_id,package_digest FROM coding_task_package WHERE coding_job=:id")
                 .param("id", id).query((row, index) -> {
-                    var task = decode(row.getString(1), CodingTaskPackage.class);
+                    var task = CodingTaskPackage.decode(row.getString(1));
                     if (!task.packageId().equals(row.getObject(2, UUID.class))
                             || !task.packageDigest().equals(row.getString(3))) throw RepairQueue.conflict();
                     return task;
@@ -449,7 +449,10 @@ class InvestigationQueue {
                         history(job.id()), job.pin(), evidence);
             if (action.tool() == Tool.REQUEST_REPAIR_EVIDENCE) {
                 var batch = action.args(RepairEvidenceRequest.class);
-                var previous = history(job.id());
+                var previous = new java.util.ArrayList<>(history(job.id()));
+                var task = storedPackage(job.id());
+                if (task != null) previous.addAll(task.additionalEvidence());
+                previous.addAll(parentEvidence(job));
                 for (var request : batch.requests()) {
                     if (repeatedSuccessfulRepairRequest(request, previous))
                         throw new DecisionRejected(Diagnostic.REPAIR_DUPLICATE_REQUEST);
