@@ -191,6 +191,8 @@ class InvestigationQueue {
                 .param("parent", root.id()).query(UUID.class).optional().orElseThrow(RepairQueue::conflict);
         if (!latest.equals(priorId)) throw RepairQueue.conflict();
         lockQuota();
+        if ("BUDGET_LIMIT".equals(prior.reason()) && !sharedBudget.allows(reservationMicro(repairModel, offline)))
+            throw new LimitExceeded("BUDGET_LIMIT");
         if (jdbc.sql("SELECT EXISTS(SELECT 1 FROM investigation_job WHERE retry_of=:job)")
                 .param("job", priorId).query(Boolean.class).single()) throw RepairQueue.conflict();
         if (jdbc.sql("SELECT EXISTS(SELECT 1 FROM investigation_job WHERE parent_investigation=:parent AND manual_parent IS NULL AND state IN ('QUEUED','RUNNING') AND deadline>clock_timestamp())")

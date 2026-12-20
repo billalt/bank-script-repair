@@ -52,6 +52,39 @@ class JavaRepairPolicyTest(unittest.TestCase):
         self.assertEqual([zero], runtime["runtime"]["events"])
         self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
 
+    def test_latest_successful_batch_is_visible_under_prepared_prompt_pressure(self):
+        files = [{"id": f"f{i}", "path": f"bank/src/main/java/Part{i}.java", "digest": "d" * 64,
+                  "sdk": False, "editable": True} for i in range(5)]
+        prepared, results = [], []
+        for index, file in enumerate(files, start=1):
+            rng = {"file": file["id"], "first": 5, "last": 13}
+            data = {"file": file, "range": rng, "role": "CITED_DECLARATION", "editable": True,
+                    "anchorFirst": 5, "anchorLast": 5, "lines": ["    checkOld();" + " " * 45] * 9}
+            source = turn(0, "READ_SOURCE", rng, data, [rng])
+            source["receipt"]["id"] = f"p{index}"
+            prepared.append(source)
+            if index <= 3:
+                new = {"file": file["id"], "first": 80, "last": 89}
+                results.append({"tool": "READ_SOURCE", "arguments": new, "status": "OK",
+                    "sourceRanges": [new], "data": {"file": file, "range": new,
+                                                   "lines": [f"    checkFresh{index}();" + " " * 55] * 10}})
+        batch = turn(1, "REQUEST_REPAIR_EVIDENCE", {"requests": []}, {"results": results})
+        repair = {"findings": {"facts": [{"statement": "Observed failure. " + "x" * 290, "evidence": ["c1"]}] * 5},
+                  "evidence": [], "sourceFiles": files,
+                  "taskPackage": {"additionalEvidence": prepared, "currentForms": [], "baselineForms": [],
+                      "repairSpecification": {"operation": "LOGIN", "failureClassification": "SELECTOR_MISMATCH",
+                                              "affectedTests": [], "preservedBehavior": [], "negativeTests": []}},
+                  "collectedEvidence": {"items": [{"id": "c1", "kind": "RUNTIME", "status": "OK",
+                                                   "data": {"failureKind": "SCRIPT_FAILURE"}}]}}
+        content, report = build_prompt(repair, [batch], 1, None)
+        self.assertIsNotNone(content)
+        view = json.loads(content)["evidenceOverview"]
+        self.assertEqual(["OK", "OK", "OK"], [request["status"] for request in view["evidenceRequests"]])
+        for index in range(1, 4):
+            self.assertTrue(any(f"checkFresh{index}" in row["excerpt"] and row["evidence"] == "r-e1"
+                                for row in view["sourceExcerpts"]))
+        self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
+
     def test_search_receipts_and_test_inventory_survive_coding_context_allocation(self):
         search = turn(1, "SEARCH_SOURCE", {"text": "sampleTest", "offset": 0},
                      {"hits": [{"file": "f-test", "first": 24, "last": 24}]})

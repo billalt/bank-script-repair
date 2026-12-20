@@ -359,11 +359,12 @@ def build_prompt(repair, turns, last_step, correction, historical=None):
         if any(forms.values()):
             forms["unchangedSanitizedControls"] = package.get("unchangedSanitizedControls", False)
             base["codingTask"]["verifiedFormMetadata"] = forms
-    # Failed or unavailable child outcomes govern safe retry behavior. Keep a
-    # small explicit ledger in the mandatory base envelope so the allocator
-    # cannot hide it under source excerpts or catalog pressure.
-    base["evidenceOverview"]["evidenceRequests"] = [request for request in overview.get("evidenceRequests", [])
-                                                    if request.get("status") != "OK"][-6:]
+    latest_current_id = current[-1]["receipt"]["id"] if current else None
+    # Keep request identities and outcomes visible even when a result body must be compacted.
+    base["evidenceOverview"]["evidenceRequests"] = [
+        request for request in overview.get("evidenceRequests", [])
+        if request.get("status") != "OK" or package and request.get("evidence") == latest_current_id
+    ][-6:]
     if correction is not None:
         code = correction["diagnostic"]
         base["decisionCorrection"] = {"code": code, "remainingAttempts": correction["remainingAttempts"],
@@ -428,6 +429,7 @@ def build_prompt(repair, turns, last_step, correction, historical=None):
                          and entry.get("kind") == "SOURCE" and isinstance(entry.get("id"), str)}
     prepared = package.get("additionalEvidence", [])
     prepared_ids = {turn["receipt"]["id"] for turn in prepared}
+    prepared_items = []
     if prepared:
         relevant_files = dict.fromkeys(
             [point[0] for point in cited_lines] + package["repairSpecification"]["affectedTests"])
@@ -452,7 +454,13 @@ def build_prompt(repair, turns, last_step, correction, historical=None):
             limit = 640
             if data["role"] == "CITED_DECLARATION":
                 limit = 820 if data.get("editable") else 320
-            base["evidenceOverview"]["sourceExcerpts"].append(_shorten_source_excerpt(original, limit, preferred))
+            excerpt = _shorten_source_excerpt(original, limit, preferred)
+            if latest_current_id is None:
+                base["evidenceOverview"]["sourceExcerpts"].append(excerpt)
+            else:
+                compact = _shorten_source_excerpt(original, min(380, limit), preferred)
+                prepared_items.append(ContextItem(("evidenceOverview", "sourceExcerpts"), (compact, excerpt),
+                                                  f"prepared:{receipt['id']}"))
     if prepared:
         # The full trace can exceed the space left after mandatory source and forms.
         # Keep a cited failing event and frame available before allocating optional receipts.
@@ -472,13 +480,35 @@ def build_prompt(repair, turns, last_step, correction, historical=None):
                 "events": [failure] if failure else events[:1], "frames": [frame] if frame else frames[:1],
             }}
             base["evidenceOverview"].setdefault("collectedEvidence", []).append(compact)
-        items.extend(item for item in collected_items if item.variants[0].get("kind") != "RUNTIME")
-    else:
-        items.extend(collected_items)
+        collected_items = [item for item in collected_items if item.variants[0].get("kind") != "RUNTIME"]
     source_turns = [turn for turn in all_turns
                     if turn["receipt"].get("id") not in prepared_ids
                     and not (turn["choice"].get("tool") == "READ_SOURCE"
                              and turn["receipt"].get("id") in packet_source_ids)]
+    if package and latest_current_id:
+        newest_turns = [turn for turn in successful if turn["receipt"]["id"] == latest_current_id]
+        # Limit each fresh read independently. One large excerpt must leave room for its batch siblings.
+        for turn in newest_turns:
+            for item in _source_context_items([turn], hits, frame_lines, cited_lines):
+                options = tuple(value for value in item.variants if len(payload(value).encode("ascii")) <= 1050)
+                if options:
+                    items.append(ContextItem(item.section, options, item.label))
+        newest_summary = evidence_overview(newest_turns, turns=newest_turns)
+        for key in ("sourceHits", "trustedSelectorTokens", "comparisons"):
+            for value in newest_summary.get(key, [])[:8]:
+                items.append(ContextItem(("evidenceOverview", key), (value,), f"fresh:{key}:{latest_current_id}"))
+        for turn in newest_turns:
+            if turn["choice"]["tool"] != "RESOLVE_SOURCE":
+                continue
+            data = turn["receipt"]["data"]
+            result = {"evidence": latest_current_id, "symbol": data.get("symbol"),
+                      "status": data.get("resolutionStatus"), "ranges": turn["receipt"]["sourceRanges"],
+                      "candidates": [entry["id"] for entry in data.get("candidates", []) if "id" in entry]}
+            items.append(ContextItem(("evidenceOverview", "resolvedDeclarations"), (result,),
+                                     f"fresh:resolved:{latest_current_id}"))
+        items.extend(prepared_items)
+        source_turns = [turn for turn in source_turns if turn["receipt"]["id"] != latest_current_id]
+    items.extend(collected_items)
     items.extend(_source_context_items(source_turns, hits, frame_lines, cited_lines,
                                       recalled_ids | critical_packet_evidence))
     # The compact staged-edit pointer is mandatory in the base envelope. Full
@@ -522,7 +552,6 @@ def build_prompt(repair, turns, last_step, correction, historical=None):
     current_history_items = []
     parent_history_items = []
     current_evidence_ids = {turn["receipt"]["id"] for turn in current if turn.get("receipt")}
-    latest_current_id = current[-1]["receipt"].get("id") if current else None
     # Exact history identity and source/action arguments; large results are
     # represented by one overview item, never copied into each turn.
     for turn in all_turns:
@@ -587,11 +616,13 @@ def build_prompt(repair, turns, last_step, correction, historical=None):
             variants.append({**signal, "events": events})
         items.append(ContextItem(("evidenceOverview", "runSignals"), variants, f"run:{signal.get('evidence')}"))
     for value in overview.get("trustedSelectorTokens", []):
-        if value.get("evidence") in packet_snapshot_ids:
+        if value.get("evidence") in packet_snapshot_ids or package and value.get("evidence") == latest_current_id:
             continue
         items.append(ContextItem(("evidenceOverview", "trustedSelectorTokens"), (value,),
                                  f"selector-token:{value.get('evidence', '')}"))
     for hit in overview.get("sourceHits", []):
+        if package and hit.get("evidence") == latest_current_id:
+            continue
         items.append(ContextItem(("evidenceOverview", "sourceHits"), (hit,),
                                  f"source-hit:{hit.get('evidence', '')}:{hit.get('file')}:{hit.get('first')}"))
     # Preserve current action/result identifiers once; compact parent details
@@ -602,7 +633,7 @@ def build_prompt(repair, turns, last_step, correction, historical=None):
     items.extend(historical_items(historical, ("untrustedHistoricalRepairs",)))
     # Preserve the pinned catalog for later discovery only after current
     # observations and source ranges have been considered by the allocator.
-    visible_catalog_ids = {file.get("id") for file in test_inventory}
+    visible_catalog_ids = base_file_ids | {file["id"] for file in test_inventory}
     for file in sorted(catalog.values(), key=lambda value: (is_test(value), value.get("path", ""))):
         if file.get("id") in visible_catalog_ids:
             continue
@@ -613,6 +644,8 @@ def build_prompt(repair, turns, last_step, correction, historical=None):
         if key == "snapshots":
             values = [value for value in values if value.get("evidence") not in packet_snapshot_ids]
         for value in reversed(values) if key in {"observations", "comparisons", "snapshots"} else values:
+            if key == "comparisons" and package and value.get("evidence") == latest_current_id:
+                continue
             items.append(ContextItem(("evidenceOverview", key), (value,), f"{key}:{value.get('evidence', '')}"))
     for item in test_files:
         items.append(ContextItem(("candidateReview", "testFiles"), (item,), f"candidate-test:{item['file']}"))

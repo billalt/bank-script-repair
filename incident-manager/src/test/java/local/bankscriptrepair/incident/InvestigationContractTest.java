@@ -76,6 +76,12 @@ class InvestigationContractTest {
                 "A distinct pinned source range remains requestable");
     }
 
+    @Test void aBudgetLimitedCodingAttemptRequiresConfirmedReadinessAfterSettlement() {
+        assertTrue(retryableCodingAttempt("BLOCKED", "BUDGET_LIMIT", 6, true, true, false));
+        assertFalse(retryableCodingAttempt("BLOCKED", "BUDGET_LIMIT", 6, true, false, false));
+        assertFalse(retryableCodingAttempt("BLOCKED", "BUDGET_LIMIT", 6, false, true, false));
+    }
+
     @Test void codingCannotPromoteSanitizedAliasesToSelectors() {
         var edit = new JavaRepairWorkspace.Edit("f0", 1, 1, "p1",
                 List.of("page.locator(\"#ngwi-alias-" + "a".repeat(32) + "\");"));
