@@ -1,0 +1,121 @@
+"""Render reviewed synthetic pages and emit only selector, shape, and fixture provenance."""
+
+from decimal import Decimal
+from hashlib import sha256
+from html.parser import HTMLParser
+import json
+from pathlib import Path
+import re
+import sys
+
+LITERAL = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+
+class Body(HTMLParser):
+    def __init__(self, markup):
+        super().__init__()
+        self.tokens = []
+        self.stack = []
+        self.feed(markup)
+        self.close()
+        if self.stack or not self.tokens or self.tokens[0][1] != "body":
+            raise ValueError("Malformed fixture body")
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "body" and not self.stack:
+            return
+        if len(dict(attrs)) != len(attrs):
+            raise ValueError("Duplicate fixture attribute")
+        self.tokens.append(("open", tag, tuple(sorted(attrs))))
+        if tag in VOID:
+            self.tokens.append(("close", tag))
+        else:
+            self.stack.append(tag)
+
+    handle_startendtag = handle_starttag
+
+    def handle_endtag(self, tag):
+        if self.stack and self.stack.pop() != tag:
+            raise ValueError("Unbalanced fixture body")
+        if self.tokens and self.tokens[-1] != ("close", "body"):
+            self.tokens.append(("close", tag))
+
+    def handle_data(self, data):
+        if self.stack and data.strip():
+            self.tokens.append(("text", data))
+
+
+def shape_signature(tokens):
+    """Preserve attribute positions and token equality without exposing selector spellings."""
+    numbers = {}
+    result = []
+    for token in tokens:
+        if token[0] == "text":
+            continue
+        if token[0] == "close":
+            result.append(f"</{token[1]}>")
+            continue
+        attrs = dict(token[2])
+        values = []
+        for name in ("id", "class", "name"):
+            value = attrs.get(name) or ""
+            parts = value.split() if name == "class" else [value]
+            aliases = [str(numbers.setdefault(part, len(numbers))) for part in parts
+                       if len(value) <= 160 and LITERAL.fullmatch(part)]
+            if aliases:
+                values.append(f' {name}="' + " ".join(aliases) + '"')
+        result.append(f"<{token[1]}" + "".join(values) + ">")
+    return "".join(result)
+
+
+def equivalence(before, after):
+    """Accept a unique ID rename. Preserve every other attribute and all body text."""
+    left, right = Body(before).tokens, Body(after).tokens
+    differences = [(a, b) for a, b in zip(left, right) if a != b]
+    if len(left) != len(right) or len(differences) != 1:
+        raise ValueError("Fixture changes content or structure")
+    a, b = differences[0]
+    if a[0] != "open" or a[:2] != b[:2] or b[0] != "open":
+        raise ValueError("Fixture change is not an element identity")
+    baseline, current = dict(a[2]), dict(b[2])
+    old_id, new_id = baseline.pop("id", ""), current.pop("id", "")
+    if baseline != current or not all(LITERAL.fullmatch(value) for value in (old_id, new_id)):
+        raise ValueError("Fixture changes more than the ID")
+    for tokens, value in ((left, old_id), (right, new_id)):
+        if sum(t[0] == "open" and dict(t[2]).get("id") == value for t in tokens) != 1:
+            raise ValueError("Fixture ID is ambiguous")
+    shape = shape_signature(left)
+    return {"tag": a[1], "oldId": old_id, "newId": new_id, "shapeDigest": sha256(shape.encode("ascii")).hexdigest()}
+
+
+def main(root):
+    from jinja2 import Environment, FileSystemLoader
+    sys.path.insert(0, str(root / "mock-bank"))
+    from app.accounts_layout import install
+    from app.account_data import CURRENCY
+    from app.data_variations import accounts_for
+
+    path = root / "infrastructure/validation/profiles/accounts-v1.json"
+    profile_bytes = path.read_bytes()
+    profile = json.loads(profile_bytes)
+    for path, digest in profile["fixtureFiles"].items():
+        if path.startswith("/bank/app/"):
+            file = root / ("mock-bank" + path.removeprefix("/bank"))
+            if sha256(file.read_bytes()).hexdigest() != digest:
+                raise ValueError("Reviewed fixture differs from managed renderer")
+    templates = Environment(loader=FileSystemLoader(root / "mock-bank/app/templates"), autoescape=True)
+    install(templates)
+    variants = []
+    for mode in ("default", "expanded", "empty"):
+        accounts = accounts_for(mode)
+        context = {"accounts": accounts, "total_balance": sum((x.balance for x in accounts), Decimal("0.00")),
+                   "currency": CURRENCY}
+        result = equivalence(templates.get_template("v1/accounts.html").render(context),
+                             templates.get_template("accounts/accounts.html").render(context))
+        variants.append(result)
+    print(json.dumps({"version": 1, "profileDigest": sha256(profile_bytes).hexdigest(), "variants": variants}))
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

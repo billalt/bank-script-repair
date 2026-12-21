@@ -1,5 +1,11 @@
 # Project progress
 
+### Parser compatibility readiness · 2026-12-21
+
+- The live accounts captures differed only by their verified list ID in the full sanitized projection. The captures preserved two rows and two links but omitted text and href values. The readiness gate previously had no way to classify or verify the persisted parser compatibility question.
+- Readiness now requires exact projected equality under a unique ID substitution, a successful baseline run from the same pinned artifact, a verified Java lookup, and a matching digest-bound replay of the reviewed synthetic fixture. The replay compares body content and attributes before emitting only bounded proof metadata.
+- The historical question is classified by investigation ID, findings digest and index. The original findings and blocked package remain immutable. A read-only reconstruction resolved the requirement with current evidence and rendered a 13,342-unit tool-free request under the existing 15,232-unit target. The accepted login history also remained READY. The accounts offline control passed all nine independent validator stages, and the default demo passed 25/25. Focused tests reject missing evidence, unreviewed questions, incompatible rows, and changes to reviewed fixture values or link targets.
+
 ### Accounts-page repair generalization · 2026-12-21
 
 - Added the accounts-only Mock Bank layout and a scoped supplemental source manifest from the existing artifact commit. Login, transaction pages and data fixtures are unchanged. Existing activation and source attestations remain preserved.

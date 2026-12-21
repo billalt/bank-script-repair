@@ -1311,9 +1311,26 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                     "NGWI_EVIDENCE_RUN_TIMELINE": "true",
                     **self.classification_environment()},
                    [self.app_jars["ngwi-simulator"], config, WORKER / "seccomp.json", *release_inputs])
+        incident_environment = self.incident_environment()
+        proof_inputs = []
+        if incident_environment.get("INCIDENT_INVESTIGATION_ACCOUNTS_CATALOG"):
+            proof = self.state / "parser-fixture-proof.json"
+            try:
+                result = self.cmd([self.venv / "bin/python", "-B", LOCAL / "parser_fixture.py", ROOT],
+                                  capture=True, timeout=10, check=False)
+            except subprocess.TimeoutExpired:
+                result = None
+            if isinstance(result, str) and result:
+                data = result.encode("ascii")
+                if not proof.exists() or proof.read_bytes() != data:
+                    atomic(proof, data)
+                incident_environment["INCIDENT_INVESTIGATION_PARSER_FIXTURE_PROOF"] = str(proof)
+                proof_inputs.append(proof)
+            else:
+                print("Reviewed parser fixture proof unavailable. Dependent coding packages will block.", flush=True)
         self.start("incident", ["java", "-jar", self.app_jars["incident-manager"],
                                 f'--server.port={self.ports["incident"]}'],
-                   self.incident_environment(), [self.app_jars["incident-manager"], *policy_inputs, *release_inputs])
+                   incident_environment, [self.app_jars["incident-manager"], *policy_inputs, *release_inputs, *proof_inputs])
         if not self.isolated:
             bank_image, java_image = self.validation_images()
             publisher_remote = self.publisher_remote()

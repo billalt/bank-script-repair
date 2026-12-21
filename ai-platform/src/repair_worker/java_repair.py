@@ -162,6 +162,11 @@ def application_prompt(repair, historical):
     accounts = specification["operation"] == "GET_ACCOUNTS" and bool(package.get("validationProfileDigest"))
     if accounts:
         task["validationProfile"] = {"name": "ACCOUNTS", "digest": package["validationProfileDigest"]}
+        if proof := package.get("parserCompatibility"):
+            task["parserCompatibility"] = {"result": proof["kind"], "oldId": proof["oldId"], "newId": proof["newId"],
+                                           "fixtureProof": proof["fixtureProofDigest"],
+                                           "scope": "Verified snapshot structure and equivalent reviewed fixture inputs. "
+                                                    "Historical text and link targets were redacted."}
         task["acceptance"] = (
             "Support the verified accounts-page layouts using current and baseline selector evidence. "
             "Keep unique lookup and reject ambiguous layouts. Preserve account IDs, counts, balances, order, "

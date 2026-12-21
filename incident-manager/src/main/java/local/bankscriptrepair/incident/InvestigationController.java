@@ -109,11 +109,13 @@ class InvestigationController {
     ResponseEntity<Map<String, Object>> packagePreview(@PathVariable("id") UUID id, HttpServletRequest request) {
         authorize(request, operator);
         var task = queue.previewPackage(id);
-        return noStore(Map.of("readinessStatus", task.readinessStatus(), "missingEvidence", task.missingEvidence(),
-                "sourceRevision", task.sourceRevision(), "artifactDigest", task.artifactDigest(),
-                "activationEpoch", task.activationEpoch(), "investigationId", task.investigationId(),
-                "preparedReads", task.additionalEvidence().size(), "findingsDigest", task.findingsDigest(),
-                "requirementResolutions", task.requirementResolutions()));
+        var summary = new java.util.LinkedHashMap<>(Map.of("readinessStatus", task.readinessStatus(),
+                "missingEvidence", task.missingEvidence(), "sourceRevision", task.sourceRevision(),
+                "artifactDigest", task.artifactDigest(), "activationEpoch", task.activationEpoch(),
+                "investigationId", task.investigationId(), "preparedReads", task.additionalEvidence().size(),
+                "findingsDigest", task.findingsDigest(), "requirementResolutions", task.requirementResolutions()));
+        if (task.parserCompatibility() != null) summary.put("parserCompatibility", task.parserCompatibility());
+        return noStore(summary);
     }
 
     @GetMapping("/java-repair/{id}/candidate")

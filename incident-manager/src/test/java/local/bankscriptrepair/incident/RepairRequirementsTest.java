@@ -51,6 +51,19 @@ class RepairRequirementsTest {
     }
 
     @Test
+    void reviewedHistoricalParserQuestionStillRequiresCompatibilityProof() {
+        var questions = List.of(new Question(Id.UNCLASSIFIED, "Will the parser accept the replacement rows?"),
+                new Question(Id.UNCLASSIFIED, "Can navigation change to another origin?"));
+        var reviews = java.util.Set.of(0);
+        var verified = resolve(questions, 0, Map.of(), SNAPSHOTS, false, false, SOURCE, false, PROFILE, reviews, true);
+        assertEquals(EvidenceResult.VERIFIED_SELECTOR_SUBSTITUTION, verified.getFirst().result());
+        assertEquals(Status.BLOCKED, verified.getLast().status());
+        var unavailable = resolve(questions, 0, Map.of(), SNAPSHOTS, false, false, SOURCE, false, PROFILE, reviews, false);
+        assertEquals(EvidenceResult.EVIDENCE_MISSING, unavailable.getFirst().result());
+        assertTrue(unavailable.stream().allMatch(item -> item.status() == Status.BLOCKED));
+    }
+
+    @Test
     void unknownAndUnreviewedQuestionsCannotBorrowAnotherResolution() {
         var result = resolve(List.of(new Question(Id.UNCLASSIFIED, "Can this flow use a different redirect host?")),
                 2, Map.of(0, List.of(Id.LOGIN_CONTROL_COMPARISON, Id.LOGIN_CANDIDATE_READINESS)),

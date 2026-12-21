@@ -964,6 +964,36 @@ class InvestigationEvidence {
                 currentVerified && baselineVerified && VerifiedFormEvidence.sameControls(left, right));
     }
 
+    @Value("${incident.investigation.parser-fixture-proof:}")
+    private String parserFixtureProof = "";
+
+    ParserCompatibility.Proof verifyParserCompatibility(Pin pin, String profileDigest,
+            java.util.function.Predicate<String> verifiedLookup) {
+        if (parserFixtureProof.isBlank() || pin.baseline() == null || !pin.baseline().baselineFor(pin.anchor())) return null;
+        try {
+            var baseline = snapshots.runEvidence(pin.baseline().run());
+            if (baseline.isEmpty() || baseline.orElseThrow().manifest().terminal() != RunEvidence.Terminal.SUCCESS)
+                return null;
+            byte[] bytes = ReleaseEvidence.read(Path.of(parserFixtureProof), 8192);
+            var fixture = FailureEvent.JSON.readValue(bytes, ParserCompatibility.Fixture.class);
+            var match = ParserCompatibility.verify(snapshots.verifiedSnapshot(pin.baseline()),
+                    snapshots.verifiedSnapshot(pin.anchor()), fixture, profileDigest);
+            if (match == null || !verifiedLookup.test(match.oldId())) return null;
+            return new ParserCompatibility.Proof(1, "REVIEWED_FIXTURE_SELECTOR_SUBSTITUTION",
+                    match.oldId(), match.newId(), pin.baseline().contentSha256(), pin.anchor().contentSha256(),
+                    FailureEvent.digest(bytes), match.shapeDigest());
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (IOException | RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    java.util.Set<Integer> reviewedParserQuestions(UUID investigation, String digest) throws IOException {
+        return RepairRequirements.reviewedParserQuestions(repository, investigation, digest);
+    }
+
     Map<Integer, List<RepairRequirements.Id>> reviewedRequirements(UUID investigation, String digest) throws IOException {
         return RepairRequirements.reviewed(repository, investigation, digest);
     }

@@ -28,6 +28,9 @@ class CodingPreparationReplayTest {
                     snapshots, 32, 4, 262144, 3600);
             set(evidence, "behavioralTemplateRoot", env("INCIDENT_BEHAVIORAL_TEMPLATE_ROOT"));
             set(evidence, "behavioralProfile", env("INCIDENT_BEHAVIORAL_PROFILE"));
+            evidence.accountsCatalog(env("INCIDENT_INVESTIGATION_ACCOUNTS_CATALOG"));
+            set(evidence, "accountsEditableFile", env("INCIDENT_INVESTIGATION_ACCOUNTS_EDITABLE_FILE"));
+            set(evidence, "parserFixtureProof", env("INCIDENT_INVESTIGATION_PARSER_FIXTURE_PROOF"));
             var receipts = InvestigationQueue.projectCollectorEvidence(investigation, packet);
             var task = CodingTaskPackage.prepare(investigation, pin, findings, packet, receipts, evidence);
             assertEquals("READY", task.readinessStatus(), task.missingEvidence().toString());
