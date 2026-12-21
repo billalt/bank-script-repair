@@ -91,7 +91,7 @@ class InvestigationQueue {
         require(run.bankId().equals(binding.bank()) && run.scriptVersion().equals(binding.version())
                 && run.artifactDigest().equals(binding.artifact()) && run.artifactRevision().equals(binding.revision())
                 && "FAILURE".equals(anchor.outcome().name()));
-        var source = evidence.authorizedSource(binding.bank(), binding.artifact());
+        var source = evidence.authorizedSource(binding.bank(), binding.artifact(), anchor.operation());
         var baseline = binding.baseline();
         require(baseline == null || baseline.baselineFor(anchor));
         var pin = new Pin(VERSION, binding.incident(), binding.epoch(), anchor, baseline,
@@ -294,6 +294,16 @@ class InvestigationQueue {
         var last = last(id);
         int lastStep = last == null ? 0 : last.step();
         var collected = job.parent() == null ? collectedEvidence(id, job.pin()) : null;
+        if (collected != null && evidence.usesAccountsProfile(job.pin())
+                && (!CodingTaskPackage.verifiedIdChange(collected)
+                    || collected.items().stream().noneMatch(item -> "RUNTIME".equals(item.kind())
+                        && item.data().path("events").valueStream().anyMatch(event -> event.path("count").asInt(-1) == 0))
+                    || collected.items().stream().noneMatch(item -> "SOURCE".equals(item.kind())
+                        && "FAILURE_REFERENCE".equals(item.data().path("role").asText())
+                        && item.data().path("file").path("editable").asBoolean()))) {
+            finish(id, "BLOCKED", "INVESTIGATION_EVIDENCE_MISSING", null);
+            return null;
+        }
         return new RepairClaim(new Claim(VERSION, id, new Lease(key, fence), job.model(), lastStep,
                 history(id), correction(id, lastStep), collected), repair);
     }
@@ -360,7 +370,8 @@ class InvestigationQueue {
         var turns = history(id);
         if (pending(turns) != null || (last != null && last.uncertainLive())) throw RepairQueue.conflict();
         int step = last == null ? 1 : last.step() + 1;
-        if (step > MAX_TURNS) throw new LimitExceeded("TURN_LIMIT");
+        if (step > MAX_TURNS || step > 1 && evidence.usesAccountsProfile(job.pin()))
+            throw new LimitExceeded("TURN_LIMIT");
         var correction = correction(id, step - 1);
         if (correction != null && correction.remainingAttempts() == 0)
             throw new LimitExceeded("CORRECTION_EXHAUSTED");
@@ -708,7 +719,7 @@ class InvestigationQueue {
         if (job.parent() != null) requireRepairEnabled();
         var pin = job.pin();
         var run = pin.anchor().run();
-        if (!evidence.authorizes(run.bankId(), run.artifactDigest(), pin.source())) throw RepairQueue.conflict();
+        if (!evidence.authorizes(run.bankId(), run.artifactDigest(), pin.source(), pin.anchor().operation())) throw RepairQueue.conflict();
         var turns = history(id);
         var requirements = jdbc.sql("""
                 SELECT t.job_id, r.question FROM investigation_evidence_request r
@@ -780,7 +791,7 @@ class InvestigationQueue {
         var pin = job.pin();
         return pin.version() == VERSION && pin.incident().equals(b.incident()) && pin.epoch() == b.epoch()
                 && pin.anchor().equals(b.anchor()) && java.util.Objects.equals(pin.baseline(), b.baseline())
-                && evidence.authorizes(b.bank(), b.artifact(), pin.source());
+                && evidence.authorizes(b.bank(), b.artifact(), pin.source(), pin.anchor().operation());
     }
 
     private Binding binding(UUID diagnosis) {

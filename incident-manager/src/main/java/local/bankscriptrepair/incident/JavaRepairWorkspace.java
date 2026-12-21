@@ -145,8 +145,10 @@ final class JavaRepairWorkspace {
                 var binding = evidence.reviewedValidation(pin);
                 if (!binding.digest().equals(task.validationProfileDigest()))
                     throw new DecisionRejected(Diagnostic.REPAIR_SUBMISSION_INVALID);
-                changes.add(binding.contract().file());
-                diff += binding.contract().diff();
+                if (!binding.contract().diff().isEmpty()) {
+                    changes.add(binding.contract().file());
+                    diff += binding.contract().diff();
+                }
             }
             if (!mainChanged || bytes(diff).length > MAX_PATCH_BYTES)
                 throw new DecisionRejected(Diagnostic.REPAIR_SUBMISSION_INVALID);

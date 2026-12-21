@@ -114,13 +114,18 @@ class PatchReview {
         String composite = change.diff();
         List<JavaRepairWorkspace.FileChange> compositeFiles = change.files();
         if (original.validationProfileDigest() != null) {
+            if (change.files().stream().anyMatch(file -> file.path().contains("/src/test/")))
+                throw RepairQueue.conflict();
+            applicationDigest = sha;
+        }
+        if (original.validationProfileDigest() != null
+                && validations.status(job).profile() == PatchValidation.Profile.SELECTOR) {
             var companion = original.files().stream().filter(file -> file.path().contains("/src/test/")).findFirst()
                     .orElseThrow(RepairQueue::conflict);
             String marker = "diff --git a/" + companion.path() + " b/" + companion.path() + "\n";
             int offset = original.diff().indexOf(marker);
-            if (offset < 0 || change.files().stream().anyMatch(file -> file.path().contains("/src/test/")))
+            if (offset < 0)
                 throw RepairQueue.conflict();
-            applicationDigest = sha;
             composite += original.diff().substring(offset);
             var files = new java.util.ArrayList<>(change.files());
             files.add(companion);

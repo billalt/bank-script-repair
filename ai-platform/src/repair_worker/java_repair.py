@@ -159,7 +159,15 @@ def application_prompt(repair, historical):
         "editScope": scope, "requiredPreservation": specification["preservedBehavior"],
         "rejectionBehavior": specification["negativeTests"],
     }
-    if package.get("validationProfileDigest"):
+    accounts = specification["operation"] == "GET_ACCOUNTS" and bool(package.get("validationProfileDigest"))
+    if accounts:
+        task["validationProfile"] = {"name": "ACCOUNTS", "digest": package["validationProfileDigest"]}
+        task["acceptance"] = (
+            "Support the verified accounts-page layouts using current and baseline selector evidence. "
+            "Keep unique lookup and reject ambiguous layouts. Preserve account IDs, counts, balances, order, "
+            "transaction links and extraction, navigation and authentication. Tests and fixtures are read-only."
+        )
+    elif package.get("validationProfileDigest"):
         task["validationProfile"] = {"name": "SELECTOR", "digest": package["validationProfileDigest"]}
         task["acceptance"] = (
             "Baseline and verified replacement forms must authenticate with valid credentials and reject invalid "
@@ -192,12 +200,13 @@ def application_prompt(repair, historical):
         data = item["data"]
         if item["kind"] == "RUNTIME":
             events = data.get("events", [])
-            failure = next((event for event in events if event.get("count") == 0), None)
+            failure = next((event for event in events if event.get("count") == 0
+                            and (not accounts or event.get("operation") == specification["operation"])), None)
             data = {"failureKind": data.get("failureKind"), "events": [failure] if failure else events[:2],
                     "frames": data.get("frames", [])[:2]}
         else:
             data = {key: data[key] for key in ("contentSha256", "selectorTokens") if key in data}
-            if package.get("validationProfileDigest"):
+            if package.get("validationProfileDigest") and not accounts:
                 data = {}  # Snapshot citations and verified structural attributes are in the task.
             if "selectorTokens" in data:
                 data["selectorTokens"] = [token for token in data["selectorTokens"]

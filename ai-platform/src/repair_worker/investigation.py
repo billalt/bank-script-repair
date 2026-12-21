@@ -208,6 +208,10 @@ class InitialInvestigationDecision(Strict):
     action: IncidentAction | RunAction | SubmitAction
 
 
+class PreparedInvestigationDecision(Strict):
+    action: SubmitAction
+
+
 INSTRUCTIONS = (
     "Investigate the synthetic bank Java failure. A verified deterministic evidence packet is included before the "
     "first turn. Assess it immediately: submit FINDINGS or ABSTAIN on the first turn when sufficient; request an "
@@ -1018,7 +1022,8 @@ def build_prompt(turns, last_step=0, decision_schema=InvestigationDecision, corr
 
     items.extend(historical_items(historical, ("untrustedHistoricalRepairs",)))
 
-    return allocate_context(INSTRUCTIONS, decision_schema, base, items, INPUT_CAP - CONTEXT_HEADROOM)
+    return allocate_context(investigation_instructions(decision_schema), decision_schema, base, items,
+                            INPUT_CAP - CONTEXT_HEADROOM)
 
 
 def prompt(turns, last_step=0, decision_schema=InvestigationDecision, correction=None, historical=None,
@@ -1053,11 +1058,21 @@ def parse_decision(text, schema, allowed=None):
     return selected.model_dump(), None
 
 
+def investigation_instructions(schema):
+    if schema is PreparedInvestigationDecision:
+        return INSTRUCTIONS + (" This scoped investigation allows one model call. Submit actionable findings from "
+                               "the supplied evidence or abstain with the essential missing fact.")
+    return INSTRUCTIONS
+
+
 def available_decision(turns, collected_evidence=None):
+    packet_items = collected_evidence.get("items", []) if isinstance(collected_evidence, dict) else []
+    if any(item.get("kind") == "RUNTIME" and item.get("data", {}).get("modelTurnCap") == 1
+           for item in packet_items):
+        return PreparedInvestigationDecision
     if not turns:
         return InitialInvestigationDecision
     successful = {turn["action"]["tool"] for turn in turns if turn["receipt"] and turn["receipt"]["status"] == "OK"}
-    packet_items = collected_evidence.get("items", []) if isinstance(collected_evidence, dict) else []
     packet_runtime = any(item.get("kind") == "RUNTIME" and item.get("status") == "OK"
                          for item in packet_items if isinstance(item, dict))
     packet_source = any(item.get("kind") == "SOURCE" and item.get("status") == "OK"
@@ -1111,7 +1126,9 @@ def build_graph(api, provider, *, repair=False, history=None):
             strict_json_schema(decision_schema)
         except SchemaContractError:
             return await stop(state, "PROVIDER_SCHEMA_INVALID")
-        system = instructions + " " + HISTORICAL_GUIDANCE if '"untrustedHistoricalRepairs":' in context else instructions
+        system = instructions if repair else investigation_instructions(decision_schema)
+        if '"untrustedHistoricalRepairs":' in context:
+            system += " " + HISTORICAL_GUIDANCE
         started = monotonic()
         try:
             audit = historical_allocation(system, decision_schema, context, historical, allocation)

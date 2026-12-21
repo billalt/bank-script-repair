@@ -21,6 +21,10 @@ case "${1:-help}" in
       *) echo "Usage: ./run.sh dashboard [up|open|credentials|test|e2e]" >&2; exit 2 ;;
     esac
     ;;
+  accounts)
+    [ "${2:-}" = "test" ] || { echo "Usage: ./run.sh accounts test" >&2; exit 2; }
+    exec uv run --project ai-platform --locked --no-dev python -B infrastructure/local/accounts_test.py
+    ;;
   demo) shift; exec uv run --project ai-platform --locked --no-dev python -B infrastructure/local/demo.py "$@" ;;
   report) shift; exec python3 -B infrastructure/local/report.py "$@" ;;
   reporting)
@@ -76,7 +80,7 @@ case "${1:-help}" in
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|help"
+    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|accounts test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "profile": "ACCOUNTS",
+  "file": {
+    "path": "bank-scripts/mock-bank-v1/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1LoginIT.java",
+    "originalSha256": "2354eeb163017fd0ca63189ad70f88589320bba67aa5b85f9ad543e7bb00d042",
+    "candidateSha256": "2354eeb163017fd0ca63189ad70f88589320bba67aa5b85f9ad543e7bb00d042"
+  },
+  "diff": "",
+  "fixtureFiles": {
+    "/bank/accounts_bank.py": "098cf490f6f2eeb00b6b508af51a3bf340c61b8d07a3d138f394da28af8f9d06",
+    "/bank/app/main.py": "5c7295a2f48cab85711ebb0de25edc8c6f9a0ca9cfae0c58cd7a686ec27d8abd",
+    "/bank/app/accounts_server.py": "f791d30486eef7f456f705386c1fc12e9338b40f939c860336e93eb0a7b94439",
+    "/bank/app/accounts_layout.py": "769f34b86ffb331c821a45ff6c146d450ae6e342f0dc00d3a24105b2582a4d1d",
+    "/bank/app/layout_manager.py": "8fc0319a2110d4d34cf639059a7b093ba718ffd960ada966b6d6ef1d2c6ba60a",
+    "/bank/app/account_data.py": "528aa815700a7e7a9d05411631b9938c0cc2f80d00e6efb2e2a5765648a1d1f2",
+    "/bank/app/data_variations.py": "2f705c8b62ba95bc417425f99b6f5c5ddeb4f846af7118038ff11060068186a7",
+    "/bank/app/templates/v1/accounts.html": "35776206cefd09b21a2df5e1a08945798eaa5baa712994d777443e7ee0ade25e",
+    "/bank/app/templates/v1/login.html": "7746dbfa01581ceaaaf38fdf303fe69c46877725173bd509e982a611a6631049",
+    "/bank/app/templates/v1/transactions.html": "10f004b251f7daf59ae323b0d60c28676cb8c78cb93141bb8d6874e0d2b64b1c"
+  },
+  "validatorDigest": "92d21a1030fd4ccc947fc5285ca1525abc7ad19c433f8490e0fdf18a5693ef3d",
+  "resolvedQuestions": []
+}

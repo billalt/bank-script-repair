@@ -75,6 +75,8 @@ class RepairKnowledgeIT {
             assertEquals(List.of(anotherCategory), ids(local.lookup(queryJob(),
                     new Search("test-a", "LOGIN", "NETWORK", UUID.randomUUID()), embedding(0))));
             assertTrue(ids(local.lookup(queryJob(), login, embedding(8))).isEmpty());
+            assertTrue(ids(local.lookup(queryJob(), new Search("test-a", "GET_ACCOUNTS", "UNKNOWN",
+                    UUID.randomUUID()), embedding(0))).isEmpty(), "Even identical login embeddings cannot match accounts");
             assertEquals(java.util.Set.of(selector, otherBank),
                     java.util.Set.copyOf(ids(cross.lookup(queryJob(), login, embedding(0)))));
             assertTrue(ids(local.lookup(queryJob(), new Search("test-a", "LOGIN", "UNKNOWN", incidents.getFirst()),

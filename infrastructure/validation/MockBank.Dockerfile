@@ -5,7 +5,7 @@ COPY mock-bank/pyproject.toml mock-bank/uv.lock /bank/
 RUN uv sync --locked --no-dev --no-install-project --no-python-downloads
 ENV PATH=/bank/.venv/bin:$PATH
 COPY mock-bank/app /bank/app
-COPY infrastructure/validation/bank.py /bank/bank.py
+COPY infrastructure/validation/bank.py infrastructure/validation/accounts_bank.py /bank/
 # Managed image contexts are extracted with a private umask. The sandbox runs
 # as nobody, so make the synthetic app code traversable/readable before dropping
 # privileges; the container remains read-only at runtime.

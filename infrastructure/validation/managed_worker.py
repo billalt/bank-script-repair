@@ -1,0 +1,59 @@
+"""Run the installed validation profiles on the existing fenced queue."""
+
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+from time import sleep
+import uuid
+
+import accounts_validation
+from worker import ROOT, request, validate
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, default=ROOT)
+    parser.add_argument("--manifests", type=Path, required=True)
+    parser.add_argument("--repository", default="bank-script-repair")
+    parser.add_argument("--port", type=int, default=8083)
+    parser.add_argument("--bank-image", default="c12-mock-bank:local")
+    parser.add_argument("--java-image", default="c12-java:local")
+    parser.add_argument("--seconds", type=int, default=250, choices=range(1, 301), metavar="1..300")
+    parser.add_argument("--once", action="store_true")
+    options = parser.parse_args()
+    options.repo = options.repo.resolve(strict=True)
+    token = os.environ["INCIDENT_VALIDATION_WORKER_TOKEN"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
+        parser.error("Invalid validation worker token")
+    while True:
+        job = request(options.port, token, "claim")
+        if job is not None:
+            candidate = job["candidate"]
+            job_id = str(uuid.UUID(candidate["job"]))
+            def progress(stage):
+                request(options.port, token, job_id + "/progress", {"key": job["key"], "stage": stage})
+
+            if job["profile"] == "ACCOUNTS":
+                report = accounts_validation.validate(candidate, options, progress)
+            else:
+                report = validate(candidate, job["profile"], options, progress)
+            for attempt in range(3):
+                try:
+                    result = request(options.port, token, job_id + "/finish", {"key": job["key"], "report": report})
+                    break
+                except (OSError, http.client.HTTPException):
+                    if attempt == 2:
+                        raise
+                    sleep(.5)
+            print(json.dumps({"job": job_id, "state": result["state"], **report}), flush=True)
+        if options.once:
+            return
+        if job is None:
+            sleep(2)
+
+
+if __name__ == "__main__":
+    main()

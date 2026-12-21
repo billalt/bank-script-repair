@@ -11,7 +11,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Component
 @ConditionalOnProperty(name = "incident.validation.enabled", havingValue = "true")
 class PatchValidation {
-    enum Profile { SELECTOR, MULTI_FILE, PAGINATION }
+    enum Profile { SELECTOR, MULTI_FILE, PAGINATION, ACCOUNTS }
     enum State { QUEUED, RUNNING, PASSED, FAILED }
     enum Stage { SOURCE, PATCH, ORIGINAL, COMPILE, TESTS, TARGET, PRESERVATION, AUTHENTICATION, FAILURE }
     enum Code { OK, SOURCE_UNVERIFIED, PATCH_REJECTED, BASELINE_MISMATCH, COMPILE_FAILED, TESTS_FAILED,
@@ -48,7 +48,12 @@ class PatchValidation {
     public Status submit(UUID job, Profile profile) {
         if (profile == null) throw RepairQueue.invalid();
         var candidate = repairs.candidate(job);
-        if (candidate.validationProfileDigest() != null && profile != Profile.SELECTOR)
+        String operation = jdbc.sql("""
+                SELECT i.operation FROM investigation_job j JOIN incident i USING(incident_id) WHERE j.job_id=:job
+                """).param("job", job).query(String.class).single();
+        if (("GET_ACCOUNTS".equals(operation)) != (profile == Profile.ACCOUNTS)
+                || ("GET_ACCOUNTS".equals(operation) && candidate.validationProfileDigest() == null)
+                || (candidate.validationProfileDigest() != null && profile != Profile.SELECTOR && profile != Profile.ACCOUNTS))
             throw RepairQueue.conflict();
         jdbc.sql("""
                 INSERT INTO patch_validation(job_id,profile,candidate_hash)

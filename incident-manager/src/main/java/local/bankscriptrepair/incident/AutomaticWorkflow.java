@@ -48,6 +48,7 @@ class AutomaticWorkflow {
                 """).query((r,n) -> new Candidate(r.getObject(1, UUID.class), r.getString(2))).list()) {
             var profile = switch (candidate.operation()) {
                 case "LOGIN" -> PatchValidation.Profile.SELECTOR;
+                case "GET_ACCOUNTS" -> PatchValidation.Profile.ACCOUNTS;
                 case "GET_TRANSACTIONS" -> PatchValidation.Profile.PAGINATION;
                 default -> null;
             };

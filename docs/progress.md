@@ -1,5 +1,12 @@
 # Project progress
 
+### Accounts-page repair generalization · 2026-12-21
+
+- Added the accounts-only Mock Bank layout and a scoped supplemental source manifest from the existing artifact commit. Login, transaction pages and data fixtures are unchanged. Existing activation and source attestations remain preserved.
+- Added verified accounts evidence preparation and a one-turn investigation contract. The tool-free Coding Agent receives the pinned account method, related source, selector evidence and reviewed ACCOUNTS test contract. Summaries from login incidents remain outside accounts retrieval.
+- Added the V25 accounts validation profile and isolated offline regression. The source-bound validator confirms the original failure, exact patched output on original and new layouts, expanded records, reused login, invalid authentication and ambiguous accounts layout rejection, plus unchanged downstream failure detection.
+- The scoped offline workflow and all 25 default demo stages passed. Focused Python, Mock Bank, Java, validation and dashboard checks passed. pgvector and reporting integration verified that login repairs are excluded from accounts retrieval.
+
 ### C15 · Historical repair prompt allocation · 2026-12-21
 
 - Verified existing candidate `1c29690e-958c-4e86-ae0f-3ca3911d000c` had recorded human approval, simulated publication, and a 384-dimensional MiniLM embedding bound to its passed validation run. Both historical candidates remain eligible.

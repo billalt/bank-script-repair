@@ -82,7 +82,7 @@ LABEL = "local.ngwi.owner"
 # Reviewed synthetic Mock Bank selector literals. V2 retains different IDs for
 # all login controls; only these identifiers may survive DOM sanitization as
 # executable-selector evidence.
-SELECTORS = "loginForm,sign-in-form,sign-in-username,sign-in-password,submit-login,accountsList,transactionsTable"
+SELECTORS = "loginForm,sign-in-form,sign-in-username,sign-in-password,submit-login,accountsList,account-overview,transactionsTable"
 NORMALIZATION_SELECTORS = (
     "totalBalance,amount,transaction-row,transaction-id,transaction-date,transaction-description,"
     "transaction-amount,transaction-type,transaction-currency,account-item,account-type,number,"
@@ -107,6 +107,20 @@ REPAIR_INVENTORY = (
     "bank-scripts/mock-bank-v1/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1LoginIT.java",
     "bank-scripts/bank-script-api/src/main/java/local/bankscriptrepair/bankscript/api/BankScriptConfig.java",
 )
+
+
+ACCOUNTS_POLICY = ({"operation": "GET_ACCOUNTS", "reason": "SELECTOR_MISMATCH",
+                    "id": "accounts.selector-policy", "category": "LAYOUT_CANDIDATE"},)
+ACCOUNTS_SOURCE = (
+    REPAIR_INVENTORY[1], REPAIR_INVENTORY[2],
+    *(f"bank-scripts/mock-bank-v1/src/main/java/local/bankscriptrepair/mockbank/v1/{name}.java"
+      for name in ("MockBankV1AccountsExtractor", "V1Selectors", "V1PageReader")),
+)
+
+VALIDATION_BANK_OVERLAYS = ("mock-bank/app/main.py", "mock-bank/app/validation_layout.py",
+                            "mock-bank/app/layout_manager.py", "mock-bank/app/accounts_layout.py",
+                            "mock-bank/app/accounts_server.py", "infrastructure/validation/bank.py",
+                            "infrastructure/validation/accounts_bank.py")
 
 
 def save(path, value):
@@ -694,7 +708,18 @@ class Stack:
                                     repository=ROOT, retain_source=True)
         self.source_commit = source["commit"]
         self.manifests = release
-        return [catalog]
+        supplemental = self.prepare_accounts_release(release, source)
+        return [catalog, supplemental]
+
+    def prepare_accounts_release(self, release, source):
+        accounts = release / "accounts"
+        repo = {"repository": source["repository"], "commit": source["commit"], "files": []}
+        for path in ACCOUNTS_SOURCE:
+            content = subprocess.check_output(
+                ["git", "--no-replace-objects", "show", f"{source['commit']}:{path}"], cwd=ROOT, timeout=10)
+            repo["files"].append({"path": path, "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)})
+        return provision_release(self.revision, accounts, self.revision.name, ACCOUNTS_POLICY,
+                                 source=repo, repository=ROOT)
 
     def prepare_classified_smoke_release(self):
         if not self.classified_smoke:
@@ -744,11 +769,14 @@ class Stack:
             "INCIDENT_KAFKA_BOOTSTRAP": f'127.0.0.1:{self.ports["kafka"]}', "INCIDENT_KAFKA_ENABLED": "true",
             "FAILURE_SOURCE_MANIFESTS": str(configured_manifest),
             "INCIDENT_DIAGNOSIS_ENABLED": "true",
-            "INCIDENT_WORKFLOW_AUTOMATIC": "true",
+            "INCIDENT_WORKFLOW_AUTOMATIC": str(os.getenv("DEV_MANUAL_WORKFLOW") != "true").lower(),
             "INCIDENT_INVESTIGATION_ENABLED": "true",
             "INCIDENT_INVESTIGATION_SYNTHETIC_SCOPE": f"mock-bank:{artifact_revision}",
             "INCIDENT_INVESTIGATION_BLOBS": str(configured_manifest / "blobs"),
             "INCIDENT_INVESTIGATION_REPOSITORY": str(ROOT),
+            "INCIDENT_INVESTIGATION_ACCOUNTS_CATALOG": str(configured_manifest / "accounts/release.tsv")
+                if (configured_manifest / "accounts/release.tsv").is_file() else "",
+            "INCIDENT_INVESTIGATION_ACCOUNTS_EDITABLE_FILE": ACCOUNTS_SOURCE[2],
             "INCIDENT_BEHAVIORAL_TEMPLATE_ROOT": "mock-bank/app/templates/",
             "INCIDENT_BEHAVIORAL_PROFILE": self.behavioral_profile(),
             "INCIDENT_INVESTIGATION_WORKER_TOKEN": settings.get("INVESTIGATION_WORKER_TOKEN", "x" * 48),
@@ -1255,7 +1283,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             self.select_managed_artifact()
             release_inputs = self.prepare_managed_release()
         base_environment = self.ai_worker_environment() if not self.isolated else None
-        self.start("bank", [self.venv / "bin/python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
+        self.start("bank", [self.venv / "bin/python", "-m", "uvicorn", "app.accounts_server:app", "--host", "127.0.0.1",
                             "--port", self.ports["bank"], "--ssl-certfile", self.cert / "server.crt",
                             "--ssl-keyfile", self.cert / "server.key", "--no-proxy-headers"],
                    {"MOCK_BANK_SESSION_SECRET": self.env["MOCK_BANK_SESSION_SECRET"]},
@@ -1300,7 +1328,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                        ai_inputs + [ROOT / "ai-platform/src/repair_worker/java_repair.py"])
             if base_environment["INCIDENT_KNOWLEDGE_PROVIDER"] in ("fake", "local"):
                 self.start("knowledge", common + ["repair_worker.knowledge", "worker"], base_environment, ai_inputs)
-            validation_command = [python, "-B", ROOT / "infrastructure/validation/worker.py", "--repo", ROOT, "--manifests", manifest,
+            validation_command = [python, "-B", ROOT / "infrastructure/validation/managed_worker.py", "--repo", ROOT, "--manifests", manifest,
                               "--repository", "bank-script-repair", "--port", self.ports["incident"],
                               "--bank-image", bank_image, "--java-image", java_image]
             self.start("validation", validation_command,
@@ -1454,8 +1482,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         with tempfile.TemporaryDirectory(prefix="managed-bank-image-", dir=self.state) as folder:
             context = Path(folder)
             extract_trusted_archive(archive, context)
-            for relative in ("mock-bank/app/main.py", "mock-bank/app/validation_layout.py",
-                             "infrastructure/validation/bank.py"):
+            for relative in VALIDATION_BANK_OVERLAYS:
                 target = context / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes((ROOT / relative).read_bytes())

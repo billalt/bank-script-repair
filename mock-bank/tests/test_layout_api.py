@@ -63,6 +63,22 @@ def test_switch_layout_in_both_directions_and_keep_session(client: TestClient) -
         assert client.get("/health").json() == {"status": "UP", "service": "mock-bank"}
 
 
+def test_accounts_only_layout_preserves_login_session_and_transactions(client: TestClient) -> None:
+    from app.accounts_layout import install
+    from app.main import templates
+
+    install(templates.env)
+    assert client.post("/login", data=CREDENTIALS).status_code == 303
+    paths = ("/login", "/accounts", "/accounts/acc-001/transactions", "/accounts/acc-002/transactions")
+    baseline = {path: client.get(path).text.strip() for path in paths}
+    assert client.put(ADMIN_PATH, json={"version": "accounts"}).json() == {"version": "accounts"}
+    assert client.get("/accounts").text.strip() == baseline["/accounts"].replace("accountsList", "account-overview")
+    for path in (paths[0], *paths[2:]):
+        assert client.get(path).text.strip() == baseline[path]
+    assert client.put(ADMIN_PATH, json={"version": "v1"}).status_code == 200
+    assert client.get("/accounts").text.strip() == baseline["/accounts"]
+
+
 @pytest.mark.parametrize(
     "body",
     [

@@ -2,7 +2,7 @@
 
 C12 accepts a persisted C11.3 candidate through Incident Manager. Configure the existing synthetic investigation and Java repair services with their release catalog and source manifest directory. Enable `INCIDENT_VALIDATION_ENABLED=true` and set a distinct `INCIDENT_VALIDATION_WORKER_TOKEN`. Keep the operator and repair-worker tokens separate. Run Incident Manager on loopback.
 
-The operator posts `{"profile":"SELECTOR"}`, `{"profile":"MULTI_FILE"}`, or `{"profile":"PAGINATION"}` to `/internal/v1/validation/{repairJob}/submit` and reads `/internal/v1/validation/{repairJob}/status`. The trusted operator selects the scenario. Repeated submission of the same candidate and profile returns the existing job. The worker credential only claims and finalizes validation work. A successful final report sets `approvalEligible`.
+The operator posts `{"profile":"SELECTOR"}`, `{"profile":"MULTI_FILE"}`, `{"profile":"PAGINATION"}`, or `{"profile":"ACCOUNTS"}` to `/internal/v1/validation/{repairJob}/submit` and reads `/internal/v1/validation/{repairJob}/status`. The trusted operator selects the scenario. Repeated submission of the same candidate and profile returns the existing job. The worker credential only claims and finalizes validation work. A successful final report sets `approvalEligible`.
 
 Build the two local images from the repository root. `ngwi-worker:base` is the existing local Java/Playwright worker image. Pass a compatible installed image with `--build-arg WORKER_IMAGE=...` when needed. The trusted image preparation can fetch locked Mock Bank dependencies and Maven artifacts. Candidate execution uses the already-built images and Maven's offline mode.
 
@@ -26,3 +26,6 @@ The selector profile binds the reviewed companion to the original integration-te
 The original workspace is used for failure reproduction. The changed workspace runs the selector-only overlay and a separate native V2 login fixture. Verification requires fresh module-specific reports with all named cases executed and no skips. Native V2 downstream extraction is outside the login repair scope. The original host oracle still verifies exact records, expanded preservation, invalid credentials, and the downstream failure.
 
 Run `./run.sh validation reference <pinned-manifest> <java-image>` with the attested manifest and prepared Java image to run the reference control in isolation. Run `./run.sh validation test` for report and profile regressions. Neither command invokes a model.
+
+
+The managed worker also accepts the reviewed `ACCOUNTS` profile for a verified accounts candidate. It binds the application diff and supplemental manifest, checks the unchanged pinned login integration tests, and verifies exact default and expanded records across the original and new accounts layouts. Run `./run.sh accounts test` for the full offline regression. The legacy selector validator retains its original digest and profile.

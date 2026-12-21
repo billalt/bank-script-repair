@@ -1,5 +1,6 @@
 **
 !mock-bank/app/**
 !infrastructure/validation/bank.py
+!infrastructure/validation/accounts_bank.py
 !mock-bank/pyproject.toml
 !mock-bank/uv.lock

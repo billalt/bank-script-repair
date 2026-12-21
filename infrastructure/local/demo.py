@@ -24,7 +24,7 @@ from urllib.parse import urlencode, urlsplit
 import uuid
 
 from artifact import digest, provision_release
-from dev import ROOT, Stack, DockerNetworkPoolExhausted, http, poll, read, save, wait_for
+from dev import VALIDATION_BANK_OVERLAYS, ROOT, Stack, DockerNetworkPoolExhausted, http, poll, read, save, wait_for
 
 sys.path[:0] = [str(ROOT / "infrastructure" / part) for part in ("review", "validation")]
 sys.path.append(str(ROOT / "ai-platform/tests"))
@@ -444,7 +444,7 @@ def validation_images(stack):
         context = Path(folder)
         with tarfile.open(fileobj=io.BytesIO(bank)) as archive:
             archive.extractall(context, filter="data")
-        for file in ("mock-bank/app/main.py", "mock-bank/app/validation_layout.py", "infrastructure/validation/bank.py"):
+        for file in VALIDATION_BANK_OVERLAYS:
             target = context / file
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((ROOT / file).read_bytes())

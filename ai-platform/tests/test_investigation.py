@@ -344,6 +344,21 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 await api.close()
 
+    def test_one_turn_collected_task_exposes_findings_only(self):
+        from repair_worker.investigation import PreparedInvestigationDecision, available_decision, build_prompt
+        from repair_worker.provider import strict_json_schema
+
+        collected = {"items": [{"id": "c1", "kind": "RUNTIME", "status": "OK",
+                                "data": {"modelTurnCap": 1, "events": []}}]}
+        decision = available_decision([], collected)
+        self.assertIs(PreparedInvestigationDecision, decision)
+        schema = strict_json_schema(decision)
+        self.assertIn("SubmitAction", schema["$defs"])
+        self.assertNotIn("ReadAction", schema["$defs"])
+        content, report = build_prompt([], decision_schema=decision, collected_evidence=collected)
+        self.assertIn("modelTurnCap", content)
+        self.assertLessEqual(report.measured, report.target)
+
     async def test_context_exhaustion_is_persisted_as_a_specific_stop_reason(self):
         ledger = FakeLedger(FIXTURES["selector"])
         with patch("repair_worker.investigation.build_prompt", return_value=(None, None)):

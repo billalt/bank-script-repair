@@ -70,7 +70,9 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                             && pin.anchor().pageRole().name().equals(event.path("pageRole").asText()));
         if (layout && !hasSnapshot(parent, "anchor")) missing.add("CURRENT_SNAPSHOT");
         if (layout && pin.baseline() != null && !hasSnapshot(parent, "baseline")) missing.add("PINNED_BASELINE");
-        var forms = layout ? evidence.verifiedForms(pin) : new InvestigationEvidence.FormEvidence(List.of(), List.of(), false);
+        boolean accounts = evidence.usesAccountsProfile(pin);
+        boolean login = pin.anchor().operation().name().equals("LOGIN");
+        var forms = layout && login ? evidence.verifiedForms(pin) : new InvestigationEvidence.FormEvidence(List.of(), List.of(), false);
         var currentForms = forms.current();
         var baselineForms = forms.baseline();
         var scope = layout ? evidence.behavioralScope(pin, forms) : null;
@@ -79,9 +81,11 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                 && evidence.hasBehavioralProfile();
         boolean controlsVerified = verifiedFormRepair &&
                 reviewedFormShape(currentForms, baselineForms, forms.unchangedSanitizedControls());
-        if (verifiedFormRepair) {
-            if (scope == null) missing.add("BEHAVIORAL_SCOPE");
-            if (!controlsVerified) missing.add("FORM_CONTROL_ROLES");
+        if (accounts && (!hasSnapshot(parent, "anchor") || !hasSnapshot(parent, "baseline")
+                || !verifiedIdChange(packet))) missing.add("VERIFIED_ACCOUNTS_LAYOUT");
+        if (verifiedFormRepair || accounts) {
+            if (verifiedFormRepair && scope == null) missing.add("BEHAVIORAL_SCOPE");
+            if (verifiedFormRepair && !controlsVerified) missing.add("FORM_CONTROL_ROLES");
             try {
                 profileDigest = evidence.reviewedValidation(pin).digest();
             } catch (IOException invalid) {
@@ -118,7 +122,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                 allowed.add(new EditRange(entry.id(), declaration.first(), declaration.last(), entry.digest()));
         }
         if (allowed.isEmpty()) missing.add("EDITABLE_CALL_SITE");
-        if (verifiedFormRepair) {
+        if (verifiedFormRepair || accounts) {
             for (var target : allowed) {
                 if (!addDependencies(target, selected, verifiedSource, pinnedLines, units))
                     missing.add("INCOMPLETE_METHOD_DEPENDENCIES");
@@ -159,7 +163,8 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         var preserved = findings.plan().stream().map(RepairStep::preserve).filter(java.util.Objects::nonNull).toList();
         var negativeTests = findings.plan().stream().map(RepairStep::negativeTest).filter(java.util.Objects::nonNull).toList();
         var specification = new Specification(pin.anchor().operation().name(),
-                pin.classification() == null ? "UNKNOWN" : pin.classification().reason().name(), List.of(),
+                pin.classification() == null ? "UNKNOWN" : pin.classification().reason().name(),
+                accounts ? List.of("Existing pinned login, accounts and transaction checks") : List.of(),
                 preserved.isEmpty() ? List.of("Preserve unaffected behavior and authorization.") : preserved,
                 findings.plan().stream().map(RepairStep::test).toList(),
                 negativeTests.isEmpty() ? List.of("Reject missing or ambiguous matches and preserve rejection paths.") : negativeTests);
@@ -197,6 +202,22 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                 sourceManifestDigest, artifactDigest, activationEpoch, collectorDigest, findingsDigest, digest,
                 readinessStatus, missingEvidence, repairSpecification, evidenceIds, sourceFiles, additionalEvidence,
                 currentForms, baselineForms, unchangedSanitizedControls, behavioralScope, editScope, validationProfileDigest, requirementResolutions);
+    }
+
+    static boolean verifiedIdChange(InvestigationEvidence.Packet packet) {
+        var before = verifiedIds(packet, "BASELINE");
+        var after = verifiedIds(packet, "SNAPSHOT");
+        var removed = before.stream().filter(id -> !after.contains(id)).toList();
+        var added = after.stream().filter(id -> !before.contains(id)).toList();
+        return removed.size() == 1 && added.size() == 1 && removed.getFirst().getKey().equals(added.getFirst().getKey());
+    }
+
+    private static List<Map.Entry<String, String>> verifiedIds(InvestigationEvidence.Packet packet, String kind) {
+        return packet.items().stream().filter(item -> kind.equals(item.kind()) && "OK".equals(item.status()))
+                .flatMap(item -> item.data().path("selectorTokens").valueStream())
+                .filter(token -> "id".equals(token.path("attribute").asText())
+                        && "TRUSTED_LITERAL".equals(token.path("provenance").asText()))
+                .map(token -> Map.entry(token.path("tag").asText(), token.path("token").asText())).distinct().toList();
     }
 
     private static boolean reviewedFormShape(List<VerifiedFormEvidence.Form> current,
@@ -245,11 +266,20 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
             if (field.isEmpty()) return false;
             selected.add(new SourceRange(owner, field.get().first(), field.get().last()));
         }
-        for (var receiver = RECEIVER.matcher(method); receiver.find();) {
-            String owner = classFile(files, receiver.group(2));
+        var receivers = new java.util.LinkedHashMap<String, String>();
+        for (var receiver = RECEIVER.matcher(method); receiver.find();)
+            receivers.put(receiver.group(1), receiver.group(2));
+        int bodyStart = method.indexOf('{');
+        if (bodyStart >= 0) {
+            var parameters = Pattern.compile("\\b([A-Z][\\w$]*)\\s+([\\w$]+)\\s*(?=[,)])")
+                    .matcher(method.substring(0, bodyStart));
+            while (parameters.find()) receivers.putIfAbsent(parameters.group(2), parameters.group(1));
+        }
+        for (var receiver : receivers.entrySet()) {
+            String owner = classFile(files, receiver.getValue());
             if (owner == null) continue;
             for (String member : List.of("read", "fill")) {
-                if (!method.contains(receiver.group(1) + "." + member + "(")) continue;
+                if (!method.contains(receiver.getKey() + "." + member + "(")) continue;
                 var declaration = units.getOrDefault(owner, List.of()).stream()
                         .filter(unit -> unit.method() && unit.name().equals(member)).toList();
                 if (declaration.size() != 1) return false;
