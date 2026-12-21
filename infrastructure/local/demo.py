@@ -36,7 +36,7 @@ from worker import POMS, TREE, expected_snapshot, request as validation_request,
 from demo_models import CompactRepairFixture, InvestigationFixture
 from repair_worker.investigation import InvestigationApi, investigate_once
 from repair_worker.knowledge import FakeEmbedding, HISTORICAL_GUIDANCE, LocalEmbedding, ingest
-from repair_worker.provider import APPROVED_MODELS, OpenAIProvider
+from repair_worker.provider import APPROVED_MODELS, OpenAIProvider, responses_payload
 
 
 SCRIPT = "bank-scripts/mock-bank-v1"
@@ -301,10 +301,13 @@ class Meter:
         if self.live:
             self.report["paidCalls"] += 1
         if "untrustedHistoricalRepairs" in data:
-            context = json.loads(data)
+            request = responses_payload(model, instructions, data, schema, output_cap)
+            context = json.loads(json.loads(json.dumps(request))["input"])
             matches = context.get("untrustedHistoricalRepairs", [])
             if matches:
                 require(HISTORICAL_GUIDANCE in instructions, "Historical guidance is absent from the actual model request")
+                require(not request["tools"] and all(item["validation"] == "PASSED" and item["change"] for item in matches),
+                        "The serialized request must describe validated historical changes without offering tools")
                 current_evidence = current_evidence_ids(context)
                 require(all(item["id"] not in current_evidence for item in matches),
                         "A historical identifier appeared in the current citation guide")
@@ -803,6 +806,12 @@ def c16_reporting_demo(stack, investigation_base, operator, images, c15, info, r
     history=report_data["historicalKnowledge"]["matches"]
     require(any(match["candidate"]==c15["historicalCandidate"] and match["eligible"] for match in history),
             "C16 report omitted the eligible historical retrieval")
+    prompts=report_data["historicalKnowledge"]["prompts"]
+    for job in (c15["investigation"], c15["candidate"]):
+        turns=[item["allocation"] for item in prompts if item["job"] == job]
+        require(any(allocation and allocation["decisions"].get(c15["historicalCandidate"])=="INCLUDED"
+                    and allocation["currentOnlyUnits"] < allocation["inputUnits"] <= allocation["targetUnits"]
+                    for allocation in turns), "C16 report omitted persisted per-turn prompt inclusion or measurements")
     candidate_record=next((item for item in report_data["candidates"] if item["job"]==c15["candidate"]),None)
     require(candidate_record and candidate_record["changedFiles"] and candidate_record["candidateDigest"],
             "C16 report omitted the persisted Java candidate")

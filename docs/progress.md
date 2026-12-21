@@ -1,5 +1,12 @@
 # Project progress
 
+### C15 · Historical repair prompt allocation · 2026-12-21
+
+- Verified existing candidate `1c29690e-958c-4e86-ae0f-3ca3911d000c` had recorded human approval, simulated publication, and a 384-dimensional MiniLM embedding bound to its passed validation run. Both historical candidates remain eligible.
+- Reconstructed the original live coding request and matched its reservation digest. Its 15,188 of 15,232 input units left no room for even the compact historical match. The revised renderer carries the same current evidence and pins, with the historical repair rationale, change, similarity, passed validation and provenance at 15,227 units. The replay was read-only.
+- V24 stores bounded per-turn prompt decisions and measurements on the existing reservation. Incident reports and the Historical Knowledge tab distinguish selected matches, prompt inclusion, exclusion reasons and provider outcome. Earlier reservations retain unknown allocation status.
+- All 25 managed offline demo stages passed, including serialized requests and dashboard inclusion for both agents. Focused Python, Java, dashboard, pgvector and reporting tests passed, along with the PostgreSQL/Kafka coding, transport recovery, investigation retry and shared-budget checks. No paid inference or new live agent attempt was triggered.
+
 ### C11.7 · Evidence-backed readiness requirements · 2026-12-21
 
 - Replaced free-text question matching with stable requirement IDs and evidence-backed resolution status. Legacy mappings are bound to the immutable investigation ID, canonical findings digest, and question index. The validation profile bytes and historical records are retained.

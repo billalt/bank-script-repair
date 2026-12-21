@@ -346,7 +346,7 @@ class InvestigationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_context_exhaustion_is_persisted_as_a_specific_stop_reason(self):
         ledger = FakeLedger(FIXTURES["selector"])
-        with patch("repair_worker.investigation.prompt", return_value=None):
+        with patch("repair_worker.investigation.build_prompt", return_value=(None, None)):
             await investigate_once(ledger, ScriptedInspector())
         self.assertTrue(ledger.stopped)
         self.assertEqual({"reason": "CONTEXT_LIMIT"}, ledger.stop_body)

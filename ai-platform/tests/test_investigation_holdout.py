@@ -42,7 +42,9 @@ class EvaluationPreflight(unittest.IsolatedAsyncioTestCase):
                 load_job_map(path, "holdout")
 
     def test_nested_action_schema_is_closed(self):
-        schema = InvestigationDecision.model_json_schema()
+        from repair_worker.provider import strict_json_schema
+
+        schema = strict_json_schema(InvestigationDecision)
         self.assertEqual("object", schema["type"])
         for entry in [schema, *schema["$defs"].values()]:
             if entry.get("type") == "object":

@@ -1330,7 +1330,10 @@ class IncidentIT {
             if (scenario.equals("transport") || scenario.equals("api-tool")) {
                 var claimed = investigationRequest(base, "java-repair/claim", INVESTIGATOR, null, null);
                 assertEquals(200, claimed.statusCode(), claimed.body());
-                var repairClaim = FailureEvent.JSON.readValue(claimed.body(), InvestigationContract.RepairClaim.class);
+                var wireClaim = FailureEvent.JSON.readTree(claimed.body());
+                var repairContext = (tools.jackson.databind.node.ObjectNode) wireClaim.path("repair");
+                repairContext.set("findings", InvestigationContract.findingsWithDefaults(repairContext.path("findings")));
+                var repairClaim = FailureEvent.JSON.treeToValue(wireClaim, InvestigationContract.RepairClaim.class);
                 var coding = repairClaim.claim();
                 var binding = new InvestigationQueue.RequestBinding(repairClaim.repair().taskPackage().packageDigest(),
                         "b".repeat(64), 4000);

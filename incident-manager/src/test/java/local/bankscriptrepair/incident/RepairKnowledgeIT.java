@@ -61,7 +61,13 @@ class RepairKnowledgeIT {
 
             var login = new Search("test-a", "LOGIN", "UNKNOWN", UUID.randomUUID());
             var loginJob = queryJob();
-            assertEquals(List.of(selector), ids(local.lookup(loginJob, login, embedding(0))));
+            var initial = local.lookup(loginJob, login, embedding(0));
+            assertEquals(List.of(selector), ids(initial));
+            var match = initial.matches().getFirst();
+            assertEquals("PASSED", match.validation());
+            assertEquals(DIGEST, match.sourceRevision());
+            assertEquals(pending.stream().filter(row -> row.id().equals(selector)).findFirst().orElseThrow().run(),
+                    match.run());
             assertEquals(1.0, local.lookup(loginJob, login, new Embedding(FIXTURE, FIXTURE_REVISION, null))
                     .matches().getFirst().similarity(), 1e-6);
             assertEquals(List.of(pagination), ids(local.lookup(queryJob(),

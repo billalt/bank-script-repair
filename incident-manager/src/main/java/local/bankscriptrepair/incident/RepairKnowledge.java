@@ -41,7 +41,8 @@ class RepairKnowledge {
         }
     }
     record Match(UUID id, double similarity, String bank, String operation, String category,
-                 List<String> hypotheses, String repair) {}
+                 List<String> hypotheses, String repair, List<String> changedFiles,
+                 String validation, UUID run, String sourceRevision) {}
     record Context(String query, List<Match> matches) {}
     record Search(String bank, String operation, String category, UUID incident) {}
 
@@ -164,7 +165,7 @@ class RepairKnowledge {
                     .param("crossBank",crossBank).param("threshold",similarity).param("limit",limit).update();
         }
         var matches = jdbc.sql("""
-                SELECT k.candidate_id,(m->>'score')::double precision,k.document::text
+                SELECT k.candidate_id,(m->>'score')::double precision,k.document::text,k.approved_run
                 FROM investigation_knowledge_context x CROSS JOIN LATERAL jsonb_array_elements(x.matches) m
                 JOIN repair_knowledge k ON k.candidate_id=(m->>'id')::uuid AND k.model=x.model AND k.revision=x.revision
                     AND k.approved_run=(m->>'run')::uuid AND k.candidate_hash=m->>'hash'
@@ -181,7 +182,10 @@ class RepairKnowledge {
                 .query((r,i) -> {
                     var doc = FailureEvent.JSON.readValue(r.getString(3), Document.class);
                     return new Match(r.getObject(1, UUID.class), r.getDouble(2), doc.bank(), doc.operation(),
-                            doc.category(), doc.hypotheses(), doc.repair());
+                            doc.category(), doc.hypotheses().isEmpty() ? doc.symptoms() : doc.hypotheses(), doc.repair(),
+                            doc.changedFiles().stream().map(path -> path.substring(path.lastIndexOf('/') + 1))
+                                    .distinct().limit(3).toList(),
+                            "PASSED", r.getObject(4, UUID.class), doc.sourceRevision());
                 }).list();
         return new Context(null, matches);
     }

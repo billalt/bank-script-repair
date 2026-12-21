@@ -52,7 +52,10 @@ test('integrated dashboard review and persisted report',async({page})=>{
    await expect(page.getByText('SIMULATED')).toBeVisible({timeout:15000});await expect(page.getByText(/PUBLISHED/)).toBeVisible();await expect(page.getByRole('tab',{name:'Summary'})).toBeVisible();await shot('incident-detail.png');
    await page.getByRole('tab',{name:'Investigation'}).click();await expect(page.getByText(/INVESTIGATION AGENT/i)).toBeVisible();await shot('investigation-and-historical-knowledge.png');
    await page.getByRole('tab',{name:'Evidence'}).click();await shot('evidence.png');
-   await page.getByRole('tab',{name:'Historical Knowledge'}).click();await expect(page.getByText(/not confidence or a repair-success probability/)).toBeVisible();await shot('historical-knowledge.png');
+   await page.getByRole('tab',{name:'Historical Knowledge'}).click();await expect(page.getByText(/not confidence or a repair-success probability/)).toBeVisible();
+   await expect(page.getByRole('heading',{name:'Prompt inclusion by model turn'})).toBeVisible();
+   await expect(page.getByText('Included in prompt',{exact:false})).toHaveCount(2);
+   await shot('historical-knowledge.png');
    await page.getByRole('tab',{name:'Validation'}).click();await expect(page.getByText(/validation/i).first()).toBeVisible();await shot('validation-results.png');
    await page.getByRole('tab',{name:'Timeline'}).click();await shot('incident-timeline.png');
    await page.getByRole('tab',{name:'Repair'}).click();await page.getByRole('button',{name:/Open candidate review/}).first().click();await expect(page.getByText(/Candidate patch/)).toBeVisible();

@@ -17,9 +17,9 @@ from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .provider import APPROVED_MODELS, OpenAIProvider, Reply, SchemaContractError, input_cap, responses_payload, strict_json_schema
-from .context_budget import ContextItem, action_arguments, allocate_context, historical_items
+from .context_budget import ContextItem, action_arguments, allocate_context, historical_allocation, historical_items
 from .worker import ApiFailure, payload, strict_object
-from .knowledge import HISTORICAL_GUIDANCE, History, LocalEmbedding, ingest, pack_history
+from .knowledge import HISTORICAL_GUIDANCE, History, LocalEmbedding, ingest
 
 
 class Strict(BaseModel):
@@ -1001,7 +1001,6 @@ def build_prompt(turns, last_step=0, decision_schema=InvestigationDecision, corr
                                  f"selector-token:{value.get('evidence', '')}"))
     items.extend(_source_context_items(view, overview.get("sourceHits", []), frame_lines,
                                        preferred_evidence=recalled_ids))
-    items.extend(historical_items(historical, ("untrustedHistoricalRepairs",)))
     # Source inventory is useful for discovery, but must not displace current
     # runtime observations or excerpts needed to verify a cited source range.
     # Keep it after those evidence items and before optional metadata.
@@ -1017,19 +1016,9 @@ def build_prompt(turns, last_step=0, decision_schema=InvestigationDecision, corr
         for value in ordered:
             items.append(ContextItem(("evidenceOverview", key), (value,), f"{key}:{value.get('evidence', '')}"))
 
-    # Historical guidance is included in the measured system envelope. The
-    # matching records above remain optional and follow current evidence.
-    system = INSTRUCTIONS + " " + HISTORICAL_GUIDANCE
-    target = INPUT_CAP - CONTEXT_HEADROOM
-    content, report = allocate_context(system, decision_schema, base, items, target)
-    if content is None:
-        return None, report
-    final = content
-    envelope = json.loads(final)
-    measured = input_cap(system, final, decision_schema)
-    final_report = type(report)(measured, target, report.omitted,
-                                {key: len(payload(value).encode("ascii")) for key, value in envelope.items()})
-    return final, final_report
+    items.extend(historical_items(historical, ("untrustedHistoricalRepairs",)))
+
+    return allocate_context(INSTRUCTIONS, decision_schema, base, items, INPUT_CAP - CONTEXT_HEADROOM)
 
 
 def prompt(turns, last_step=0, decision_schema=InvestigationDecision, correction=None, historical=None,
@@ -1111,11 +1100,11 @@ def build_graph(api, provider, *, repair=False, history=None):
         historical = await history.get(state["claim"]) if history is not None else None
         if repair:
             decision_schema = java_repair.RepairDecision
-            context = java_repair.prompt(state["claim"]["repair"], historical)
+            context, allocation = java_repair.build_prompt(state["claim"]["repair"], historical)
         else:
             decision_schema = available_decision(turns, state["claim"].get("collectedEvidence"))
-            context = prompt(turns, state["last_step"], decision_schema, correction, historical,
-                             state["claim"].get("collectedEvidence"))
+            context, allocation = build_prompt(turns, state["last_step"], decision_schema, correction, historical,
+                                               state["claim"].get("collectedEvidence"))
         if context is None:
             return await stop(state, "CONTEXT_LIMIT")
         try:
@@ -1125,16 +1114,16 @@ def build_graph(api, provider, *, repair=False, history=None):
         system = instructions + " " + HISTORICAL_GUIDANCE if '"untrustedHistoricalRepairs":' in context else instructions
         started = monotonic()
         try:
+            audit = historical_allocation(system, decision_schema, context, historical, allocation)
+            binding = {"packageDigest": None, "requestDigest": None, "inputUnits": 0, "promptAllocation": audit}
             if repair and state["claim"]["repair"].get("taskPackage", {}).get("schemaVersion") == 3:
                 request = responses_payload(state["claim"]["model"], system, context, decision_schema,
                                             OUTPUT_CAP, getattr(provider, "reasoning_effort", None))
                 encoded = json.dumps(request, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-                binding = {"packageDigest": state["claim"]["repair"]["taskPackage"]["packageDigest"],
-                           "requestDigest": hashlib.sha256(encoded.encode("ascii")).hexdigest(),
-                           "inputUnits": input_cap(system, context, decision_schema)}
-                ticket = await api.call("reserve", state["claim"], binding)
-            else:
-                ticket = await api.call("reserve", state["claim"])
+                binding.update(packageDigest=state["claim"]["repair"]["taskPackage"]["packageDigest"],
+                               requestDigest=hashlib.sha256(encoded.encode("ascii")).hexdigest(),
+                               inputUnits=audit["inputUnits"])
+            ticket = await api.call("reserve", state["claim"], binding)
         except ApiFailure as error:
             if error.status == 429:
                 reason = error.code

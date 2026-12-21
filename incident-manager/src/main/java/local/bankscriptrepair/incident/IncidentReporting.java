@@ -308,24 +308,37 @@ class IncidentReporting {
     private Map<String,Object> knowledge(UUID id) {
         var matches=jdbc.sql("""
                 SELECT x.job_id,x.model,x.revision,(m->>'id')::uuid,(m->>'score')::double precision,
-                    k.document::text,e.job_id IS NOT NULL
+                    k.document::text,e.job_id IS NOT NULL,m->>'run',m->>'hash'
                 FROM investigation_knowledge_context x CROSS JOIN LATERAL jsonb_array_elements(x.matches) m
-                JOIN repair_knowledge k ON k.candidate_id=(m->>'id')::uuid AND k.model=x.model AND k.revision=x.revision
+                LEFT JOIN repair_knowledge k ON k.candidate_id=(m->>'id')::uuid AND k.model=x.model AND k.revision=x.revision
+                    AND k.approved_run=(m->>'run')::uuid AND k.candidate_hash=m->>'hash'
                 JOIN investigation_job j ON j.job_id=x.job_id
                 LEFT JOIN eligible_repair_knowledge e ON e.job_id=k.candidate_id AND e.run_id=k.approved_run
                     AND e.candidate_hash=k.candidate_hash
-                WHERE j.incident_id=:id ORDER BY x.job_id,(m->>'score')::double precision DESC,k.candidate_id
+                WHERE j.incident_id=:id ORDER BY x.job_id,(m->>'score')::double precision DESC,(m->>'id')::uuid
                 """).param("id",id).query((r,n)->{
-            JsonNode doc=json(r.getString(6));
-            return obj("job",r.getObject(1,UUID.class),"model",r.getString(2),"revision",r.getString(3),
+            JsonNode doc=json(java.util.Objects.requireNonNullElse(r.getString(6), "{}"));
+            return obj("validationRun",r.getString(8),"candidateDigest",r.getString(9),
+                    "job",r.getObject(1,UUID.class),"model",r.getString(2),"revision",r.getString(3),
                     "candidate",r.getObject(4,UUID.class),"similarity",r.getDouble(5),"eligible",r.getBoolean(7),
                     "bank",doc.path("bank").asText(null),"operation",doc.path("operation").asText(null),
                     "category",doc.path("category").asText(null),"summary",safeValue(doc.path("repair").asText(null)));
         }).list();
-        boolean attempted=jdbc.sql("SELECT EXISTS(SELECT 1 FROM investigation_knowledge_context x " +
-                "JOIN investigation_job j USING(job_id) WHERE j.incident_id=:id)").param("id",id).query(Boolean.class).single();
-        return obj("status",!matches.isEmpty()?"RETRIEVED":attempted?"NO_MATCH":"NOT_RECORDED",
-                "retrievalAvailable",attempted,"matches",matches);
+        var retrievals=jdbc.sql("""
+                SELECT x.job_id,x.model,x.revision,jsonb_array_length(x.matches)
+                FROM investigation_knowledge_context x JOIN investigation_job j USING(job_id)
+                WHERE j.incident_id=:id ORDER BY j.created_at,x.job_id
+                """).param("id",id).query((r,n)->obj("job",r.getObject(1,UUID.class),"model",r.getString(2),
+                "revision",r.getString(3),"matchCount",r.getInt(4))).list();
+        var prompts=jdbc.sql("""
+                SELECT t.job_id,t.step,j.parent_investigation IS NOT NULL,t.prompt_allocation::text,t.outcome
+                FROM investigation_turn t JOIN investigation_job j USING(job_id)
+                WHERE j.incident_id=:id ORDER BY j.created_at,t.job_id,t.step
+                """).param("id",id).query((r,n)->obj("job",r.getObject(1,UUID.class),"step",r.getInt(2),
+                "agent",r.getBoolean(3)?"CODING":"INVESTIGATION","allocation",r.getString(4)==null?null:json(r.getString(4)),
+                "outcome",r.getString(5))).list();
+        return obj("status",!matches.isEmpty()?"RETRIEVED":retrievals.isEmpty()?"NOT_RECORDED":"NO_MATCH",
+                "retrievalAvailable",!retrievals.isEmpty(),"matches",matches,"retrievals",retrievals,"prompts",prompts);
     }
 
     private Map<String,Object> usage(UUID incident) {

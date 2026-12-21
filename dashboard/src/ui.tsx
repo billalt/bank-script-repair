@@ -47,7 +47,7 @@ function IncidentDetailPage({id,data,timeline,loading,failed,onBack,onOpenCandid
   {loading?<State>Loading persisted incident report…</State>:failed?<State error>Incident detail is unavailable.</State>:<>
    <div className="incident-detail-heading"><div><div className="eyebrow">INCIDENT REPORT</div><h1>{incident.bank||'Incident'} · {incident.operation||'Operation unavailable'}</h1><div className="detail-subtitle mono">{incident.id}</div></div><div className="incident-detail-actions"><Badge value={incident.status}/><a className="secondary" href={`/api/reports/incidents/${id}/markdown`} download={`incident-${id}.md`}><ArrowDownToLine size={14}/>Markdown</a><a className="secondary" href={`/api/reports/incidents/${id}`} download={`incident-${id}.json`}><ArrowDownToLine size={14}/>JSON</a><a className="secondary" href={`/#/incidents/${id}`}><ExternalLink size={14}/>Direct link</a></div></div>
    <nav className="incident-tabs" role="tablist" aria-label="Incident report sections">{DETAIL_TABS.map(name=><button key={name} role="tab" aria-selected={tab===name} className={tab===name?'incident-tab active':'incident-tab'} onClick={()=>Tab(name)}>{name}</button>)}</nav>
-   <section className="incident-tab-panel" role="tabpanel" aria-label={tab}>{tab==='Summary'&&<IncidentSummary incident={incident} diagnosis={data.diagnosis} candidates={data.candidates||[]} validations={data.validations||[]} reviews={data.reviews||[]}/>}{tab==='Investigation'&&<InvestigationView incidentId={id} role={role} investigations={jobs} turns={data.diagnosis?.modelTurns||[]}/ >}{tab==='Evidence'&&<EvidenceReferences evidence={incident.evidence||[]} />}{tab==='Historical Knowledge'&&<HistoricalKnowledge matches={data.historicalKnowledge?.matches||[]} jobs={jobs} status={data.historicalKnowledge?.status} retrievalAvailable={data.historicalKnowledge?.retrievalAvailable}/ >}{tab==='Repair'&&<RepairCandidates candidates={data.candidates||[]} onOpenCandidate={onOpenCandidate}/ >}{tab==='Validation'&&<ValidationRuns runs={data.validations||[]} reviews={data.reviews||[]}/ >}{tab==='Timeline'&&<IncidentTimeline events={timeline?.events||data.timeline?.events||[]}/>}</section>
+   <section className="incident-tab-panel" role="tabpanel" aria-label={tab}>{tab==='Summary'&&<IncidentSummary incident={incident} diagnosis={data.diagnosis} candidates={data.candidates||[]} validations={data.validations||[]} reviews={data.reviews||[]}/>}{tab==='Investigation'&&<InvestigationView incidentId={id} role={role} investigations={jobs} turns={data.diagnosis?.modelTurns||[]}/ >}{tab==='Evidence'&&<EvidenceReferences evidence={incident.evidence||[]} />}{tab==='Historical Knowledge'&&<HistoricalKnowledge matches={data.historicalKnowledge?.matches||[]} jobs={jobs} status={data.historicalKnowledge?.status} retrievalAvailable={data.historicalKnowledge?.retrievalAvailable} retrievals={data.historicalKnowledge?.retrievals||[]} prompts={data.historicalKnowledge?.prompts||[]}/ >}{tab==='Repair'&&<RepairCandidates candidates={data.candidates||[]} onOpenCandidate={onOpenCandidate}/ >}{tab==='Validation'&&<ValidationRuns runs={data.validations||[]} reviews={data.reviews||[]}/ >}{tab==='Timeline'&&<IncidentTimeline events={timeline?.events||data.timeline?.events||[]}/>}</section>
   </>}
  </div>
 }
@@ -89,7 +89,48 @@ function InvestigationView({incidentId,role,investigations,turns}:any){const cli
 function EvidenceChips({values,label}:any){if(!values?.length)return <div className="evidence-line"><span>{label}</span><small>None recorded</small></div>;return <div className="evidence-line"><span>{label}</span><div className="evidence-chips">{values.map((value:string,i:number)=><code key={`${value}-${i}`}>{value}</code>)}</div></div>}
 function SourceReferences({sources}:any){if(!sources?.length)return null;return <div className="source-references"><b>Source references</b>{sources.map((source:any,i:number)=><code key={i}>{source.file||'Source file unavailable'}{source.firstLine?`:${source.firstLine}${source.lastLine&&source.lastLine!==source.firstLine?`–${source.lastLine}`:''}`:''} · evidence {source.evidence||'Unavailable'}</code>)}</div>}
 
-function HistoricalKnowledge({matches,jobs,status,retrievalAvailable}:any){const byJob=new Map(jobs.map((job:any)=>[job.job,job]));const groups=new Map<string,any[]>();for(const match of matches){const key=match.candidate||'unknown';if(!groups.has(key))groups.set(key,[]);groups.get(key)!.push(match)}return <div className="detail-section"><div className="knowledge-note"><b>Advisory retrieval context</b><span>Cosine similarity ranks retrieved text; it is not confidence or a repair-success probability.</span><span>Status: {status||'Unavailable'} · Retrieval available: {retrievalAvailable===true?'Yes':retrievalAvailable===false?'No':'Unknown'}</span></div>{!matches.length?<State>No historical repair matches were recorded for this incident.</State>:Array.from(groups.entries()).map(([candidate,results])=>{const first=results[0];return <article className="knowledge-card" key={candidate}><header><div><div className="eyebrow">HISTORICAL CANDIDATE</div><h3>{first.summary||'Candidate description unavailable'}</h3><code>{candidate}</code></div><Badge value={results.every((x:any)=>x.eligible)?'ELIGIBLE':'STALE OR INELIGIBLE'}/></header><div className="knowledge-meta"><Fact label="Bank" value={fmt(first.bank)}/><Fact label="Operation" value={fmt(first.operation)}/><Fact label="Failure category" value={fmt(first.category)}/></div><div className="retrieval-list">{results.map((result:any,i:number)=>{const job=byJob.get(result.job) as any;const agent=job?.parentInvestigation?'Coding Agent':job?'Investigation Agent':'Agent provenance unavailable';const number=Number(result.similarity);return <div className="retrieval-row" key={`${result.job}-${i}`}><div className="retrieval-score"><b>{Number.isFinite(number)?number.toFixed(4):'Unavailable'}</b><small>cosine similarity</small></div><div className="retrieval-detail"><b>{agent}</b><span>Eligibility: {result.eligible===true?'Eligible':result.eligible===false?'Ineligible':'Unknown'} · job {result.job||'Unavailable'}</span><span>Embedding model {result.model||'Unavailable'} · revision {result.revision||'Unavailable'}</span><details><summary>Exact score and provenance</summary><pre className="code">{JSON.stringify(result,null,2)}</pre></details></div></div>})}</div></article>})}</div>}
+function HistoricalKnowledge({matches,jobs,status,retrievalAvailable,retrievals,prompts}:any){
+ const byJob=new Map(jobs.map((job:any)=>[job.job,job]));
+ const groups=new Map<string,any[]>();
+ for(const match of matches){const key=match.candidate||'unknown';if(!groups.has(key))groups.set(key,[]);groups.get(key)!.push(match)}
+ return <div className="detail-section">
+  <div className="knowledge-note"><b>Advisory retrieval context</b><span>Cosine similarity ranks retrieved text; it is not confidence or a repair-success probability.</span><span>Prompt inclusion shows which historical repairs were supplied as context.</span><span>Status: {status||'Unavailable'} · Retrieval available: {retrievalAvailable===true?'Yes':retrievalAvailable===false?'No':'Unknown'}</span></div>
+  <h3>Retrieved repairs</h3>
+  {!matches.length?<State>No historical repair matches were recorded for this incident.</State>:Array.from(groups.entries()).map(([candidate,results])=>{
+   const first=results[0];
+   return <article className="knowledge-card" key={candidate}>
+    <header><div><div className="eyebrow">HISTORICAL CANDIDATE</div><h3>{first.summary||'Candidate description unavailable'}</h3><code>{candidate}</code></div><Badge value={results.every((x:any)=>x.eligible)?'ELIGIBLE':'STALE OR INELIGIBLE'}/></header>
+    <div className="knowledge-meta"><Fact label="Bank" value={fmt(first.bank)}/><Fact label="Operation" value={fmt(first.operation)}/><Fact label="Failure category" value={fmt(first.category)}/></div>
+    <div className="retrieval-list">{results.map((result:any,i:number)=>{
+     const job=byJob.get(result.job) as any;const agent=job?.parentInvestigation?'Coding Agent':job?'Investigation Agent':'Agent provenance unavailable';const number=Number(result.similarity);
+     return <div className="retrieval-row" key={`${result.job}-${i}`}>
+      <div className="retrieval-score"><b>{Number.isFinite(number)?number.toFixed(4):'Unavailable'}</b><small>cosine similarity</small></div>
+      <div className="retrieval-detail"><b>{agent}</b><span>Eligibility: {result.eligible===true?'Eligible':result.eligible===false?'Ineligible':'Unknown'} · job {result.job||'Unavailable'}</span><span>Embedding model {result.model||'Unavailable'} · revision {result.revision||'Unavailable'}</span><details><summary>Exact score and provenance</summary><pre className="code">{JSON.stringify(result,null,2)}</pre></details></div>
+     </div>
+    })}</div>
+   </article>
+  })}
+  {retrievals.filter((item:any)=>item.matchCount===0).map((item:any)=><p key={item.job}>Job <code>{item.job}</code> retrieved zero matches using {item.model} · revision {item.revision}.</p>)}
+  <h3>Prompt inclusion by model turn</h3>
+  {!prompts.length&&<State>No prompt records are available.</State>}
+  {prompts.map((turn:any)=><article className="knowledge-card" key={`${turn.job}-${turn.step}`}>
+   <p><b>{turn.agent==='CODING'?'Coding Agent':'Investigation Agent'} · turn {turn.step}</b> <code>{turn.job}</code>{turn.allocation&&<small> · {turn.outcome?fmt(turn.outcome):'Provider outcome unavailable'}</small>}</p>
+   {turn.allocation?<><p>{turn.allocation.inputUnits} / {turn.allocation.targetUnits} input units · {turn.allocation.currentOnlyUnits} without historical records</p>
+    {Object.entries(turn.allocation.decisions||{}).map(([id,decision])=><p key={id}><code>{id}</code> · {historyDecision(String(decision))}</p>)}
+    {!Object.keys(turn.allocation.decisions||{}).length&&<p>No historical repairs included.</p>}</>:<p>Prompt allocation was not recorded for this turn.</p>}
+  </article>)}
+ </div>
+}
+function historyDecision(decision:string){
+ switch(decision){
+  case 'INCLUDED': return 'Included in prompt'
+  case 'CONTEXT_LIMIT': return 'Excluded by context limit'
+  case 'INSUFFICIENT_SUMMARY': return 'Excluded because the summary was incomplete'
+  case 'NO_LONGER_ELIGIBLE': return 'Excluded because the historical repair was no longer eligible'
+  case 'NOT_AVAILABLE_AT_RENDER': return 'Unavailable when the prompt was built'
+  default: return 'Inclusion unavailable'
+ }
+}
 
 function EvidenceReferences({evidence}:any){return <div className="detail-section"><p className="muted">These references come from the persisted incident report. Snapshot content remains behind the authorized Evidence view.</p>{!evidence.length?<State>No runtime evidence references were recorded.</State>:<div className="evidence-ref-list">{evidence.map((item:any,i:number)=><article className="evidence-ref" key={item.id||i}><div><b>{item.id||`Evidence ${i+1}`}</b><span>{item.anchor?'Failure anchor':'Runtime observation'} · {item.observedAt||'Time unavailable'}</span></div><div className="evidence-meta"><code>Run {item.runId||'Unavailable'} · observation {item.observation??'Unavailable'}</code><code>SHA-256 {item.sha256||'Unavailable'}</code><span>{item.bytes==null?'Size unavailable':`${item.bytes} bytes`}</span><span>Expires {item.expiresAt||'Unavailable'}</span></div></article>)}</div>}</div>}
 

@@ -37,7 +37,15 @@ class InvestigationQueue {
     record Status(String state, String reason, JsonNode result, List<Turn> turns, String diagnostic,
                   List<EvidenceRequirement> codingEvidenceRequirements) {}
     record Work(Pin pin, Turn turn) {}
-    record RequestBinding(String packageDigest, String requestDigest, int inputUnits) {}
+    enum HistoryDecision { INCLUDED, CONTEXT_LIMIT, INSUFFICIENT_SUMMARY, NOT_AVAILABLE_AT_RENDER, NO_LONGER_ELIGIBLE }
+    record PromptAllocation(int inputUnits, int targetUnits, int currentOnlyUnits,
+                            Map<UUID, HistoryDecision> decisions) {}
+    record RequestBinding(String packageDigest, String requestDigest, int inputUnits,
+                          PromptAllocation promptAllocation) {
+        RequestBinding(String packageDigest, String requestDigest, int inputUnits) {
+            this(packageDigest, requestDigest, inputUnits, null);
+        }
+    }
     record Capacity(long reservedMicro, long requestsPerMinute, long unsettledRecent) {}
     static final class LimitExceeded extends ResponseStatusException {
         final String code;
@@ -342,7 +350,13 @@ class InvestigationQueue {
                 throw RepairQueue.conflict();
             require(binding != null && task.packageDigest().equals(binding.packageDigest())
                     && FailureEvent.hash(binding.requestDigest()) && binding.inputUnits() > 0 && binding.inputUnits() <= 15232);
-        } else require(binding == null);
+        } else require(binding == null || binding.packageDigest() == null
+                && binding.requestDigest() == null && binding.inputUnits() == 0);
+        var allocation = binding == null ? null : binding.promptAllocation();
+        if (allocation != null) {
+            require(job.parent() == null || binding.inputUnits() == allocation.inputUnits());
+            allocation = verifyPromptAllocation(id, allocation);
+        }
         var turns = history(id);
         if (pending(turns) != null || (last != null && last.uncertainLive())) throw RepairQueue.conflict();
         int step = last == null ? 1 : last.step() + 1;
@@ -363,14 +377,36 @@ class InvestigationQueue {
         if (capacity.requestsPerMinute() >= rpm) throw new LimitExceeded("RATE_LIMIT");
         if (capacity.unsettledRecent() >= 4) throw new LimitExceeded("CONCURRENCY_LIMIT");
         UUID ticket = jdbc.sql("""
-                INSERT INTO investigation_turn (job_id,fence,step,cost_micro,coding_package_digest,coding_request_digest,coding_input_units)
-                VALUES (:id,:fence,:step,:cost,:packageDigest,:requestDigest,:units) RETURNING ticket
+                INSERT INTO investigation_turn (job_id,fence,step,cost_micro,coding_package_digest,coding_request_digest,coding_input_units,prompt_allocation)
+                VALUES (:id,:fence,:step,:cost,:packageDigest,:requestDigest,:units,CAST(:allocation AS jsonb)) RETURNING ticket
                 """).param("id", id).param("fence", lease.fence()).param("step", step).param("cost", cost)
                 .param("packageDigest", binding == null ? null : binding.packageDigest())
                 .param("requestDigest", binding == null ? null : binding.requestDigest())
-                .param("units", binding == null ? null : binding.inputUnits()).query(UUID.class).single();
+                .param("units", job.parent() == null ? null : binding.inputUnits())
+                .param("allocation", allocation == null ? null : json(allocation)).query(UUID.class).single();
         extend(id);
         return new Ticket(ticket, step, INPUT_CAP, OUTPUT_CAP);
+    }
+
+    private PromptAllocation verifyPromptAllocation(UUID job, PromptAllocation input) {
+        require(input.currentOnlyUnits() > 0 && input.currentOnlyUnits() <= input.inputUnits()
+                && input.inputUnits() <= input.targetUnits() && input.targetUnits() <= 15232
+                && input.decisions() != null && input.decisions().size() <= 5
+                && input.decisions().values().stream()
+                    .allMatch(value -> value == HistoryDecision.INCLUDED || value == HistoryDecision.CONTEXT_LIMIT
+                            || value == HistoryDecision.INSUFFICIENT_SUMMARY));
+        var recorded = jdbc.sql("""
+                SELECT (m->>'id')::uuid,e.job_id IS NOT NULL
+                FROM investigation_knowledge_context x CROSS JOIN LATERAL jsonb_array_elements(x.matches) m
+                LEFT JOIN eligible_repair_knowledge e ON e.job_id=(m->>'id')::uuid
+                    AND e.run_id=(m->>'run')::uuid AND e.candidate_hash=m->>'hash'
+                WHERE x.job_id=:job
+                """).param("job", job).query((row, index) -> Map.entry(row.getObject(1, UUID.class), row.getBoolean(2))).list();
+        var decisions = new java.util.LinkedHashMap<UUID, HistoryDecision>();
+        recorded.forEach(entry -> decisions.put(entry.getKey(), input.decisions().getOrDefault(entry.getKey(),
+                entry.getValue() ? HistoryDecision.NOT_AVAILABLE_AT_RENDER : HistoryDecision.NO_LONGER_ELIGIBLE)));
+        require(decisions.keySet().containsAll(input.decisions().keySet()));
+        return new PromptAllocation(input.inputUnits(), input.targetUnits(), input.currentOnlyUnits(), decisions);
     }
 
     @Transactional

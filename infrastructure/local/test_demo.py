@@ -70,12 +70,13 @@ class DemoTest(unittest.TestCase):
         context = {
             "evidenceOverview": {"snapshots": [{"evidence": "current-receipt"}]},
             "untrustedToolHistory": [{"step": 1, "evidence": "current-receipt"}],
-            "untrustedHistoricalRepairs": [{"id": "historical-candidate", "similarity": 0.8}],
+            "untrustedHistoricalRepairs": [{"id": "historical-candidate", "similarity": 0.8,
+                "change": "Support the observed form.", "validation": "PASSED"}],
         }
         report = {}
         meter = demo.Meter(Provider(), report, False)
         reply = asyncio.run(meter.complete(
-            "fake", demo.HISTORICAL_GUIDANCE, json.dumps(context), None, 100))
+            "fake", demo.HISTORICAL_GUIDANCE, json.dumps(context), InvestigationDecision, 100))
         self.assertEqual("SUCCESS", reply.outcome)
         self.assertEqual({"historical-candidate": 0.8}, report["historicalMatches"])
 

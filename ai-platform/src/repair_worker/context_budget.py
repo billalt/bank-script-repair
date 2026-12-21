@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+import math
 from dataclasses import dataclass
 from typing import Any
 
+from .knowledge import HISTORICAL_GUIDANCE
 from .provider import input_cap
 from .worker import payload
 
@@ -42,14 +45,15 @@ def allocate_context(system: str, schema, base: dict, items: list[ContextItem], 
             parent = parent.setdefault(key, {})
         return parent, path[-1]
 
-    for path in {item.section for item in items}:
+    for path in {item.section for item in items if not item.label.startswith("historical:")}:
         parent, key = section(path)
         parent.setdefault(key, [])
         if not isinstance(parent[key], list):
             raise ValueError("Context section must be a list")
 
     def measured():
-        return input_cap(system, payload(envelope), schema)
+        instructions = system + " " + HISTORICAL_GUIDANCE if envelope.get("untrustedHistoricalRepairs") else system
+        return input_cap(instructions, payload(envelope), schema)
 
     size = measured()
     if size > target:
@@ -60,6 +64,8 @@ def allocate_context(system: str, schema, base: dict, items: list[ContextItem], 
     for item in items:
         chosen = None
         parent, key = section(item.section)
+        new_section = key not in parent
+        parent.setdefault(key, [])
         for variant in item.variants:
             parent[key].append(deepcopy(variant))
             candidate_size = measured()
@@ -70,6 +76,8 @@ def allocate_context(system: str, schema, base: dict, items: list[ContextItem], 
             # a complete value may serialize smaller than a clipped value with
             # truncation metadata. Test every variant and keep the richest fit.
         if chosen is None:
+            if new_section:
+                del parent[key]
             omitted.append(item.label)
             continue
         parent[key].append(deepcopy(chosen[0]))
@@ -79,26 +87,63 @@ def allocate_context(system: str, schema, base: dict, items: list[ContextItem], 
     return payload(envelope), ContextReport(size, target, tuple(omitted), section_sizes)
 
 
+def history_text(value, limit):
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.split())
+    if len(text) <= limit:
+        return text
+    return text[:limit - 3].rsplit(" ", 1)[0] + "..."
+
+
 def historical_items(matches: list | None, section: tuple[str, ...]) -> list[ContextItem]:
-    """Create optional, bounded historical context after current evidence items."""
+    """Offer only useful summaries. A bare identifier is not a repair example."""
     result = []
     for match in (matches or [])[:5]:
         if not isinstance(match, dict) or not isinstance(match.get("id"), str):
             continue
-        repair = match.get("repair") if isinstance(match.get("repair"), str) else ""
-        identifier = {"id": match["id"]}
-        if isinstance(match.get("similarity"), (int, float)):
-            identifier["similarity"] = match["similarity"]
-        variants = [identifier]
-        for limit in (72, 160):
-            compact = {**identifier, "repair": repair[:limit]}
+        score = match.get("similarity")
+        if type(score) not in (float, int) or not math.isfinite(score) or not 0 <= score <= 1:
+            continue
+        change = match.get("repair")
+        if not isinstance(change, str) or not change.strip():
+            continue
+        causes = match.get("hypotheses")
+        causes = causes if isinstance(causes, list) else []
+        rationale = next((cause for cause in causes if isinstance(cause, str) and cause.strip()), "")
+        identifier = {"id": match["id"], "similarity": round(score, 4)}
+        validation = match.get("validation")
+        variants = []
+        for limit in (72, 160, 320):
+            compact = {**identifier, "change": history_text(change, limit)}
+            if rationale:
+                compact["rationale"] = history_text(rationale, limit)
+            if validation == "PASSED":
+                compact["validation"] = validation
+            if limit >= 160:
+                compact.update({key: match[key] for key in ("run", "sourceRevision") if match.get(key)})
+            if limit == 320 and match.get("changedFiles"):
+                compact["changedFiles"] = match["changedFiles"]
             if compact not in variants:
                 variants.append(compact)
-        # Full advisory metadata is useful when it is both bounded and fits.
-        if len(payload(match).encode("ascii")) <= 500 and match not in variants:
-            variants.append(deepcopy(match))
         result.append(ContextItem(section, tuple(variants), f"historical:{match['id']}"))
     return result
+
+
+def historical_allocation(system, schema, context, historical, report):
+    envelope = json.loads(context)
+    included = [match["id"] for match in envelope.pop("untrustedHistoricalRepairs", [])]
+    eligible = {item.label.removeprefix("historical:") for item in
+                historical_items(historical, ("untrustedHistoricalRepairs",))}
+    decisions = {
+        match["id"]: ("INCLUDED" if match["id"] in included else
+                      "CONTEXT_LIMIT" if match["id"] in eligible else "INSUFFICIENT_SUMMARY")
+        for match in (historical or [])[:5]
+        if isinstance(match, dict) and isinstance(match.get("id"), str)
+    }
+    return {"inputUnits": input_cap(system, context, schema), "targetUnits": report.target,
+            "currentOnlyUnits": input_cap(system, payload(envelope), schema),
+            "decisions": decisions}
 
 
 def action_arguments(tool: str, arguments: dict | None) -> dict:
