@@ -182,6 +182,11 @@ def application_prompt(repair, historical):
         )
         task["outOfScope"] = "Native V2 account and transaction extraction; tests and validation fixture changes."
         task["scopeResolution"] = "Verified structure supports the role mapping without assuming fixture identity or legacy control IDs."
+        if package.get("requirementResolutions"):
+            task["scopeResolution"] = [
+                [row["id"], row["result"]] for row in package["requirementResolutions"]
+                if row["status"] == "RESOLVED"
+            ]
         task["forms"] = {}
         for name, kind in (("currentForms", "SNAPSHOT"), ("baselineForms", "BASELINE")):
             source = next(item["id"] for item in repair["collectedEvidence"]["items"]

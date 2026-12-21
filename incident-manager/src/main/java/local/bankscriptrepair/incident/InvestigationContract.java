@@ -248,7 +248,14 @@ final class InvestigationContract {
         }
     }
     record Findings(Disposition disposition, List<Fact> facts, List<Hypothesis> hypotheses,
-                    List<String> unresolved, List<RepairStep> plan) {}
+                    List<String> unresolved, List<RepairStep> plan,
+                    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                    List<RepairRequirements.Question> requirements) {
+        Findings(Disposition disposition, List<Fact> facts, List<Hypothesis> hypotheses,
+                 List<String> unresolved, List<RepairStep> plan) {
+            this(disposition, facts, hypotheses, unresolved, plan, null);
+        }
+    }
     record Action(Tool tool, JsonNode arguments) {
         void validate() {
             require(tool != null && arguments != null && arguments.isObject());
@@ -310,6 +317,8 @@ final class InvestigationContract {
 
     static JsonNode findingsWithDefaults(JsonNode findings) {
         var normalized = findings.deepCopy();
+        if (normalized instanceof tools.jackson.databind.node.ObjectNode object && !object.has("requirements"))
+            object.putNull("requirements");
         for (var step : normalized.path("plan")) {
             if (!(step instanceof tools.jackson.databind.node.ObjectNode object)) continue;
             if (!object.has("preserve")) object.putNull("preserve");
@@ -362,6 +371,13 @@ final class InvestigationContract {
                         Diagnostic.FINDINGS_RUNTIME_REQUIRED);
         }
         for (String q : f.unresolved()) findingText(q);
+        if (f.requirements() != null) {
+            list(f.requirements(), 4);
+            for (var requirement : f.requirements()) {
+                requireFinding(requirement != null && requirement.id() != null, Diagnostic.FINDINGS_TEXT_INVALID);
+                findingText(requirement.question());
+            }
+        }
         for (var step : f.plan()) {
             findingText(step.change());
             requireFinding(!step.change().contains("ngwi-alias-") && !step.change().contains("```"),

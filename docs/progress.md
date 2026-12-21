@@ -1,5 +1,12 @@
 # Project progress
 
+### C11.7 · Evidence-backed readiness requirements · 2026-12-21
+
+- Replaced free-text question matching with stable requirement IDs and evidence-backed resolution status. Legacy mappings are bound to the immutable investigation ID, canonical findings digest, and question index. The validation profile bytes and historical records are retained.
+- Replayed the accepted investigation for incident `174ce310-3ebd-4bb9-8deb-064b4dbb513f` against its verified snapshots. Receipts `c2` and `c3` matched on sanitized controls. The pinned Java units, runtime evidence, and reviewed selector profile support proposing a candidate. Authentication and navigation outcomes remain subject to independent validation.
+- The reconstructed request measured 14,884 of 15,232 input units. The previously blocked package was preserved. A fresh operator preview can report the resolved requirements without admitting a retry or reserving a model call.
+- Passed 91 focused Python tests, 25 focused Java tests including the persisted-incident replay, and all 25 stages of the managed offline demo.
+
 ### C11.8 · Application-only repair and reviewed validation · 2026-12-21
 
 - Version 3 coding packages carry complete pinned Java units and digest-bound application edit spans. The approved prompt uses one tool-free Responses call. V23 binds the package and canonical rendered request digests to the fenced model reservation.

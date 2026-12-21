@@ -1,0 +1,18 @@
+{
+  "reviews": [
+    {
+      "investigation": "940999b2-22f0-4653-a66a-8f55fc6d302d",
+      "findingsDigest": "bebdb5ca70e6ca490e776ff0a05c209727ae473f05d8608e0df9ff5759e96cf4",
+      "questions": {
+        "0": ["LOGIN_CONTROL_COMPARISON", "LOGIN_CANDIDATE_READINESS"]
+      }
+    },
+    {
+      "investigation": "e608e1ab-1061-4c5e-a586-43496e673ad3",
+      "findingsDigest": "3c99a79f7e5832179d68144a15cd2b48687a7c1d06e8bd94a469f4066a0d69d6",
+      "questions": {
+        "0": ["LOGIN_CONTROL_COMPARISON", "LOGIN_CANDIDATE_READINESS"]
+      }
+    }
+  ]
+}

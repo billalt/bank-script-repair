@@ -112,7 +112,8 @@ class InvestigationController {
         return noStore(Map.of("readinessStatus", task.readinessStatus(), "missingEvidence", task.missingEvidence(),
                 "sourceRevision", task.sourceRevision(), "artifactDigest", task.artifactDigest(),
                 "activationEpoch", task.activationEpoch(), "investigationId", task.investigationId(),
-                "preparedReads", task.additionalEvidence().size()));
+                "preparedReads", task.additionalEvidence().size(), "findingsDigest", task.findingsDigest(),
+                "requirementResolutions", task.requirementResolutions()));
     }
 
     @GetMapping("/java-repair/{id}/candidate")

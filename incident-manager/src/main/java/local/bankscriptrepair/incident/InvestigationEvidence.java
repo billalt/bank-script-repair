@@ -12,6 +12,7 @@ import java.util.regex.Pattern;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.Set;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -913,6 +914,10 @@ class InvestigationEvidence {
         return new FormEvidence(VerifiedFormEvidence.describe(left, currentVerified, templates),
                 VerifiedFormEvidence.describe(right, baselineVerified, templates),
                 currentVerified && baselineVerified && VerifiedFormEvidence.sameControls(left, right));
+    }
+
+    Map<Integer, List<RepairRequirements.Id>> reviewedRequirements(UUID investigation, String digest) throws IOException {
+        return RepairRequirements.reviewed(repository, investigation, digest);
     }
 
     ReviewedValidation.Binding reviewedValidation(Pin pin) throws IOException {

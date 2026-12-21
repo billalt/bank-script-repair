@@ -20,7 +20,9 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                          List<InvestigationEvidence.SourceFile> sourceFiles, List<Turn> additionalEvidence,
                          List<VerifiedFormEvidence.Form> currentForms, List<VerifiedFormEvidence.Form> baselineForms,
                          boolean unchangedSanitizedControls, InvestigationEvidence.BehavioralScope behavioralScope,
-                         List<EditRange> editScope, String validationProfileDigest) {
+                         List<EditRange> editScope, String validationProfileDigest,
+                         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                         List<RepairRequirements.Resolution> requirementResolutions) {
     record EditRange(String file, int first, int last, String digest) {}
     private static final Pattern RECEIVER = Pattern.compile("\\b(?:var|[A-Z][\\w$]*)\\s+([\\w$]+)\\s*=\\s*new\\s+([A-Z][\\w$]*)\\s*\\(");
     private static final Pattern QUALIFIED = Pattern.compile("\\b([A-Z][\\w$]*)\\.([A-Z][A-Z_0-9]*)\\b");
@@ -75,19 +77,17 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         String profileDigest = null;
         boolean verifiedFormRepair = layout && pin.anchor().operation().name().equals("LOGIN")
                 && evidence.hasBehavioralProfile();
+        boolean controlsVerified = verifiedFormRepair &&
+                reviewedFormShape(currentForms, baselineForms, forms.unchangedSanitizedControls());
         if (verifiedFormRepair) {
             if (scope == null) missing.add("BEHAVIORAL_SCOPE");
-            if (!reviewedFormShape(currentForms, baselineForms, forms.unchangedSanitizedControls())) missing.add("FORM_CONTROL_ROLES");
+            if (!controlsVerified) missing.add("FORM_CONTROL_ROLES");
             try {
-                var reviewed = evidence.reviewedValidation(pin);
-                profileDigest = reviewed.digest();
-                if (!reviewed.contract().resolvedQuestions().containsAll(findings.unresolved()))
-                    missing.add("UNRESOLVED_REQUIREMENTS");
+                profileDigest = evidence.reviewedValidation(pin).digest();
             } catch (IOException invalid) {
                 missing.add("VALIDATION_PROFILE");
             }
         }
-        if (!verifiedFormRepair && !findings.unresolved().isEmpty()) missing.add("UNRESOLVED_REQUIREMENTS");
 
         var units = new java.util.LinkedHashMap<String, List<JavaSourceUnits.Unit>>();
         for (var entry : verifiedSource.values()) {
@@ -134,6 +134,28 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                 missing.add("REQUIRED_SOURCE_LIMIT");
         }
 
+        String findingsDigest = digest(findings);
+        Map<Integer, List<RepairRequirements.Id>> legacy = Map.of();
+        if (!findings.unresolved().isEmpty()) {
+            try {
+                legacy = evidence.reviewedRequirements(investigation, findingsDigest);
+            } catch (IOException unavailable) {
+                missing.add("REQUIREMENT_REVIEW_UNAVAILABLE");
+            }
+        }
+        var snapshots = java.util.stream.Stream.of("anchor", "baseline")
+                .flatMap(which -> parent.stream().filter(turn -> "OK".equals(turn.receipt().status())
+                        && turn.action().tool() == Tool.SNAPSHOT && which.equals(turn.action().args(Snapshot.class).id()))
+                        .limit(1)).map(turn -> turn.receipt().id()).distinct().toList();
+        var sourceAndRuntime = java.util.stream.Stream.concat(
+                parent.stream().filter(turn -> turn.action().tool() == Tool.RUN_EVIDENCE && "OK".equals(turn.receipt().status())).limit(1),
+                reads.stream()).map(turn -> turn.receipt().id()).toList();
+        var resolutions = RepairRequirements.resolve(findings.requirements(), findings.unresolved().size(), legacy,
+                snapshots, controlsVerified, forms.unchangedSanitizedControls(), sourceAndRuntime,
+                missing.isEmpty() && scope != null && !allowed.isEmpty() && !reads.isEmpty(), profileDigest);
+        if (resolutions.stream().anyMatch(result -> result.status() == RepairRequirements.Status.BLOCKED))
+            missing.add("UNRESOLVED_REQUIREMENTS");
+
         var preserved = findings.plan().stream().map(RepairStep::preserve).filter(java.util.Objects::nonNull).toList();
         var negativeTests = findings.plan().stream().map(RepairStep::negativeTest).filter(java.util.Objects::nonNull).toList();
         var specification = new Specification(pin.anchor().operation().name(),
@@ -144,16 +166,20 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         var files = verifiedSource.values().stream().map(entry -> new InvestigationEvidence.SourceFile(entry.id(),
                 entry.path(), entry.sdk(), JavaRepairWorkspace.editable(entry), entry.digest())).toList();
         var unsigned = new CodingTaskPackage(id, 3, pin.incident(), investigation, pin.source().commit(),
-                pin.source().manifestSha256(), pin.source().bundleDigest(), pin.epoch(), packet.digest(), digest(findings), "",
+                pin.source().manifestSha256(), pin.source().bundleDigest(), pin.epoch(), packet.digest(), findingsDigest, "",
                 missing.isEmpty() ? "READY" : "BLOCKED", List.copyOf(missing), specification,
-                parent.stream().map(turn -> turn.receipt().id()).toList(), files, List.copyOf(reads), currentForms, baselineForms, forms.unchangedSanitizedControls(), scope, List.copyOf(allowed), profileDigest);
+                parent.stream().map(turn -> turn.receipt().id()).toList(), files, List.copyOf(reads), currentForms, baselineForms, forms.unchangedSanitizedControls(), scope, List.copyOf(allowed), profileDigest, resolutions);
         if (FailureEvent.JSON.writeValueAsBytes(unsigned).length > 48_000) {
             // Keep the pin and the reason for blocking. The collector and parent receipts remain independently durable.
             missing.add("PACKAGE_TRANSPORT_LIMIT");
+            resolutions = RepairRequirements.resolve(findings.requirements(), findings.unresolved().size(), legacy,
+                    snapshots, controlsVerified, forms.unchangedSanitizedControls(), List.of(), false, profileDigest);
+            if (resolutions.stream().anyMatch(result -> result.status() == RepairRequirements.Status.BLOCKED))
+                missing.add("UNRESOLVED_REQUIREMENTS");
             unsigned = new CodingTaskPackage(id, 3, pin.incident(), investigation, pin.source().commit(),
-                    pin.source().manifestSha256(), pin.source().bundleDigest(), pin.epoch(), packet.digest(), digest(findings), "",
+                    pin.source().manifestSha256(), pin.source().bundleDigest(), pin.epoch(), packet.digest(), findingsDigest, "",
                     "BLOCKED", List.copyOf(missing), specification, unsigned.evidenceIds(), files, List.of(),
-                    List.of(), List.of(), false, scope, List.of(), profileDigest);
+                    List.of(), List.of(), false, scope, List.of(), profileDigest, resolutions);
         }
         return unsigned.withDigest(digest(unsigned));
     }
@@ -170,7 +196,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         return new CodingTaskPackage(packageId, schemaVersion, incidentId, investigationId, sourceRevision,
                 sourceManifestDigest, artifactDigest, activationEpoch, collectorDigest, findingsDigest, digest,
                 readinessStatus, missingEvidence, repairSpecification, evidenceIds, sourceFiles, additionalEvidence,
-                currentForms, baselineForms, unchangedSanitizedControls, behavioralScope, editScope, validationProfileDigest);
+                currentForms, baselineForms, unchangedSanitizedControls, behavioralScope, editScope, validationProfileDigest, requirementResolutions);
     }
 
     private static boolean reviewedFormShape(List<VerifiedFormEvidence.Form> current,
@@ -261,6 +287,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
             tree.putNull("editScope");
             tree.putNull("validationProfileDigest");
         }
+        if (!tree.has("requirementResolutions")) tree.putNull("requirementResolutions");
         return FailureEvent.JSON.treeToValue(tree, CodingTaskPackage.class);
     }
 
