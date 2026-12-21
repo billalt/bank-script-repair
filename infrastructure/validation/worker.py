@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 from time import monotonic, sleep
 import uuid
+import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +29,16 @@ SCOPED = re.compile(MODULE + r"/src/(?:main|test)/java/(?:[A-Za-z0-9_]+/)*[A-Za-
 REVISION = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 PROFILES = {"SELECTOR": "selector", "MULTI_FILE": "multi", "PAGINATION": "pagination"}
+SELECTOR_PROFILE = ROOT / "infrastructure/validation/profiles/selector-v1.json"
+LOGIN_IT = "MockBankV1LoginIT"
+UNIT_TESTS = ("MockBankV1MainTest", "MockBankV1TransactionsExtractorTest", "MockBankV1AccountsExtractorTest")
+COMMON_TESTS = {
+    "extractsAllTenTransactionsFromBothAccountsInPageOrder": 1,
+    "invalidCredentialsReportAuthenticationFailureWithoutSecrets": 1,
+    "validLoginReturnsReusableAuthenticatedContext": 1,
+    "standaloneProcessKeepsOutputSafeWithInheritedDebugSettings": 4,
+    "unsafeJavaLoggingIsRejectedBeforePlaywrightInitialization": 4,
+}
 STAGES = ("SOURCE", "PATCH", "ORIGINAL", "COMPILE", "TESTS", "TARGET", "PRESERVATION", "AUTHENTICATION", "FAILURE")
 SANDBOX = ("--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256",
            "--memory=2g", "--cpus=2", "--log-driver=none", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=384m,mode=1777")
@@ -137,6 +148,43 @@ def apply_patch(original, patched, verified, candidate):
         raise Invalid("PATCH_REJECTED")
 
 
+def checked_profile(candidate, profile=None):
+    """Validate the reviewed composite before executing or publishing it."""
+    binding = candidate.get("validationProfileDigest")
+    if binding is None:
+        return None
+    encoded = SELECTOR_PROFILE.read_bytes()
+    contract = json.loads(encoded)
+    if (digest(encoded) != binding or contract["version"] != 1
+            or digest(Path(__file__).read_bytes()) != contract["validatorDigest"]
+            or profile is not None and contract["profile"] != profile
+            or candidate.get("applicationDiffSha256") != digest(
+                candidate["diff"].removesuffix(contract["diff"]).encode())
+            or not candidate["diff"].endswith(contract["diff"])):
+        raise Invalid("PATCH_REJECTED")
+    companion = contract["file"]
+    tests = [entry for entry in candidate["files"] if "/src/test/" in entry["path"]]
+    if tests != [companion]:
+        raise Invalid("PATCH_REJECTED")
+    return contract
+
+
+def report_cases(xml, suite):
+    root = ET.fromstring(xml)
+    if root.tag != "testsuite" or root.attrib.get("name", "").rsplit(".", 1)[-1] != suite:
+        raise Invalid("TESTS_FAILED")
+    counts = {}
+    for case in root.findall("testcase"):
+        if (case.attrib.get("classname", "").rsplit(".", 1)[-1] != suite
+                or any(case.find(tag) is not None for tag in ("failure", "error", "skipped"))):
+            raise Invalid("TESTS_FAILED")
+        name = case.attrib["name"].split("(", 1)[0].split("[", 1)[0]
+        counts[name] = counts.get(name, 0) + 1
+    if not counts:
+        raise Invalid("TESTS_FAILED")
+    return counts
+
+
 def command(args, deadline, limit=96 * 1024):
     """Cap both time and retained output, and never log candidate output."""
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
@@ -171,7 +219,7 @@ class Sandbox:
         self.bank = self.start(bank_image, ["suite", PROFILES[profile]], "--network=none", "--user=65534:65534")
         ready = ("import urllib.request; "
                  "[urllib.request.urlopen(f'http://127.0.0.1:{port}/health',timeout=1).close() "
-                 "for port in range(8081,8085)]")
+                 "for port in range(8081,8086)]")
         until = min(monotonic() + 15, self.deadline)
         while monotonic() < until:
             if self.exec(self.bank, "python", "-c", ready, seconds=4)[0] == 0:
@@ -207,10 +255,35 @@ class Sandbox:
             raise Invalid("EXECUTION_FAILED")
         return name
 
-    def maven(self, name, *args):
+    def maven(self, name, *args, port=8081, profile=""):
         rc, _ = self.exec(name, *MAVEN, "-f", "/work/source/pom.xml", *args,
-                          env=(("MOCK_BANK_IT_BASE_URL", "http://127.0.0.1:8081"),), seconds=100)
+                          env=(("MOCK_BANK_IT_BASE_URL", f"http://127.0.0.1:{port}"),
+                               ("MOCK_BANK_IT_PROFILE", profile)), seconds=100)
         return rc == 0
+
+    def fresh_tests(self, name, methods, port, profile, unit_tests=()):
+        target = f"/work/source/{MODULE}/target"
+        rc, _ = self.exec(name, "rm", "-rf", f"{target}/surefire-reports", f"{target}/failsafe-reports")
+        selected = "+".join(methods)
+        args = ["-Dtest=" + ",".join(unit_tests)] if unit_tests else ["-Dtest=MockBankV1MainTest"]
+        if rc or not self.maven(name, "-Pmock-bank-it", *args, "-Dsurefire.failIfNoSpecifiedTests=false",
+                                f"-Dit.test={LOGIN_IT}#{selected}",
+                                "-Dfailsafe.failIfNoSpecifiedTests=false", "verify", port=port, profile=profile):
+            raise Invalid("TESTS_FAILED")
+        package = "local.bankscriptrepair.mockbank.v1."
+        for kind, suite in [("failsafe", LOGIN_IT), *(("surefire", suite) for suite in unit_tests)]:
+            rc, xml = self.exec(name, "cat", f"{target}/{kind}-reports/TEST-{package}{suite}.xml")
+            if rc:
+                raise Invalid("TESTS_FAILED")
+            actual = report_cases(xml, suite)
+            if suite == LOGIN_IT and actual != methods:
+                raise Invalid("TESTS_FAILED")
+
+    def check_fixture(self, contract):
+        for path, sha in contract["fixtureFiles"].items():
+            rc, data = self.exec(self.bank, "cat", path)
+            if rc or digest(data) != sha:
+                raise Invalid("SOURCE_UNVERIFIED")
 
     def run_script(self, name, port, password="demo_password"):
         rc, output = self.exec(name, "/opt/jdk21/bin/java", "-cp", CLASSPATH,
@@ -285,6 +358,7 @@ def validate(candidate, profile, options, progress=None):
             verified = pinned_workspace(options.repo, options.manifests, options.repository, candidate, original)
             passed_stage()
             stage = "PATCH"
+            checked_profile(candidate, profile)
             apply_patch(original, patched, verified, candidate)
             passed_stage()
             stage = "ORIGINAL"
@@ -308,13 +382,26 @@ def validate(candidate, profile, options, progress=None):
                 raise Invalid("COMPILE_FAILED")
             passed_stage()
             stage = "TESTS"
-            if not sandbox.maven(repair, "-Pmock-bank-it",
-                                 "-Dtest=MockBankV1MainTest,MockBankV1TransactionsExtractorTest,MockBankV1AccountsExtractorTest",
-                                 "-Dsurefire.failIfNoSpecifiedTests=false",
-                                 "-Dit.test=MockBankV1LoginIT#extractsAllTenTransactionsFromBothAccountsInPageOrder"
-                                 "+invalidCredentialsReportAuthenticationFailureWithoutSecrets+v2SupportsVerifiedReplacementLoginForm",
-                                 "-Dfailsafe.failIfNoSpecifiedTests=false", "verify"):
-                raise Invalid("TESTS_FAILED")
+            contract = checked_profile(candidate, profile)
+            if contract:
+                sandbox.check_fixture(contract)
+                overlay = {**COMMON_TESTS, "v2SupportsVerifiedReplacementLoginForm": 1}
+                sandbox.fresh_tests(repair, overlay, 8081, "selector", UNIT_TESTS)
+                native = {name: overlay[name] for name in (
+                    "validLoginReturnsReusableAuthenticatedContext",
+                    "invalidCredentialsReportAuthenticationFailureWithoutSecrets",
+                    "v2SupportsVerifiedReplacementLoginForm",
+                    "standaloneProcessKeepsOutputSafeWithInheritedDebugSettings",
+                )}
+                sandbox.fresh_tests(repair, {**native, "rejectsUntrustedLoginStructure": 5}, 8085, "native")
+            else:
+                # Historical candidates keep their stored patch and profile. Only
+                # require the positive repair test where their patch supplied it.
+                methods = {"extractsAllTenTransactionsFromBothAccountsInPageOrder": 1,
+                           "invalidCredentialsReportAuthenticationFailureWithoutSecrets": 1}
+                if "v2SupportsVerifiedReplacementLoginForm" in candidate["diff"]:
+                    methods["v2SupportsVerifiedReplacementLoginForm"] = 1
+                sandbox.fresh_tests(repair, methods, 8081, "", UNIT_TESTS)
             passed_stage()
             stage = "TARGET"
             check_records(sandbox.run_script(repair, 8082), expected)
@@ -337,7 +424,7 @@ def validate(candidate, profile, options, progress=None):
         return {"code": error.code, "stage": stage, "passed": passed}
     except subprocess.TimeoutExpired:
         return {"code": "TIMEOUT", "stage": stage, "passed": passed}
-    except (KeyError, ValueError, OSError, tarfile.TarError):
+    except (KeyError, ValueError, OSError, ET.ParseError, tarfile.TarError):
         code = {"SOURCE": "SOURCE_UNVERIFIED", "PATCH": "PATCH_REJECTED"}.get(stage, "EXECUTION_FAILED")
         return {"code": code, "stage": stage, "passed": passed}
 

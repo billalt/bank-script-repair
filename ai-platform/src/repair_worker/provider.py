@@ -89,6 +89,16 @@ class Provider(Protocol):
     async def complete(self, model: str, system: str, data: str, schema: type[BaseModel], output_cap: int) -> Reply: ...
 
 
+def responses_payload(model, system, data, schema, output_cap, reasoning_effort=None):
+    request = dict(model=model, instructions=system, input=data, max_output_tokens=output_cap,
+                   store=False, service_tier="default", tools=[],
+                   text={"format": {"type": "json_schema", "name": schema.__name__.lower() + "_v1",
+                                    "strict": True, "schema": strict_json_schema(schema)}})
+    if reasoning_effort is not None:
+        request["reasoning"] = {"effort": reasoning_effort}
+    return request
+
+
 class OpenAIProvider:
     def __init__(self, *, reasoning_effort: Literal["low"] | None = None):
         if reasoning_effort not in (None, "low"):
@@ -111,16 +121,10 @@ class OpenAIProvider:
     async def complete(self, model, system, data, schema, output_cap):
         if model not in APPROVED_MODELS:
             return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_MODEL")
-        wire_schema = strict_json_schema(schema)
+        request = responses_payload(model, system, data, schema, output_cap, self.reasoning_effort)
         _response_status.set(None)
         try:
-            options = {} if self.reasoning_effort is None else {"reasoning": {"effort": self.reasoning_effort}}
-            response = await self.client.responses.create(
-                model=model, instructions=system, input=data, max_output_tokens=output_cap,
-                store=False, service_tier="default", tools=[],
-                text={"format": {"type": "json_schema", "name": schema.__name__.lower() + "_v1",
-                                 "strict": True, "schema": wire_schema}}, **options,
-            )
+            response = await self.client.responses.create(**request)
         except APITimeoutError:
             return Reply("RETRYABLE", diagnostic="PROVIDER_TIMEOUT", provider_status=_response_status.get())
         except APIStatusError as error:

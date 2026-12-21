@@ -14,51 +14,31 @@ TRUSTED_V2_IDS = [
 
 
 class DemoModelsTest(unittest.TestCase):
-    def test_compact_demo_fixture_abstains_with_incomplete_input_and_patches_complete_input(self):
-        login_file = {"id": "f0", "path": "bank/src/main/java/local/MockBankV1Login.java",
-                      "digest": "a" * 64, "sdk": False, "editable": True}
-        test_file = {"id": "f1", "path": "bank/src/test/java/local/MockBankV1LoginIT.java",
-                     "digest": "b" * 64, "sdk": False, "editable": True}
-        direct_test = ["    @Test", "    void v2ReportsMissingV1LoginForm() throws Exception {",
-                       '        setLayout("v2");', "", "        BankScriptException failure = assertThrows(",
-                       "                () -> login.login(config(DEMO_PASSWORD)));", "",
-                       '        assertFailure(failure, FailureReason.SELECTOR_MISMATCH, "#loginForm");', "    }"]
-        context = {"acceptedInvestigation": {"plan": []}, "stagedEdits": [], "untrustedEvidence": [],
-            "evidenceOverview": {"sourceFileFields": ["id", "path", "digest", "sdk", "editable"],
-                "sourceFiles": [["f0", login_file["path"], login_file["digest"], False, True],
-                                ["f1", test_file["path"], test_file["digest"], False, True]],
-                "collectedEvidence": {"status": "COMPLETE", "sourceRevision": "c" * 40,
-                    "manifestSha256": "d" * 64, "digest": "e" * 64, "items": [
-                        {"evidence": "c1", "kind": "RUNTIME", "status": "OK", "runtime": {"frames": []}},
-                        {"evidence": "c2", "kind": "SNAPSHOT", "status": "OK", "selectorTokens": [
-                            {"tag": "form", "attribute": "id", "token": "sign-in-form",
-                             "provenance": "TRUSTED_LITERAL"}]},
-                        {"evidence": "c3", "kind": "SOURCE", "status": "OK", "role": "FAILURE_REFERENCE",
-                         "file": "f0", "first": 124, "last": 124,
-                         "lines": ['Locator form = reader.read(page.locator(V1Selectors.LOGIN_FORM), '
-                                   'V1Selectors.LOGIN_FORM, Function.identity());']},
-                        {"evidence": "c4", "kind": "SOURCE", "status": "OK", "role": "RELATED_TEST",
-                         "file": "f1", "first": 92, "last": 100, "lines": direct_test},
-                    ]}}}
+    def test_compact_demo_fixture_requires_login_source_and_edits_only_application(self):
         fixture = CompactRepairFixture()
-        incomplete = asyncio.run(fixture.complete("gpt-6.2-sol", "instructions", json.dumps(context), None, 1600))
-        decision, error = parse_compact_coding_decision(incomplete.text)
-        self.assertIsNone(error)
-        self.assertEqual("ABSTAIN", decision["arguments"]["disposition"])
-        self.assertIn("standalone login", decision["arguments"]["summary"])
+        context = {"codingTask": {"forms": {
+            "currentForms": [{"trustedId": "sign-in-form"}], "baselineForms": [{"trustedId": "loginForm"}]}},
+            "evidence": [{"kind": "RUNTIME", "evidence": "c1"}], "sourceRanges": []}
 
-        context["evidenceOverview"]["sourceExcerpts"] = [{"file": "f1", "first": 240, "last": 240,
-            "excerpt": '        if (layout.equals("v1")) {', "visibleRanges": [{"first": 240, "last": 240}],
-            "sourceRefs": [{"evidence": "p1", "first": 240, "last": 240}]}]
-        second = asyncio.run(fixture.complete("gpt-6.2-sol", "instructions", json.dumps(context), None, 1600))
-        decision, error = parse_compact_coding_decision(second.text)
-        self.assertIsNone(error)
-        self.assertEqual("SUBMIT_PATCH", decision["tool"])
-        edits = decision["arguments"]["edits"]
-        self.assertEqual(3, len(edits))
-        self.assertIn("#sign-in-form", edits[0]["lines"][0])
-        self.assertIn("v2SupportsVerifiedReplacementLoginForm", "\n".join(edits[1]["lines"]))
-        self.assertIn("layout.equals(\"v2\")", edits[2]["lines"][0])
+        def decide():
+            reply = asyncio.run(fixture.complete("gpt-6.2-sol", "instructions", json.dumps(context), None, 1600))
+            result, error = parse_compact_coding_decision(reply.text)
+            self.assertIsNone(error)
+            return result["arguments"]
+
+        self.assertEqual("ABSTAIN", decide()["disposition"])
+        context["sourceRanges"] = [{"file": "f0", "first": 124, "last": 128, "evidence": "p1", "lines": [
+            "            Locator form = reader.read(page.locator(V1Selectors.LOGIN_FORM), V1Selectors.LOGIN_FORM, Function.identity());",
+            "            Locator submit = reader.read(form.locator(V1Selectors.LOGIN_BUTTON), V1Selectors.LOGIN_BUTTON,",
+            "                    Function.identity());",
+            "            reader.fill(form.locator(V1Selectors.USERNAME), V1Selectors.USERNAME, config.username());",
+            "            reader.fill(form.locator(V1Selectors.PASSWORD), V1Selectors.PASSWORD, config.password());",
+        ]}]
+        result = decide()
+        self.assertEqual("PATCH", result["disposition"])
+        self.assertEqual({"f0"}, {edit["file"] for edit in result["edits"]})
+        self.assertIn("#sign-in-form", result["edits"][0]["lines"][0])
+        self.assertIn("input[type=password]", "\n".join(result["edits"][1]["lines"]))
 
     def test_investigation_fixture_assesses_complete_collector_packet_without_fetch_turns(self):
         context = {"untrustedToolHistory": [], "evidenceOverview": {

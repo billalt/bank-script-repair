@@ -110,9 +110,26 @@ class PatchReview {
         var original = requireCurrent(job, change.candidateHash());
         var sha = FailureEvent.digest(change.diff().getBytes(StandardCharsets.UTF_8));
         if (sha.equals(original.diffSha256())) throw RepairQueue.conflict();
+        String applicationDigest = null;
+        String composite = change.diff();
+        List<JavaRepairWorkspace.FileChange> compositeFiles = change.files();
+        if (original.validationProfileDigest() != null) {
+            var companion = original.files().stream().filter(file -> file.path().contains("/src/test/")).findFirst()
+                    .orElseThrow(RepairQueue::conflict);
+            String marker = "diff --git a/" + companion.path() + " b/" + companion.path() + "\n";
+            int offset = original.diff().indexOf(marker);
+            if (offset < 0 || change.files().stream().anyMatch(file -> file.path().contains("/src/test/")))
+                throw RepairQueue.conflict();
+            applicationDigest = sha;
+            composite += original.diff().substring(offset);
+            var files = new java.util.ArrayList<>(change.files());
+            files.add(companion);
+            compositeFiles = List.copyOf(files);
+        }
         var revised = new JavaRepairWorkspace.Candidate(original.version(), change.request(), original.investigation(),
                 original.incident(), original.epoch(), original.source(), change.summary(), original.evidence(),
-                change.files(), sha, change.diff(), original.codingPackageDigest());
+                compositeFiles, FailureEvent.digest(composite.getBytes(StandardCharsets.UTF_8)), composite,
+                original.codingPackageDigest(), applicationDigest, original.validationProfileDigest());
         var encoded = FailureEvent.JSON.writeValueAsString(revised);
         if (encoded.getBytes(StandardCharsets.UTF_8).length > 61000) throw RepairQueue.invalid();
         int inserted = jdbc.sql("""

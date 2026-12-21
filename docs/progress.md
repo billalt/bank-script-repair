@@ -1,5 +1,13 @@
 # Project progress
 
+### C11.8 · Application-only repair and reviewed validation · 2026-12-21
+
+- Version 3 coding packages carry complete pinned Java units and digest-bound application edit spans. The approved prompt uses one tool-free Responses call. V23 binds the package and canonical rendered request digests to the fenced model reservation.
+- The selector profile carries the reviewed test companion. The validator checks the exact composite and fresh module reports for the selector overlay and native V2 login. Human review and simulated publication consume the same composite. Native V2 downstream extraction remains outside the login contract.
+- The application-only reference control passed all nine C12 stages against pinned source `d0f0a8b` in isolated containers. Fresh reports covered the overlay and native V2 login with session reuse, credential rejection, malformed and ambiguous forms, CLI output, and redaction. The reference never entered the candidate database.
+- The existing accepted investigation was reconstructed read-only using the production Java package builder and Python renderer. The version 3 package was READY and used 14,835 of 15,232 input units with complete required source and one authorized application method.
+- Verification passed 91 focused Python tests, 12 validator tests, and all 25 managed offline demo stages. The PostgreSQL/Kafka coding cases passed across the suite and a targeted rerun of test-edit denial. The six investigation retry cases and the combined reservation-concurrency check passed. The demo used one deterministic coding decision, validated the composite, and exercised review, simulated publication, dashboard reporting, and RAG. No paid inference was used.
+
 ### C11.7 · Single-call Coding Agent · 2026-12-20
 
 - Coding consumes the verified task package and makes one structured Responses API call. The schema permits only `PATCH` or `ABSTAIN`. Investigation and deterministic evidence collection own evidence acquisition.

@@ -915,6 +915,17 @@ class InvestigationEvidence {
                 currentVerified && baselineVerified && VerifiedFormEvidence.sameControls(left, right));
     }
 
+    ReviewedValidation.Binding reviewedValidation(Pin pin) throws IOException {
+        if (repository == null) throw new IOException("Reviewed validation repository unavailable");
+        var binding = ReviewedValidation.read(repository);
+        var file = binding.contract().file();
+        var original = inventory(pin.source()).stream().filter(entry -> entry.path().equals(file.path())
+                && entry.digest().equals(file.originalSha256()) && entry.editable()).findFirst()
+                .orElseThrow(() -> new IOException("Reviewed test does not match pinned inventory"));
+        sourceText(original);
+        return binding;
+    }
+
     record BehavioralProfile(String description, String path, String digest) {}
     record BehavioralScope(BehavioralProfile validator, List<String> nativeDifferences) {}
 

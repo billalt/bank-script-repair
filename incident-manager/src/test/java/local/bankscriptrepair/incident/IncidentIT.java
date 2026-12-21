@@ -1195,7 +1195,7 @@ class IncidentIT {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"selector", "transport", "codingretry", "removed-tool", "truncated", "provider-retryable", "multi", "behavior", "abstain", "sdk", "foreign", "forged", "api-tool"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"selector", "transport", "codingretry", "removed-tool", "truncated", "provider-retryable", "multi", "behavior", "abstain", "sdk", "foreign", "forged", "api-tool", "outside-range", "test-edit"})
     @EnabledIfEnvironmentVariable(named = "COMPONENT11_PYTHON", matches = ".+")
     void javaRepairProducesOnlyFencedAndApplicableCandidates(String scenario,
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
@@ -1214,7 +1214,7 @@ class IncidentIT {
                 sources.put("src/main/java/Names.java",
                         "class Names {\n    static String confirm() { return \"#confirm-old\"; }\n}\n");
                 sources.put("src/test/java/BankCheck.java",
-                        "class BankCheck {\n    static String expected() { return \"#confirm-old\"; }\n}\n");
+                        "class BankCheck {\n    static String expected() { return \"#confirm-current\"; }\n}\n");
                 html = "<body><input id=\"account-current\"><button id=\"confirm-current\">OK</button></body>";
                 oracle = """
                         if (!Bank.input().equals("#account-current") || !Names.confirm().equals("#confirm-current")
@@ -1238,6 +1238,8 @@ class IncidentIT {
                         """;
             }
             case "abstain" -> html = "<body><div></div></body>";
+            case "test-edit" -> sources.put("src/test/java/BankCheck.java",
+                    "class BankCheck {\n    static String expected() { return \"#replacement-form\"; }\n}\n");
             case "foreign" -> sources.put("incident-manager/src/main/java/Foreign.java", "class Foreign {}\n");
         }
         if (scenario.equals("selector")) html = html.replace("</form>",
@@ -1253,7 +1255,8 @@ class IncidentIT {
                 snapshot.selectorPolicy = DomSanitizer.SELECTOR_POLICY_V1;
             }
             activate("bank", 0, "r1", A);
-            db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
+            db.sql("UPDATE script_activation SET activated_at=CAST(:observed AS timestamptz)-interval '1 minute'")
+                    .param("observed", snapshot.failure.observedAt().toString()).update();
             assertEquals(IncidentIntake.Result.ACCEPTED, accept(snapshot.failureEvent(snapshot.failureHtml)));
             UUID diagnosis = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
             await(() -> "COMPLETED".equals(diagnosisValue(diagnosis, "state")));
@@ -1327,8 +1330,12 @@ class IncidentIT {
             if (scenario.equals("transport") || scenario.equals("api-tool")) {
                 var claimed = investigationRequest(base, "java-repair/claim", INVESTIGATOR, null, null);
                 assertEquals(200, claimed.statusCode(), claimed.body());
-                var coding = FailureEvent.JSON.readValue(claimed.body(), InvestigationContract.RepairClaim.class).claim();
-                var reserved = investigationRequest(base, job + "/reserve", INVESTIGATOR, coding.lease(), null);
+                var repairClaim = FailureEvent.JSON.readValue(claimed.body(), InvestigationContract.RepairClaim.class);
+                var coding = repairClaim.claim();
+                var binding = new InvestigationQueue.RequestBinding(repairClaim.repair().taskPackage().packageDigest(),
+                        "b".repeat(64), 4000);
+                assertEquals(400, investigationRequest(base, job + "/reserve", INVESTIGATOR, coding.lease(), null).statusCode());
+                var reserved = investigationRequest(base, job + "/reserve", INVESTIGATOR, coding.lease(), binding);
                 assertEquals(200, reserved.statusCode(), reserved.body());
                 var ticket = FailureEvent.JSON.readValue(reserved.body(), InvestigationContract.Ticket.class).ticket();
                 var second = investigationRequest(base, job + "/reserve", INVESTIGATOR, coding.lease(), null);
@@ -1413,10 +1420,10 @@ class IncidentIT {
             assertEquals(401, investigationRequest(base, candidatePath, INVESTIGATOR, null, null).statusCode());
             var reply = investigationRequest(base, candidatePath, INVESTIGATION_OPERATOR, null, null);
             if (List.of("abstain", "sdk", "foreign", "forged", "removed-tool", "truncated",
-                    "provider-retryable", "api-tool", "transport").contains(scenario)) {
+                    "provider-retryable", "api-tool", "transport", "outside-range", "test-edit").contains(scenario)) {
                 assertEquals(scenario.equals("abstain") ? "ABSTAINED" : "BLOCKED", status.path("state").asText());
                 switch (scenario) {
-                    case "sdk", "foreign", "api-tool" -> {
+                    case "sdk", "foreign", "api-tool", "outside-range", "test-edit" -> {
                         assertEquals("REPAIR_AUTHORIZATION_DENIED", status.path("diagnostic").asText());
                         assertEquals(409, investigationRequest(base, "java-repair/retry/" + job, INVESTIGATION_OPERATOR,
                                 null, Map.of("requestId", UUID.randomUUID(), "providerReady", true)).statusCode());
@@ -1442,7 +1449,7 @@ class IncidentIT {
                         .param("job", job).query(String.class).single(), candidate.codingPackageDigest());
                 assertEquals("c".repeat(40), candidate.source().commit());
                 assertEquals(ReleaseEvidence.sha256(candidate.diff().getBytes(StandardCharsets.UTF_8)), candidate.diffSha256());
-                assertEquals(scenario.equals("multi") ? 3 : 1, candidate.files().size());
+                assertEquals(scenario.equals("multi") ? 2 : 1, candidate.files().size());
                 assertTrue(candidate.evidence().stream().anyMatch(id -> id.startsWith("c") || id.equals("r-e1")));
                 for (var entry : candidate.files()) {
                     String original = sources.get(entry.path());

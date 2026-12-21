@@ -37,6 +37,7 @@ class InvestigationQueue {
     record Status(String state, String reason, JsonNode result, List<Turn> turns, String diagnostic,
                   List<EvidenceRequirement> codingEvidenceRequirements) {}
     record Work(Pin pin, Turn turn) {}
+    record RequestBinding(String packageDigest, String requestDigest, int inputUnits) {}
     record Capacity(long reservedMicro, long requestsPerMinute, long unsettledRecent) {}
     static final class LimitExceeded extends ResponseStatusException {
         final String code;
@@ -330,15 +331,18 @@ class InvestigationQueue {
     }
 
     @Transactional
-    public Ticket reserve(UUID id, Lease lease) {
+    public Ticket reserve(UUID id, Lease lease, RequestBinding binding) {
         var job = owns(id, lease);
-        if (job.parent() != null) {
-            var task = storedPackage(id);
-            if (task == null || !"READY".equals(task.readinessStatus()) || !task.verifies(job.parent(), job.pin(),
-                    findings(job.parent()), collectedEvidence(job.parent(), job.pin()))) throw RepairQueue.conflict();
-        }
         var last = last(id);
-        if (job.parent() != null && last != null) throw new LimitExceeded("TURN_LIMIT");
+        if (job.parent() != null) {
+            if (last != null) throw new LimitExceeded("TURN_LIMIT");
+            var task = storedPackage(id);
+            if (task == null || task.schemaVersion() != 3 || !"READY".equals(task.readinessStatus())
+                    || !task.verifies(job.parent(), job.pin(), findings(job.parent()), collectedEvidence(job.parent(), job.pin())))
+                throw RepairQueue.conflict();
+            require(binding != null && task.packageDigest().equals(binding.packageDigest())
+                    && FailureEvent.hash(binding.requestDigest()) && binding.inputUnits() > 0 && binding.inputUnits() <= 15232);
+        } else require(binding == null);
         var turns = history(id);
         if (pending(turns) != null || (last != null && last.uncertainLive())) throw RepairQueue.conflict();
         int step = last == null ? 1 : last.step() + 1;
@@ -359,10 +363,12 @@ class InvestigationQueue {
         if (capacity.requestsPerMinute() >= rpm) throw new LimitExceeded("RATE_LIMIT");
         if (capacity.unsettledRecent() >= 4) throw new LimitExceeded("CONCURRENCY_LIMIT");
         UUID ticket = jdbc.sql("""
-                INSERT INTO investigation_turn (job_id,fence,step,cost_micro)
-                VALUES (:id,:fence,:step,:cost) RETURNING ticket
+                INSERT INTO investigation_turn (job_id,fence,step,cost_micro,coding_package_digest,coding_request_digest,coding_input_units)
+                VALUES (:id,:fence,:step,:cost,:packageDigest,:requestDigest,:units) RETURNING ticket
                 """).param("id", id).param("fence", lease.fence()).param("step", step).param("cost", cost)
-                .query(UUID.class).single();
+                .param("packageDigest", binding == null ? null : binding.packageDigest())
+                .param("requestDigest", binding == null ? null : binding.requestDigest())
+                .param("units", binding == null ? null : binding.inputUnits()).query(UUID.class).single();
         extend(id);
         return new Ticket(ticket, step, INPUT_CAP, OUTPUT_CAP);
     }
@@ -554,7 +560,12 @@ class InvestigationQueue {
      */
     private List<Turn> parentEvidence(Job job) {
         var turns = new java.util.ArrayList<>(parentHistory(job));
-        var packet = collectedEvidence(job.parent(), job.pin());
+        turns.addAll(projectCollectorEvidence(job.parent(), collectedEvidence(job.parent(), job.pin())));
+        return List.copyOf(turns);
+    }
+
+    static List<Turn> projectCollectorEvidence(UUID parent, InvestigationEvidence.Packet packet) {
+        var turns = new java.util.ArrayList<Turn>();
         for (var item : packet.items()) {
             if (!"OK".equals(item.status())) continue;
             Tool tool;
@@ -590,7 +601,7 @@ class InvestigationQueue {
             } else continue;
             var action = new Action(tool, FailureEvent.JSON.valueToTree(arguments));
             var receipt = new Receipt(item.id(), "OK", data, ranges);
-            turns.add(new Turn(UUID.nameUUIDFromBytes((job.parent() + ":" + item.id()).getBytes(StandardCharsets.UTF_8)),
+            turns.add(new Turn(UUID.nameUUIDFromBytes((parent + ":" + item.id()).getBytes(StandardCharsets.UTF_8)),
                     0, action, receipt));
         }
         return List.copyOf(turns);

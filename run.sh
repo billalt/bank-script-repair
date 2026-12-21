@@ -29,6 +29,13 @@ case "${1:-help}" in
       *) echo "Usage: ./run.sh reporting test" >&2; exit 2 ;;
     esac
     ;;
+  validation)
+    case "${2:-}" in
+      reference) shift 2; PYTHONPATH=infrastructure/validation exec uv run --project ai-platform --locked --no-dev python -B infrastructure/validation/tests/reference.py "$@" ;;
+      test) PYTHONPATH=infrastructure/validation exec uv run --project ai-platform --locked --no-dev python -B -m unittest discover -s infrastructure/validation/tests ;;
+      *) echo "Usage: ./run.sh validation reference <pinned-manifest> <java-image>|test" >&2; exit 2 ;;
+    esac
+    ;;
   knowledge)
     case "${2:-}" in
       prepare|index) exec uv run --project ai-platform --locked --no-dev --extra local-knowledge python -B -m repair_worker.knowledge "$2" ;;
@@ -69,7 +76,7 @@ case "${1:-help}" in
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|knowledge prepare|smoke|index|test|investigation test|transport-test|help"
+    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

@@ -30,11 +30,20 @@ final class JavaRepairWorkspace {
     record FileChange(String path, String originalSha256, String candidateSha256) {}
     record Candidate(int version, UUID job, UUID investigation, UUID incident, long epoch, ReleaseEvidence.Source source,
                      String summary, List<String> evidence, List<FileChange> files, String diffSha256, String diff,
-                     String codingPackageDigest) {}
+                     String codingPackageDigest, String applicationDiffSha256, String validationProfileDigest) {
+        Candidate(int version, UUID job, UUID investigation, UUID incident, long epoch, ReleaseEvidence.Source source,
+                  String summary, List<String> evidence, List<FileChange> files, String diffSha256, String diff,
+                  String codingPackageDigest) {
+            this(version, job, investigation, incident, epoch, source, summary, evidence, files, diffSha256, diff,
+                    codingPackageDigest, null, null);
+        }
+    }
     static Candidate decodeCandidate(String json) {
         var tree = FailureEvent.JSON.readTree(json);
-        if (tree instanceof tools.jackson.databind.node.ObjectNode object && !object.has("codingPackageDigest"))
-            object.putNull("codingPackageDigest");
+        if (tree instanceof tools.jackson.databind.node.ObjectNode object) {
+            for (String field : List.of("codingPackageDigest", "applicationDiffSha256", "validationProfileDigest"))
+                if (!object.has(field)) object.putNull(field);
+        }
         return FailureEvent.JSON.treeToValue(tree, Candidate.class);
     }
 
@@ -101,9 +110,16 @@ final class JavaRepairWorkspace {
             if (submission.edits() != null) for (var edit : submission.edits()) {
                 if (task.sourceFiles().stream().noneMatch(file -> file.id().equals(edit.file()) && file.editable()))
                     throw new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED);
+                if (task.schemaVersion() >= 3 && task.editScope().stream().noneMatch(range ->
+                        range.file().equals(edit.file()) && range.first() <= edit.first() && range.last() >= edit.last()
+                        && task.sourceFiles().stream().anyMatch(file -> file.id().equals(range.file())
+                            && file.digest().equals(range.digest()) && file.path().contains("src/main/java/"))))
+                    throw new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED);
                 validateEdit(edit, parent, history, pin, evidence);
                 add(staged, edit);
             }
+            if (task.schemaVersion() >= 3 && !edits(history).isEmpty())
+                throw new DecisionRejected(Diagnostic.REPAIR_AUTHORIZATION_DENIED);
             List<Change> files = new ArrayList<>();
             var references = new java.util.LinkedHashSet<>(submission.evidence());
             boolean mainChanged = false;
@@ -121,13 +137,23 @@ final class JavaRepairWorkspace {
                 files.add(file);
                 mainChanged |= entry.path().contains("src/main/java/");
             }
-            String diff = String.join("", files.stream().map(Change::diff).toList());
+            String applicationDiff = String.join("", files.stream().map(Change::diff).toList());
+            String diff = applicationDiff;
+            var changes = new ArrayList<>(files.stream().map(file -> new FileChange(file.path(), digest(file.original()),
+                    digest(file.proposed()))).toList());
+            if (task.validationProfileDigest() != null) {
+                var binding = evidence.reviewedValidation(pin);
+                if (!binding.digest().equals(task.validationProfileDigest()))
+                    throw new DecisionRejected(Diagnostic.REPAIR_SUBMISSION_INVALID);
+                changes.add(binding.contract().file());
+                diff += binding.contract().diff();
+            }
             if (!mainChanged || bytes(diff).length > MAX_PATCH_BYTES)
                 throw new DecisionRejected(Diagnostic.REPAIR_SUBMISSION_INVALID);
             var candidate = new Candidate(VERSION, job, investigation, pin.incident(), pin.epoch(), pin.source(),
-                    submission.summary(), List.copyOf(references),
-                    files.stream().map(file -> new FileChange(file.path(), digest(file.original()),
-                            digest(file.proposed()))).toList(), digest(diff), diff, task.packageDigest());
+                    submission.summary(), List.copyOf(references), List.copyOf(changes), digest(diff), diff,
+                    task.packageDigest(), task.schemaVersion() >= 3 ? digest(applicationDiff) : null,
+                    task.validationProfileDigest());
             if (FailureEvent.JSON.writeValueAsBytes(candidate).length > 61000)
                 throw new DecisionRejected(Diagnostic.REPAIR_SUBMISSION_INVALID);
             return candidate;

@@ -47,7 +47,9 @@ class PatchValidation {
     @Transactional
     public Status submit(UUID job, Profile profile) {
         if (profile == null) throw RepairQueue.invalid();
-        repairs.candidate(job);
+        var candidate = repairs.candidate(job);
+        if (candidate.validationProfileDigest() != null && profile != Profile.SELECTOR)
+            throw RepairQueue.conflict();
         jdbc.sql("""
                 INSERT INTO patch_validation(job_id,profile,candidate_hash)
                 SELECT job_id,:profile,encode(sha256(convert_to(candidate::text,'UTF8')),'hex')

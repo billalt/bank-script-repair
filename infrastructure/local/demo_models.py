@@ -520,7 +520,7 @@ class InvestigationFixture:
 
 
 class CompactRepairFixture:
-    """Deterministic offline demo provider for the production C11.6 coding contract."""
+    """Offline control for the application-only selector repair."""
 
     @staticmethod
     def _reply(value):
@@ -531,119 +531,45 @@ class CompactRepairFixture:
             return unsupported("CODING_PROVIDER_CONTRACT_MISMATCH")
         try:
             context = json.loads(data)
-            overview = context["evidenceOverview"]
-            packet = overview["collectedEvidence"]
-            files = source_files(overview)
-            file_by_id = {item.get("id"): item for item in files if isinstance(item, dict)}
-            packet_items = packet if isinstance(packet, list) else packet.get("items", [])
-            evidence_items = [item for item in packet_items
-                              if isinstance(item, dict) and item.get("status") == "OK"]
-            current_forms = context.get("codingTask", {}).get("verifiedFormMetadata", {}).get("currentForms", [])
-            candidates = {form["trustedId"] for form in current_forms}
-            if not candidates:
-                snapshot = next(item for item in evidence_items if item.get("kind") == "SNAPSHOT")
-                candidates = {item["token"] for item in snapshot.get("selectorTokens", [])
-                              if item.get("provenance") == "TRUSTED_LITERAL" and item.get("tag") == "form"
-                              and item.get("attribute") == "id"}
-            if len(candidates) != 1:
-                return self._reply({"decision": "ABSTAIN", "evidence": [],
-                    "question": "The verified evidence does not identify exactly one replacement form."})
-            token, = candidates
-
-            def prepared_span(path, marker, context_before=0, context_after=0):
-                for excerpt in overview.get("sourceExcerpts", []):
-                    file_id = excerpt["file"]
-                    if not file_by_id.get(file_id, {}).get("path", "").endswith(path):
-                        continue
-                    visible = visible_source_lines(excerpt)
-                    for number, line in visible.items():
-                        if marker not in line:
-                            continue
-                        first, last = number - context_before, number + context_after
-                        ref = next((r for r in excerpt.get("sourceRefs", [])
-                                    if r["first"] <= first <= last <= r["last"]), None)
-                        if ref and all(n in visible for n in range(first, last + 1)):
-                            return {"file": file_id, "first": first, "last": last, "evidence": ref["evidence"],
-                                    "lines": [visible[n] for n in range(first, last + 1)]}
-                return None
-
-            login = prepared_span("MockBankV1Login.java", "page.locator(V1Selectors.LOGIN_FORM)")
-            if login is None:
-                login = next(item for item in evidence_items if item.get("kind") == "SOURCE"
-                             and item.get("role") == "FAILURE_REFERENCE"
-                             and "MockBankV1Login.java" in file_by_id.get(item.get("file"), {}).get("path", "")
-                             and any("V1Selectors.LOGIN_FORM" in line for line in item.get("lines", [])))
-            login_line_index = next(index for index, line in enumerate(login["lines"])
-                                    if "V1Selectors.LOGIN_FORM" in line)
-            login_line = login["lines"][login_line_index]
-            if not any(marker in login_line for marker in
-                       ('getAttribute("method")', 'matchesTarget(', 'page.locator(V1Selectors.LOGIN_FORM)')):
-                return unsupported("PINNED_LOGIN_CALLSITE_UNAVAILABLE")
-            login_path = file_by_id.get(login.get("file"), {}).get("path", "")
-            if not login_path.endswith("MockBankV1Login.java"):
-                return unsupported("PINNED_LOGIN_SOURCE_UNAVAILABLE")
-            test_file = next(item for item in files if item.get("path", "").endswith(
-                "MockBankV1LoginIT.java"))
-            # The collector includes the direct V2 expectation. A second
-            # expectation in the same pinned test class governs the standalone
-            # entry point and must be reviewed before changing the shared login.
-            visible_lines = {}
-            supplemental_evidence = None
-            for excerpt in overview.get("sourceExcerpts", []):
-                if excerpt.get("file") != test_file["id"]:
-                    continue
-                visible_lines.update(visible_source_lines(excerpt))
-                reference = next((item for item in excerpt.get("sourceRefs", [])
-                                  if item["first"] <= 240 <= item["last"]), None)
-                if reference is not None:
-                    supplemental_evidence = reference["evidence"]
-            if 240 not in visible_lines or not supplemental_evidence:
-                return self._reply({"decision": "ABSTAIN", "evidence": [],
-                    "question": "The pinned standalone login integration expectation is missing."})
-            direct_test = prepared_span("MockBankV1LoginIT.java", "void v2ReportsMissingV1LoginForm", 1, 7)
-            if direct_test is None:
-                direct_test = next(item for item in evidence_items if item.get("kind") == "SOURCE"
-                               and item.get("role") == "RELATED_TEST"
-                               and item.get("file") == test_file["id"]
-                               and any("v2ReportsMissingV1LoginForm" in line for line in item.get("lines", [])))
-            direct_span = {"file": direct_test["file"], "first": direct_test["first"],
-                           "last": direct_test["last"], "evidence": direct_test["evidence"]}
-            direct_lines = direct_test["lines"]
-            direct_edit = {**direct_span,
-                           "lines": [
-                               "    @Test",
-                               "    void v2SupportsVerifiedReplacementLoginForm() throws Exception {",
-                               '        setLayout("v2");',
-                               "",
-                               "        try (AuthenticatedSession session = login.login(config(DEMO_PASSWORD))) {",
-                               '            assertEquals(baseUri.resolve("/accounts"), URI.create(session.page().url()));',
-                               "        }",
-                               "    }",
-                           ]}
-            if not any("assertFailure(" in line and "#loginForm" in line for line in direct_lines):
-                return unsupported("PINNED_V2_EXPECTATION_UNAVAILABLE")
-            supplemental_line = visible_lines[240]
-            if 'if (layout.equals("v1"))' not in supplemental_line:
-                return unsupported("PINNED_RELATED_LAYOUT_EXPECTATION_UNAVAILABLE")
-            evidence = list(dict.fromkeys([item.get("evidence") for item in evidence_items
-                                           if item.get("kind") in {"RUNTIME", "SNAPSHOT"}
-                                           and isinstance(item.get("evidence"), str)]))
-            edits = [
-                {"file": login["file"], "first": login["first"] + login_line_index,
-                 "last": login["first"] + login_line_index, "evidence": login["evidence"],
-                 "lines": [login_line.replace("page.locator(V1Selectors.LOGIN_FORM)",
-                                               f'page.locator(V1Selectors.LOGIN_FORM + ", #{token}")')]},
-                direct_edit,
-                {"file": test_file["id"], "first": 240, "last": 240,
-                 "evidence": supplemental_evidence,
-                 "lines": [supplemental_line.replace('if (layout.equals("v1"))',
-                                                      'if (layout.equals("v1") || layout.equals("v2"))')]},
+            task = context["codingTask"]
+            current, = task["forms"]["currentForms"]
+            baseline, = task["forms"]["baselineForms"]
+            replacement, legacy = current["trustedId"], baseline["trustedId"]
+            runtime = next(item["evidence"] for item in context["evidence"] if item["kind"] == "RUNTIME")
+            span = next(item for item in context["sourceRanges"]
+                        if any("page.locator(V1Selectors.LOGIN_FORM)" in line for line in item["lines"]))
+            index = next(index for index, line in enumerate(span["lines"])
+                         if "page.locator(V1Selectors.LOGIN_FORM)" in line)
+            selector = f"form#{legacy}, form#{replacement}"
+            edits = [{"file": span["file"], "first": span["first"] + index, "last": span["first"] + index,
+                      "evidence": span["evidence"], "lines": [" " * span.get("indent", 0) + span["lines"][index].replace(
+                          "page.locator(V1Selectors.LOGIN_FORM)", f'page.locator("{selector}")')]}]
+            controls = next(item for item in context["sourceRanges"] if item["file"] == span["file"]
+                            and any("Locator submit = reader.read(form.locator(V1Selectors.LOGIN_BUTTON)" in line
+                                    for line in item["lines"]))
+            index = next(index for index, line in enumerate(controls["lines"])
+                         if "Locator submit = reader.read(form.locator(V1Selectors.LOGIN_BUTTON)" in line)
+            first = controls["first"] + index
+            old = [" " * controls.get("indent", 0) + line for line in controls["lines"][index:index + 4]]
+            if len(old) != 4 or "V1Selectors.PASSWORD" not in old[-1]:
+                raise ValueError("Incomplete fixture control block")
+            # The proof fixture is authored independently of the tests it runs.
+            replacements = {"LOGIN_BUTTON": "submitSelector", "USERNAME": "usernameSelector", "PASSWORD": "passwordSelector"}
+            new = [
+                f'            boolean replacement = "{replacement}".equals(form.getAttribute("id"));',
+                '            String submitSelector = replacement ? "button[type=submit]" : V1Selectors.LOGIN_BUTTON;',
+                '            String usernameSelector = replacement ? "input[type=text]" : V1Selectors.USERNAME;',
+                '            String passwordSelector = replacement ? "input[type=password]" : V1Selectors.PASSWORD;',
             ]
-            evidence.extend(edit["evidence"] for edit in edits)
-            if any(not isinstance(identifier, str) for identifier in evidence):
-                return unsupported("CODING_EVIDENCE_REFERENCE_MISSING")
-            return self._reply({"decision": "PATCH",
-                                "summary": "Use the verified form literal and update the affected V2 integration expectations.",
-                                "evidence": list(dict.fromkeys(evidence)), "edits": edits})
+            for line in old:
+                for constant, variable in replacements.items():
+                    line = line.replace(f"form.locator(V1Selectors.{constant})", f"form.locator({variable})")
+                new.append(line)
+            edits.append({"file": controls["file"], "first": first, "last": first + 3,
+                          "evidence": controls["evidence"], "lines": new})
+            return self._reply({"decision": "PATCH", "summary": "Support the verified form and scoped login controls.",
+                                "evidence": list(dict.fromkeys([runtime, span["evidence"], controls["evidence"]])),
+                                "edits": edits})
         except (KeyError, StopIteration, TypeError, ValueError, IndexError):
-            return unsupported("CODING_EVIDENCE_PACKET_INCOMPLETE")
+            return self._reply({"decision": "ABSTAIN", "evidence": [],
+                                "question": "The complete login form and control selection source is missing."})

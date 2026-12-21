@@ -62,6 +62,23 @@ class CodingPolicyTest(unittest.TestCase):
         self.assertEqual(["p1", "p2"], [ref["evidence"] for ref in view["sourceExcerpts"][0]["sourceRefs"]])
         self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
 
+    def test_application_renderer_keeps_complete_source_or_refuses_to_dispatch(self):
+        repair = repair_input()
+        task = repair["taskPackage"]
+        task.update(schemaVersion=3, sourceFiles=[SOURCE], packageDigest="b" * 64, sourceRevision="c" * 40,
+                    editScope=[{"file": "f0", "first": 4, "last": 7, "digest": SOURCE["digest"]}])
+        rendered, report = build_prompt(repair, historical=[{"id": "prior", "repair": "x" * 6000}])
+        context = json.loads(rendered)
+        self.assertEqual(task["editScope"], context["codingTask"]["editScope"])
+        for span, turn in zip(context["sourceRanges"], task["additionalEvidence"], strict=True):
+            self.assertEqual(turn["receipt"]["data"]["lines"], [" " * span["indent"] + text for text in span["lines"]])
+        self.assertLessEqual(report.measured, INPUT_CAP - CONTEXT_HEADROOM)
+        for turn in task["additionalEvidence"]:
+            turn["receipt"]["data"]["lines"] = ["required-" + "A" * 3000] * 3
+        blocked, overflow = build_prompt(repair)
+        self.assertIsNone(blocked)
+        self.assertGreater(overflow.measured, INPUT_CAP - CONTEXT_HEADROOM)
+
     def test_only_patch_and_abstain_can_be_final_decisions(self):
         schema = strict_json_schema(CodingDecision)
         self.assertEqual({"PatchDecision", "AbstainDecision", "Edit"}, set(schema["$defs"]))

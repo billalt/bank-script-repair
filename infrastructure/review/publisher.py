@@ -19,7 +19,7 @@ import uuid
 from review import ApiError, Client
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "validation"))
-from worker import DIGEST, ROOT, Invalid, apply_patch, digest, pinned_workspace
+from worker import DIGEST, ROOT, Invalid, apply_patch, checked_profile, digest, pinned_workspace
 
 
 class PublishError(Exception):
@@ -186,6 +186,7 @@ def publish(claim, repo, manifests, repository, remote, pulls, verify, network_e
         with tempfile.TemporaryDirectory(prefix="c13-") as directory:
             root = Path(directory)
             verified = pinned_workspace(repo, manifests, repository, candidate, root / "base")
+            checked_profile(candidate)
             apply_patch(root / "base", root / "patched", verified, candidate)
             if one_ref(root, remote, "refs/heads/main", network_env) != revision:
                 raise PublishError("SOURCE_CONFLICT")

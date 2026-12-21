@@ -17,3 +17,12 @@ Set the worker credential in the invoking environment. The default checkout is t
 The independent oracle reads the trusted Mock Bank fixture data outside the candidate workspace and compares complete records and exact amounts. The expanded preservation profile checks account and transaction variation. The profiles also check wrong credentials and the existing failure on the intermediate transaction page. Candidate test changes cannot change the fixture server or oracle. The worker logs only bounded status codes and the completed stages. Temporary files and containers are removed at the end of each attempt. The containers also have a lifetime limit. An expired lease can be claimed once more, and stale reports cannot replace a newer result.
 
 Run the focused local worker tests with `python3.12 -B -m unittest discover -s infrastructure/validation/tests`. The fixtures in that directory build offline C11.3-shaped patches from the pinned V1 source. This worker uses no LLM.
+
+
+### Reviewed selector validation
+
+The selector profile binds the reviewed companion to the original integration-test file digest. Current application-only candidates carry the profile digest and a composite diff. The worker verifies the companion, the canonical application diff digest, and the trusted fixture bytes. The same composite is shown to the reviewer and passed to the simulated publisher.
+
+The original workspace is used for failure reproduction. The changed workspace runs the selector-only overlay and a separate native V2 login fixture. Verification requires fresh module-specific reports with all named cases executed and no skips. Native V2 downstream extraction is outside the login repair scope. The original host oracle still verifies exact records, expanded preservation, invalid credentials, and the downstream failure.
+
+Run `./run.sh validation reference <pinned-manifest> <java-image>` with the attested manifest and prepared Java image to run the reference control in isolation. Run `./run.sh validation test` for report and profile regressions. Neither command invokes a model.

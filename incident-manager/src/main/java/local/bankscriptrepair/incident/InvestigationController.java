@@ -138,7 +138,9 @@ class InvestigationController {
 
     @PostMapping("/{id}/reserve")
     ResponseEntity<Ticket> reserve(@PathVariable("id") UUID id, HttpServletRequest request) {
-        return noStore(queue.reserve(id, lease(request)));
+        var lease = lease(request);
+        return noStore(queue.reserve(id, lease, request.getContentLengthLong() == 0 ? null
+                : body(request, InvestigationQueue.RequestBinding.class, 512)));
     }
 
     @PostMapping("/knowledge/pending")

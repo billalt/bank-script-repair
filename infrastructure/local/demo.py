@@ -225,6 +225,10 @@ class Meter:
         self.report.update(modelCalls=0, paidCalls=0, usageUsd="0" if not live else None,
                            usageFullyReported=True, usageIsEstimate=live)
 
+    @property
+    def reasoning_effort(self):
+        return getattr(self.provider, "reasoning_effort", None)
+
     async def complete(self, model, instructions, data, schema, output_cap):
         self.report["modelCalls"] += 1
         try:
@@ -376,7 +380,7 @@ def current_evidence_ids(context):
             for item in value:
                 visit(item)
 
-    for key in ("evidenceOverview", "untrustedToolHistory", "untrustedEvidence"):
+    for key in ("evidenceOverview", "untrustedToolHistory", "untrustedEvidence", "evidence", "sourceRanges"):
         visit(context.get(key))
     return identifiers
 
@@ -548,15 +552,13 @@ def workflow(stack, report, live, cleanup):
         package = stack.db("SELECT package_id,package_digest,manifest->>'readinessStatus',"
                            "jsonb_array_length(manifest->'additionalEvidence'),"
                            "manifest->'behavioralScope' IS NOT NULL AND manifest->'behavioralScope' <> 'null'::jsonb,"
-                           "(SELECT count(DISTINCT read->'receipt'->'data'->>'role') "
-                           " FROM jsonb_array_elements(manifest->'additionalEvidence') read "
-                           " WHERE read->'receipt'->'data' ? 'coreLines') FROM coding_task_package "
+                           "jsonb_array_length(manifest->'editScope') FROM coding_task_package "
                            f"WHERE coding_job='{uuid.UUID(candidate)}'")
         package_id, package_digest, readiness, reads, scoped, core_roles = package.split("|")
         require(readiness == "READY" and int(reads) > 0, "Coding did not use a ready enriched task package")
-        require(scoped == "t" and int(core_roles) == 3,
-                "Coding did not pin form flow, helper declarations, tests, and the selector-only behavioral scope")
-        info.update(package=package_id, packageDigest=package_digest, preparedSourceReads=int(reads), coreRoles=int(core_roles))
+        require(scoped == "t" and int(core_roles) == 1,
+                "Coding did not pin a single application method and the selector-only behavioral scope")
+        info.update(package=package_id, packageDigest=package_digest, preparedSourceReads=int(reads), editableMethods=int(core_roles))
         if not live:
             require(info["modelCalls"] == 1 and info["diagnostics"] == [] and info["tools"] == ["SUBMIT_PATCH:OK"],
                     "The prepared coding task did not produce an immediate patch")

@@ -1,5 +1,6 @@
 import copy
 import difflib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -74,6 +75,30 @@ class WorkerTest(unittest.TestCase):
                 tx[0]["amount"] += 1
             with self.assertRaisesRegex(Invalid, category):
                 check_records((0, candidate_value), expected)
+
+    def test_mandatory_report_counts_only_executed_methods_in_expected_class(self):
+        from worker import report_cases
+
+        valid = '<testsuite name="b.Unit"><testcase classname="b.Unit" name="exercise(String)[1]"/></testsuite>'
+        self.assertEqual({"exercise": 1}, report_cases(valid, "Unit"))
+        for bad in (valid.replace("/>", "><skipped/></testcase>"),
+                    valid.replace('classname="b.Unit"', 'classname="b.Other"'),
+                    '<testsuite name="b.Unit"/>'):
+            with self.subTest(report=bad), self.assertRaisesRegex(Invalid, "TESTS_FAILED"):
+                report_cases(bad, "Unit")
+
+    def test_reviewed_profile_rejects_altered_companion_or_application_binding(self):
+        from worker import checked_profile, SELECTOR_PROFILE, digest
+        profile = json.loads(SELECTOR_PROFILE.read_bytes())
+        application = "application-only-diff"
+        candidate = {"files": [profile["file"]], "diff": application + profile["diff"],
+                     "applicationDiffSha256": digest(application.encode()),
+                     "validationProfileDigest": digest(SELECTOR_PROFILE.read_bytes())}
+        self.assertEqual(profile, checked_profile(candidate, "SELECTOR"))
+        for tampered in (dict(candidate, diff=application), dict(candidate, applicationDiffSha256="a" * 64),
+                         dict(candidate, files=[]), dict(candidate, validationProfileDigest="b" * 64)):
+            with self.assertRaisesRegex(Invalid, "PATCH_REJECTED"):
+                checked_profile(tampered, "SELECTOR")
 
     def test_selector_oracle_matches_the_real_mock_bank_v2_login_form(self):
         from fixtures import LOGIN_EDIT

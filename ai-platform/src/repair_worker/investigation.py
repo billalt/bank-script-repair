@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import hashlib
 import json
 import os
 import re
@@ -15,7 +16,7 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .provider import APPROVED_MODELS, OpenAIProvider, Reply, SchemaContractError, input_cap, strict_json_schema
+from .provider import APPROVED_MODELS, OpenAIProvider, Reply, SchemaContractError, input_cap, responses_payload, strict_json_schema
 from .context_budget import ContextItem, action_arguments, allocate_context, historical_items
 from .worker import ApiFailure, payload, strict_object
 from .knowledge import HISTORICAL_GUIDANCE, History, LocalEmbedding, ingest, pack_history
@@ -1115,7 +1116,16 @@ def build_graph(api, provider, *, repair=False, history=None):
         system = instructions + " " + HISTORICAL_GUIDANCE if '"untrustedHistoricalRepairs":' in context else instructions
         started = monotonic()
         try:
-            ticket = await api.call("reserve", state["claim"])
+            if repair and state["claim"]["repair"].get("taskPackage", {}).get("schemaVersion") == 3:
+                request = responses_payload(state["claim"]["model"], system, context, decision_schema,
+                                            OUTPUT_CAP, getattr(provider, "reasoning_effort", None))
+                encoded = json.dumps(request, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+                binding = {"packageDigest": state["claim"]["repair"]["taskPackage"]["packageDigest"],
+                           "requestDigest": hashlib.sha256(encoded.encode("ascii")).hexdigest(),
+                           "inputUnits": input_cap(system, context, decision_schema)}
+                ticket = await api.call("reserve", state["claim"], binding)
+            else:
+                ticket = await api.call("reserve", state["claim"])
         except ApiFailure as error:
             if error.status == 429:
                 reason = error.code
@@ -1229,7 +1239,7 @@ async def investigate_once(api, provider, *, repair=False, embedding=None):
         validate_claim(claim, repair)
         if repair and isinstance(api, InvestigationApi):
             package = claim["repair"]["taskPackage"]
-            if (package["schemaVersion"] not in (1, 2) or package["readinessStatus"] != "READY"
+            if (package["schemaVersion"] not in (1, 2, 3) or package["readinessStatus"] != "READY"
                     or package["investigationId"] != claim["repair"]["investigation"]
                     or not re.fullmatch("[0-9a-f]{64}", package["packageDigest"])):
                 raise ValueError("Invalid coding package")
