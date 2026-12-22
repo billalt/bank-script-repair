@@ -1034,4 +1034,6 @@ propagation and Kafka header propagation. Existing durable entity UUIDs anchor
 links across queue boundaries. The collector routes local spans to Jaeger and
 generates bounded metrics for Prometheus. Read-only database aggregates supply
 the authoritative token, eligibility-adjacent workflow, and reservation measures.
-The stack adds no repair database migration. [Local observability](observability.md)
+The managed lifecycle continues application startup when the optional stack
+is unavailable. Running applications queue and drop telemetry independently of
+repair work. C19 adds no repair database migration. [Local observability](observability.md)

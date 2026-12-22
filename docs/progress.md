@@ -6,6 +6,8 @@
 - Added bounded Java and Python telemetry, W3C HTTP and Kafka propagation, and correlation links across durable queue stages. Workflow JSON logs use a strict field allowlist and rotate independently of legacy diagnostics. Prometheus exposes bounded span metrics and read-only aggregates from existing workflow and accounting state.
 - Preserved the pinned bank artifact and validation profiles. Validation telemetry runs around the trusted checker, which retains its original digest. The offline demo verifies real trace export, span links, dashboard provisioning, redaction, budget reporting and recovery after a local collector interruption.
 - Verification passed all 25 offline demo stages, 89 AI-platform tests, 12 validator tests, 21 dashboard tests, nine gateway tests, and the dashboard build. The demonstration used zero paid calls. Managed lifecycle, PostgreSQL reporting, Kafka transport recovery, and pgvector knowledge integration also passed.
+- Verified implementation commit `07d3657f3b3b0ffcccb10c0712b178fb547af827` on remote `main` and the deployed C19 profile in `ngwi-live-c17`. All six provisioned dashboards and seven Prometheus scrape targets were available. The local collector and Jaeger returned the recorded verification trace. The focused telemetry test passed. [Managed resource sample](observability.md#traces-and-logs)
+- Read-only PostgreSQL verification confirmed that `REP000000003` passed all nine checks in `VAL000000003`, received a human approval bound to that validation, and was simulated-published as PR #3. The approved run has an eligible 384-dimensional MiniLM index entry for `GET_ACCOUNTS`. Verification started no live repair or model calls.
 
 ### C18 · Operational identifiers · 2026-12-22
 

@@ -389,4 +389,5 @@ ID types and dashboard navigation as part of its existing stages.
 
 Use `./run.sh up --observability` to start the optional Collector, Prometheus,
 Grafana, and Jaeger services. `./run.sh demo --observability` verifies the
-telemetry with the offline fixture workflow. [Local observability](docs/observability.md)
+telemetry with the offline fixture workflow. The local guide lists endpoints,
+lifecycle commands, and measured container usage. [Local observability](docs/observability.md)

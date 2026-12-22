@@ -23,6 +23,15 @@ Workflow events write allowlisted JSON to `$DEV_STATE_DIR/telemetry/*.jsonl`. Th
 
 The application exporters use bounded in-memory queues and short timeouts. They drop telemetry when the receiver is unavailable or the queue is full. Each JSON log file rotates near 2 MiB with one Java or two Python backups. Jaeger retains up to 3,000 traces in memory and loses those traces on restart. Prometheus retention is three days or 256 MB of TSDB blocks, with additional space for the WAL. The Compose memory limits are 192 MiB for the collector, 256 MiB for Jaeger, 384 MiB for Prometheus, and 256 MiB for Grafana.
 
+On 2026-12-22, a `docker stats --no-stream` sample of the running `ngwi-live-c17` monitoring containers during read-only verification recorded the following usage. This is a point-in-time measurement with normal scrapes, without a repair workload or a measurement of application-process overhead.
+
+| Container | CPU | Memory |
+| --- | ---: | ---: |
+| OpenTelemetry Collector | 0.05% | 37.79 MiB |
+| Jaeger | 0.00% | 13.55 MiB |
+| Prometheus | 1.33% | 44.49 MiB |
+| Grafana | 0.27% | 100.10 MiB |
+
 ## Metrics and verification
 
 - Workflow metrics cover executions, Kafka delivery, incidents, jobs, validation, human review, publication, and retries.
