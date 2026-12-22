@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import local.bankscriptrepair.ngwi.supervision.ExecutionIdentityClient;
 import local.bankscriptrepair.ngwi.execution.ExecutionJson;
 import local.bankscriptrepair.ngwi.execution.RunRequest;
 import local.bankscriptrepair.ngwi.execution.RunStatus;
@@ -28,12 +29,15 @@ final class SimulatorApi {
     private final ObjectProvider<BankScriptRegistry> registries;
     private final ObjectProvider<RunSupervisor> supervisors;
     private final ApiConfiguration.Settings settings;
+    private final ExecutionIdentityClient identities;
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(SimulatorApi.class);
 
     SimulatorApi(ObjectProvider<BankScriptRegistry> registries, ObjectProvider<RunSupervisor> supervisors,
-                 ApiConfiguration.Settings settings) {
+                 ApiConfiguration.Settings settings, ExecutionIdentityClient identities) {
         this.registries = registries;
         this.supervisors = supervisors;
         this.settings = settings;
+        this.identities = identities;
     }
 
     @GetMapping("/scripts")
@@ -77,6 +81,13 @@ final class SimulatorApi {
                 return error(HttpStatus.SERVICE_UNAVAILABLE, "CAPACITY_UNAVAILABLE");
             }
             var outcome = admitted.orElseThrow();
+            var identity = identities.register(outcome.runId());
+            if (identity.isPresent()) {
+                LOG.info("component=script-execution runId={} operationalId={} status={}",
+                        outcome.runId(), identity.orElseThrow(), outcome.status());
+                return ResponseEntity.status(statusFor(outcome.status())).body(
+                        outcome.withOperationalId(identity.orElseThrow()));
+            }
             return ResponseEntity.status(statusFor(outcome.status())).body(outcome);
         } catch (NoSuchElementException error) {
             return error(HttpStatus.NOT_FOUND, "SCRIPT_NOT_FOUND");

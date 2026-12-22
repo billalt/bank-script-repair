@@ -11,6 +11,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Component
 @ConditionalOnProperty(name = "incident.validation.enabled", havingValue = "true")
 class PatchValidation {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(PatchValidation.class);
     enum Profile { SELECTOR, MULTI_FILE, PAGINATION, ACCOUNTS }
     enum State { QUEUED, RUNNING, PASSED, FAILED }
     enum Stage { SOURCE, PATCH, ORIGINAL, COMPILE, TESTS, TARGET, PRESERVATION, AUTHENTICATION, FAILURE }
@@ -27,7 +28,7 @@ class PatchValidation {
     }
 
     record Status(UUID job, Profile profile, State state, int attempt, Report report, boolean approvalEligible,
-                  UUID run, String candidateHash, List<Stage> progress) {}
+                  UUID run, String candidateHash, List<Stage> progress, String operationalId) {}
     record Claim(UUID key, Profile profile, JavaRepairWorkspace.Candidate candidate) {}
     record Finish(UUID key, Report report) {}
     record Progress(UUID key, Stage stage) {}
@@ -115,14 +116,18 @@ class PatchValidation {
                     """).param("job", job).param("key", finish.key())
                     .param("report", FailureEvent.JSON.writeValueAsString(report)).query(Boolean.class).single();
             if (!replay) return jdbc.sql("""
-                    SELECT h.profile,h.state,h.attempt,h.report::text,h.run_id,v.candidate_hash
+                    SELECT h.profile,h.state,h.attempt,h.report::text,h.run_id,v.candidate_hash,ids.operational_id
                     FROM patch_validation_history h JOIN patch_validation v USING(job_id)
+                    JOIN validation_operational_id ids ON (ids.job_id,ids.run_id)=(h.job_id,h.run_id)
                     WHERE h.job_id=:job AND h.claim_key=:key AND h.report=CAST(:report AS jsonb)
                     """).param("job", job).param("key", finish.key())
                     .param("report", FailureEvent.JSON.writeValueAsString(report))
                     .query((r,i) -> historical(job, r)).optional().orElseThrow(RepairQueue::conflict);
         }
-        return status(job);
+        var status = status(job);
+        LOG.info("component=validation operation=finish candidateId={} runId={} operationalId={} state={}",
+                job, status.run(), status.operationalId(), status.state());
+        return status;
     }
 
     void lock(UUID job) {
@@ -160,8 +165,9 @@ class PatchValidation {
             return latest;
         }
         var old = jdbc.sql("""
-                SELECT h.profile,h.state,h.attempt,h.report::text,h.run_id,v.candidate_hash
+                SELECT h.profile,h.state,h.attempt,h.report::text,h.run_id,v.candidate_hash,ids.operational_id
                 FROM patch_validation_history h JOIN patch_validation v USING(job_id)
+                    JOIN validation_operational_id ids ON (ids.job_id,ids.run_id)=(h.job_id,h.run_id)
                 WHERE h.job_id=:job AND h.run_id=:request AND h.previous_run_id=:expected
                 """).param("job", job).param("request", request).param("expected", expectedRun)
                 .query((r,i) -> historical(job, r)).optional();
@@ -184,8 +190,9 @@ class PatchValidation {
 
     List<Status> history(UUID job) {
         return jdbc.sql("""
-                SELECT h.profile,h.state,h.attempt,h.report::text,h.run_id,v.candidate_hash
+                SELECT h.profile,h.state,h.attempt,h.report::text,h.run_id,v.candidate_hash,ids.operational_id
                 FROM patch_validation_history h JOIN patch_validation v USING(job_id)
+                    JOIN validation_operational_id ids ON (ids.job_id,ids.run_id)=(h.job_id,h.run_id)
                 WHERE h.job_id=:job ORDER BY h.archived_at,h.run_id
                 """).param("job", job).query((r,i) -> historical(job, r)).list();
     }
@@ -193,21 +200,22 @@ class PatchValidation {
     private static Status historical(UUID job, java.sql.ResultSet r) throws java.sql.SQLException {
         var report = FailureEvent.JSON.readValue(r.getString(4), Report.class);
         return new Status(job, Profile.valueOf(r.getString(1)), State.valueOf(r.getString(2)), r.getInt(3),
-                report, false, r.getObject(5, UUID.class), r.getString(6), report.passed());
+                report, false, r.getObject(5, UUID.class), r.getString(6), report.passed(), r.getString(7));
     }
 
     Status status(UUID job) {
         return jdbc.sql("""
                 SELECT v.profile,v.state,v.attempt,v.report::text,v.run_id,v.candidate_hash,
-                    v.candidate_hash=encode(sha256(convert_to(c.candidate::text,'UTF8')),'hex'),v.progress::text
-                FROM patch_validation v JOIN java_repair_candidate c USING(job_id) WHERE v.job_id=:job
+                    v.candidate_hash=encode(sha256(convert_to(c.candidate::text,'UTF8')),'hex'),v.progress::text,ids.operational_id
+                FROM patch_validation v JOIN java_repair_candidate c USING(job_id)
+                JOIN validation_operational_id ids ON (ids.job_id,ids.run_id)=(v.job_id,v.run_id) WHERE v.job_id=:job
                 """).param("job", job).query((r, i) -> {
                     var state = State.valueOf(r.getString(2));
                     var report = r.getString(4) == null ? null : FailureEvent.JSON.readValue(r.getString(4), Report.class);
                     return new Status(job, Profile.valueOf(r.getString(1)), state, r.getInt(3), report,
                             state == State.PASSED && r.getBoolean(7), r.getObject(5, UUID.class), r.getString(6),
                             report == null ? List.of(FailureEvent.JSON.readValue(r.getString(8), Stage[].class))
-                                    : report.passed());
+                                    : report.passed(), r.getString(9));
                 }).optional().orElseThrow(RepairQueue::conflict);
     }
 }

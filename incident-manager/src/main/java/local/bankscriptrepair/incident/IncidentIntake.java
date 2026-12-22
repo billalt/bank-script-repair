@@ -20,6 +20,7 @@ import local.bankscriptrepair.hintsdk.ReleaseEvidence;
 
 @Service
 class IncidentIntake {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(IncidentIntake.class);
     private static final int FINGERPRINT_LIMIT = 64;
     private final JdbcClient jdbc;
     private final ActivationLedger ledger;
@@ -166,17 +167,19 @@ class IncidentIntake {
     }
 
     private void createIncident(Map<String, Object> key, FailureEvent event, UUID id) {
-        jdbc.sql("""
+        String display = jdbc.sql("""
                 INSERT INTO incident(incident_id, bank_id, script_version, epoch, fingerprint_version, fingerprint,
                     operation, page_role, structural_sha256, state, failure_count,
                     first_second, first_nano, last_second, last_nano, anchor_run_id, anchor_observation_no, normalized_sha256)
                 VALUES (:id, :bank, :version, :epoch, :policy, :fingerprint, :operation, :role, :hash, 'OPEN', 1,
-                    :second, :nano, :second, :nano, :run, :no, :normalized)
+                    :second, :nano, :second, :nano, :run, :no, :normalized) RETURNING operational_id
                 """).params(key).param("id", id).param("operation", event.value().operation().name())
                 .param("role", event.value().pageRole().name()).param("hash", event.value().structuralSha256())
                 .param("normalized", event.normalization() == null ? null : event.normalization().sha256())
                 .param("second", event.observed().getEpochSecond()).param("nano", event.observed().getNano())
-                .param("run", event.runId()).param("no", event.number()).update();
+                .param("run", event.runId()).param("no", event.number()).query(String.class).single();
+        LOG.info("component=incident-manager operation=create-incident incidentId={} operationalId={} runId={}",
+                id, display, event.runId());
     }
 
     private void increment(UUID id, FailureEvent event) {

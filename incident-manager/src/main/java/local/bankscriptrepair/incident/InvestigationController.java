@@ -45,6 +45,7 @@ class InvestigationController {
     record LimitCode(String code) {}
     private final InvestigationQueue queue;
     private final InvestigationEvidence evidence;
+    private final OperationalIds identifiers;
     private final byte[] worker;
     private final byte[] operator;
     private final Semaphore readers = new Semaphore(4);
@@ -55,7 +56,7 @@ class InvestigationController {
         this.knowledge = knowledge;
     }
 
-    InvestigationController(InvestigationQueue queue, InvestigationEvidence evidence,
+    InvestigationController(InvestigationQueue queue, InvestigationEvidence evidence, OperationalIds identifiers,
                             @Value("${incident.investigation.worker-token:}") String worker,
                             @Value("${incident.investigation.operator-token:}") String operator) {
         require(!worker.equals(operator));
@@ -63,32 +64,33 @@ class InvestigationController {
         this.operator = token(operator);
         this.queue = queue;
         this.evidence = evidence;
+        this.identifiers = identifiers;
     }
 
     @PostMapping("/admit/{diagnosis}")
     ResponseEntity<InvestigationQueue.Admission> admit(@PathVariable("diagnosis") UUID diagnosis, HttpServletRequest request) {
         authorize(request, operator);
-        return noStore(queue.admit(diagnosis));
+        return noStore(queue.display(queue.admit(diagnosis)));
     }
 
     @PostMapping("/retry/{job}")
     ResponseEntity<InvestigationQueue.Admission> retry(@PathVariable("job") UUID job, HttpServletRequest request) {
         authorize(request, operator);
         var retry = body(request, Retry.class);
-        return noStore(queue.retry(job, retry.requestId(), Boolean.TRUE.equals(retry.providerReady())));
+        return noStore(queue.display(queue.retry(job, retry.requestId(), Boolean.TRUE.equals(retry.providerReady()))));
     }
 
     @PostMapping("/java-repair/retry/{job}")
     ResponseEntity<InvestigationQueue.Admission> retryRepair(@PathVariable("job") UUID job, HttpServletRequest request) {
         authorize(request, operator);
         var retry = body(request, Retry.class);
-        return noStore(queue.retryRepair(job, retry.requestId(), Boolean.TRUE.equals(retry.providerReady())));
+        return noStore(queue.display(queue.retryRepair(job, retry.requestId(), Boolean.TRUE.equals(retry.providerReady()))));
     }
 
     @GetMapping("/{id}/status")
-    ResponseEntity<InvestigationQueue.Status> status(@PathVariable("id") UUID id, HttpServletRequest request) {
+    ResponseEntity<InvestigationQueue.Status> status(@PathVariable("id") String id, HttpServletRequest request) {
         authorize(request, operator);
-        return noStore(queue.status(id));
+        return noStore(queue.status(identifiers.uuid(OperationalIds.Kind.JOB, id)));
     }
 
     @PostMapping("/claim")
@@ -102,7 +104,7 @@ class InvestigationController {
     ResponseEntity<InvestigationQueue.Admission> admitRepair(@PathVariable("investigation") UUID investigation,
                                                             HttpServletRequest request) {
         authorize(request, operator);
-        return noStore(queue.admitRepair(investigation));
+        return noStore(queue.display(queue.admitRepair(investigation)));
     }
 
     @GetMapping("/java-repair/{id}/package-preview")

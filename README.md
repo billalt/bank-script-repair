@@ -372,3 +372,15 @@ Gate 4 exercised the 15,000-bank workload and passed 621 regression tests plus t
 ## Component 9 · Incident management
 
 Component 9 adds durable incident intake, operator-controlled artifact activation, and read-only diagnosis. Gate 4 verified the 15,000-bank intake workload, 644 regression tests, and the managed banking and diagnosis smoke test. Sustained diagnosis capacity, multi-broker failover, and coordinated restores still need production verification. [Incident Manager setup and recovery](incident-manager/README.md) · [Measured results](docs/architecture.md#gate-4-measured-results)
+
+### Operational identifiers
+
+The dashboard displays permanent IDs such as `INC000000001`, `REP000000001`,
+and `RUN000000001`. Search Incidents by any complete operational ID or UUID to
+find the related incident. Incident reports can also be exported with
+`./run.sh report INC000000001 --markdown`. The dashboard retains UUIDs in
+technical details and tooltips, and existing UUID API clients continue to work.
+
+Run `./run.sh operational-ids test` for the isolated PostgreSQL migration,
+concurrency, and restart checks. The default paid-call-free demo checks all seven
+ID types and dashboard navigation as part of its existing stages.

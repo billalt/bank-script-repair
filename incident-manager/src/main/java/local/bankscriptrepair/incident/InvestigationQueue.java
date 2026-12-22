@@ -20,6 +20,7 @@ import static local.bankscriptrepair.incident.InvestigationContract.*;
 @Component
 @ConditionalOnProperty(name = "incident.investigation.enabled", havingValue = "true")
 class InvestigationQueue {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(InvestigationQueue.class);
     private static final String CORRECTABLE_OUTPUT = "CORRECTABLE_OUTPUT";
     private final JdbcClient jdbc;
     private final ActivationLedger ledger;
@@ -32,10 +33,12 @@ class InvestigationQueue {
     private final int rpm;
     private final boolean offline;
 
-    record Admission(UUID diagnosis, UUID job, int version) {}
+    record Admission(UUID diagnosis, UUID job, int version, String operationalId) {
+        Admission(UUID diagnosis, UUID job, int version) { this(diagnosis, job, version, null); }
+    }
     record EvidenceRequirement(UUID codingJob, String question) {}
     record Status(String state, String reason, JsonNode result, List<Turn> turns, String diagnostic,
-                  List<EvidenceRequirement> codingEvidenceRequirements) {}
+                  List<EvidenceRequirement> codingEvidenceRequirements, String operationalId) {}
     record Work(Pin pin, Turn turn) {}
     enum HistoryDecision { INCLUDED, CONTEXT_LIMIT, INSUFFICIENT_SUMMARY, NOT_AVAILABLE_AT_RENDER, NO_LONGER_ELIGIBLE }
     record PromptAllocation(int inputUnits, int targetUnits, int currentOnlyUnits,
@@ -261,9 +264,9 @@ class InvestigationQueue {
         }
         if (job.expired() || job.fence() >= 5) {
             String reason = job.expired() ? "ABSOLUTE_DEADLINE_EXCEEDED" : "RECOVERY_ATTEMPTS_EXCEEDED";
-            org.slf4j.LoggerFactory.getLogger(InvestigationQueue.class).warn(
-                    "job={} agent={} component=incident-manager operation=claim failure={} fence={} lease=EXPIRED",
-                    id, job.parent() == null ? "investigation" : "coding", reason, job.fence());
+            LOG.warn(
+                    "job={} operationalId={} agent={} component=incident-manager operation=claim failure={} fence={} lease=EXPIRED",
+                    id, operationalId(id), job.parent() == null ? "investigation" : "coding", reason, job.fence());
             finish(id, "EXPIRED", reason, null);
             return null;
         }
@@ -315,11 +318,13 @@ class InvestigationQueue {
             return stored;
         }
         var task = CodingTaskPackage.prepare(job.parent(), job.pin(), findings, packet, parent, evidence);
-        jdbc.sql("""
+        String display = jdbc.sql("""
                 INSERT INTO coding_task_package(package_id,coding_job,investigation_id,package_digest,manifest)
-                VALUES (:package,:job,:investigation,:digest,CAST(:manifest AS jsonb))
+                VALUES (:package,:job,:investigation,:digest,CAST(:manifest AS jsonb)) RETURNING operational_id
                 """).param("package", task.packageId()).param("job", job.id()).param("investigation", job.parent())
-                .param("digest", task.packageDigest()).param("manifest", FailureEvent.JSON.writeValueAsString(task)).update();
+                .param("digest", task.packageDigest()).param("manifest", FailureEvent.JSON.writeValueAsString(task)).query(String.class).single();
+        LOG.info("component=incident-manager operation=prepare-package packageId={} operationalId={} codingJobId={}",
+                task.packageId(), display, job.id());
         return task;
     }
 
@@ -581,8 +586,13 @@ class InvestigationQueue {
             return new Receipt(receipt.id(), "CANDIDATE_UNAVAILABLE", FailureEvent.JSON.createObjectNode(), List.of());
         }
         if (candidate != null) {
-            jdbc.sql("INSERT INTO java_repair_candidate(job_id,candidate) VALUES (:id,CAST(:candidate AS jsonb))")
-                    .param("id", job.id()).param("candidate", FailureEvent.JSON.writeValueAsString(candidate)).update();
+            String display = jdbc.sql("""
+                    INSERT INTO java_repair_candidate(job_id,candidate) VALUES (:id,CAST(:candidate AS jsonb))
+                    RETURNING operational_id
+                    """).param("id", job.id()).param("candidate", FailureEvent.JSON.writeValueAsString(candidate))
+                    .query(String.class).single();
+            LOG.info("component=incident-manager operation=create-candidate codingJobId={} operationalId={}",
+                    job.id(), display);
         } else {
             // Route the requirement to the accepted investigation without changing its findings or dispatching a model.
             jdbc.sql("""
@@ -714,6 +724,18 @@ class InvestigationQueue {
         finish(id, "BLOCKED", reason.name(), null);
     }
 
+    String operationalId(UUID id) {
+        return jdbc.sql("SELECT operational_id FROM investigation_job WHERE job_id=:id")
+                .param("id", id).query(String.class).single();
+    }
+
+    Admission display(Admission admission) {
+        String display = operationalId(admission.job());
+        LOG.info(
+                "component=incident-manager operation=admit jobId={} operationalId={}", admission.job(), display);
+        return new Admission(admission.diagnosis(), admission.job(), admission.version(), display);
+    }
+
     Status status(UUID id) {
         var job = job(id, false);
         if (job.parent() != null) requireRepairEnabled();
@@ -730,11 +752,11 @@ class InvestigationQueue {
                         new EvidenceRequirement(row.getObject(1, UUID.class), row.getString(2))).list();
         return jdbc.sql("""
                 SELECT state,reason,result::text,
-                    (SELECT diagnostic FROM investigation_turn WHERE job_id=:id ORDER BY step DESC LIMIT 1)
+                    (SELECT diagnostic FROM investigation_turn WHERE job_id=:id ORDER BY step DESC LIMIT 1), operational_id
                 FROM investigation_job WHERE job_id=:id
                 """)
                 .param("id", id).query((r,n) -> new Status(r.getString(1), r.getString(2),
-                        decode(r.getString(3), JsonNode.class), turns, r.getString(4), requirements))
+                        decode(r.getString(3), JsonNode.class), turns, r.getString(4), requirements, r.getString(5)))
                 .optional().orElseThrow(RepairQueue::conflict);
     }
 

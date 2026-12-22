@@ -48,7 +48,7 @@ final class SnapshotStorageClient implements AutoCloseable {
         var request = HttpRequest.newBuilder(settings.endpoint()).timeout(settings.requestTimeout())
                 .header("Authorization", "Bearer " + settings.token()).header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(payload)).build();
-        var response = client.sendAsync(request, ignored -> new BoundedReply());
+        var response = client.sendAsync(request, ignored -> new BoundedReply(MAX_REPLY_BYTES));
         try {
             var reply = response.get(settings.requestTimeout().toNanos(), TimeUnit.NANOSECONDS);
             int status = reply.statusCode();
@@ -88,10 +88,13 @@ final class SnapshotStorageClient implements AutoCloseable {
         }
     }
 
-    private static final class BoundedReply implements HttpResponse.BodySubscriber<byte[]> {
+    static final class BoundedReply implements HttpResponse.BodySubscriber<byte[]> {
+        private final int limit;
         private final CompletableFuture<byte[]> body = new CompletableFuture<>();
         private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         private Flow.Subscription subscription;
+
+        BoundedReply(int limit) { this.limit = limit; }
 
         @Override public CompletionStage<byte[]> getBody() { return body; }
 
@@ -102,7 +105,7 @@ final class SnapshotStorageClient implements AutoCloseable {
 
         @Override public void onNext(List<ByteBuffer> buffers) {
             for (ByteBuffer buffer : buffers) {
-                if (buffer.remaining() > MAX_REPLY_BYTES - bytes.size()) {
+                if (buffer.remaining() > limit - bytes.size()) {
                     subscription.cancel();
                     body.completeExceptionally(new IOException("Storage receipt exceeds its limit"));
                     return;

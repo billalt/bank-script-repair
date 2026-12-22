@@ -39,7 +39,7 @@ def operator_token():
 
 
 def fetch(incident, markdown=False, *, base=None, token=None):
-    identifier = str(uuid.UUID(incident))
+    identifier = incident.upper() if re.fullmatch(r"INC[0-9]{9,19}", incident, re.I) else str(uuid.UUID(incident))
     if base is None:
         base = os.environ.get("INCIDENT_REPORT_URL")
     if base is None:
@@ -77,7 +77,7 @@ def fetch(incident, markdown=False, *, base=None, token=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("incident", help="Incident UUID")
+    parser.add_argument("incident", help="Incident operational ID or UUID")
     parser.add_argument("--markdown", action="store_true", help="Export the downloadable Markdown report")
     args = parser.parse_args(argv)
     try:

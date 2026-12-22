@@ -28,6 +28,10 @@ case "${1:-help}" in
     ;;
   demo) shift; exec uv run --project ai-platform --locked --no-dev python -B infrastructure/local/demo.py "$@" ;;
   report) shift; exec python3 -B infrastructure/local/report.py "$@" ;;
+  operational-ids)
+    [ "${2:-}" = "test" ] || { echo "Usage: ./run.sh operational-ids test" >&2; exit 2; }
+    exec python3 -B infrastructure/local/operational_ids_test.py
+    ;;
   reporting)
     case "${2:-}" in
       test) python3 -B infrastructure/local/test_report.py; exec python3 -B infrastructure/local/reporting_test.py ;;
@@ -81,7 +85,7 @@ case "${1:-help}" in
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-uuid> [--markdown]|reporting test|accounts test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|help"
+    echo "Usage: ./run.sh up [--live-ai]|down|restart|status|logs [service]|test|demo [--live-ai]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-id-or-uuid> [--markdown]|operational-ids test|reporting test|accounts test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

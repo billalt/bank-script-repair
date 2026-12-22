@@ -56,7 +56,8 @@ final class SnapshotAccessFilter extends OncePerRequestFilter {
     private static boolean evidenceRead(HttpServletRequest request) {
         return request.getMethod().equals("GET") && request.getRequestURI().matches(
                 "/internal/v1/snapshots/(?:baseline|[a-f0-9-]{36}/(?:[0-9]|1[0-5])(?:/html)?"
-                        + "|runs/[a-f0-9-]{36}/evidence)");
+                        + "|runs/[a-f0-9-]{36}/evidence|execution-identities"
+                        + "|runs/(?:[a-fA-F0-9-]{36}|RUN[0-9]{9,19})/identity)");
     }
 
     private static void reject(HttpServletResponse response, int status, String code) throws IOException {

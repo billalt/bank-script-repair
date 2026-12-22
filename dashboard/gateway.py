@@ -84,10 +84,11 @@ def route(method, path, query=""):
     }
     if (method, path) in fixed: return fixed[(method, path)]
     patterns = [
+        ("GET", r"/api/runs/([0-9a-fA-F-]{36}|RUN[0-9]{9,19})", SNAPSHOT, "/internal/v1/snapshots/runs/{0}/identity", EVIDENCE, "operator"),
         ("POST", r"/api/investigations/([0-9a-fA-F-]{36})/retry", INCIDENT, "/internal/v1/investigation/retry/{0}", OPERATOR, "operator"),
         ("POST", r"/api/investigations/coding/([0-9a-fA-F-]{36})/retry", INCIDENT, "/internal/v1/investigation/java-repair/retry/{0}", OPERATOR, "operator"),
-        ("GET", r"/api/reports/incidents/([0-9a-fA-F-]{36})(/timeline|/markdown)?", INCIDENT, "/internal/v1/reports/incidents/{0}{1}", OPERATOR, "reports"),
-        ("GET", r"/api/review/([0-9a-fA-F-]{36})(/patch|/source)?", INCIDENT, "/internal/v1/review/{0}{1}", REVIEWER, "reviewer"),
+        ("GET", r"/api/reports/incidents/([0-9a-fA-F-]{36}|INC[0-9]{9,19})(/timeline|/markdown)?", INCIDENT, "/internal/v1/reports/incidents/{0}{1}", OPERATOR, "reports"),
+        ("GET", r"/api/review/([0-9a-fA-F-]{36}|REP[0-9]{9,19})(/patch|/source)?", INCIDENT, "/internal/v1/review/{0}{1}", REVIEWER, "reviewer"),
         ("POST", r"/api/review/([0-9a-fA-F-]{36})/(revalidate|decision|revision|publication/retry)", INCIDENT, "/internal/v1/review/{0}/{1}", REVIEWER, "reviewer"),
     ]
     for verb, pattern, base, target, token, role in patterns:
@@ -250,8 +251,8 @@ class Handler(BaseHTTPRequestHandler):
                       409:"stale_state",422:"invalid_request",429:"rate_limited"}.get(status,"service_unavailable" if status>=500 else "request_rejected")
                 data=json.dumps({"error":code}).encode();content="application/json"
             extra={}
-            review_match=re.fullmatch(r"/api/review/([0-9a-fA-F-]{36})/patch",path)
-            markdown_match=re.fullmatch(r"/api/reports/incidents/([0-9a-fA-F-]{36})/markdown",path)
+            review_match=re.fullmatch(r"/api/review/([0-9a-fA-F-]{36}|REP[0-9]{9,19})/patch",path)
+            markdown_match=re.fullmatch(r"/api/reports/incidents/([0-9a-fA-F-]{36}|INC[0-9]{9,19})/markdown",path)
             if status==200 and review_match:extra["Content-Disposition"]=f'attachment; filename="repair-{review_match.group(1)}.patch"'
             if status==200 and markdown_match:extra["Content-Disposition"]=f'attachment; filename="incident-{markdown_match.group(1)}.md"'
             return self.output(status,data,content,extra)

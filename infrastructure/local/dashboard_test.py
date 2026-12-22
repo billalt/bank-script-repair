@@ -57,6 +57,11 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(target,(gateway.INCIDENT,f"/internal/v1/review/123e4567-e89b-12d3-a456-426614174000/{action}",
                                      gateway.REVIEWER,"reviewer"))
         self.assertIsNone(gateway.route("GET","/api/../etc/passwd"))
+        self.assertEqual(gateway.route("GET","/api/runs/RUN000000001"),
+                         (gateway.SNAPSHOT,"/internal/v1/snapshots/runs/RUN000000001/identity",gateway.EVIDENCE,"operator"))
+        self.assertEqual(gateway.route("GET","/api/review/REP000000001/patch")[3],"reviewer")
+        self.assertIsNone(gateway.route("POST","/api/review/REP000000001/decision"))
+        self.assertEqual(gateway.route("GET","/api/reports/incidents/INC000000001/timeline")[3],"reports")
         self.assertIsNone(gateway.route("POST","/api/reports/incidents"))
         self.assertIsNone(gateway.route("GET","/api/proxy?url=http://127.0.0.1"))
     def test_login_cookie_role_and_csrf_protect_state_change(self):

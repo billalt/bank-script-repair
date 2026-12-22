@@ -24,8 +24,21 @@ public record RunOutcome(
         @JsonFormat(shape = JsonFormat.Shape.STRING) Duration duration,
         BankSnapshot snapshot,
         ScriptFailure scriptFailure,
-        InfrastructureFailureCode infrastructureFailure) {
+        InfrastructureFailureCode infrastructureFailure,
+        String operationalId) {
     private static final Pattern DIGEST = Pattern.compile("[0-9a-f]{64}");
+
+    public RunOutcome(UUID runId, String bankId, String scriptVersion, String artifactRevision, String artifactDigest,
+                      RunStatus status, Duration duration, BankSnapshot snapshot, ScriptFailure scriptFailure,
+                      InfrastructureFailureCode infrastructureFailure) {
+        this(runId, bankId, scriptVersion, artifactRevision, artifactDigest, status, duration, snapshot, scriptFailure,
+                infrastructureFailure, null);
+    }
+
+    public RunOutcome withOperationalId(String id) {
+        return new RunOutcome(runId, bankId, scriptVersion, artifactRevision, artifactDigest, status, duration, snapshot,
+                scriptFailure, infrastructureFailure, id);
+    }
 
     public RunOutcome {
         Objects.requireNonNull(runId, "runId");

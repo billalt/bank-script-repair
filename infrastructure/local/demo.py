@@ -818,6 +818,21 @@ def c16_reporting_demo(stack, investigation_base, operator, images, c15, info, r
     checks=[item for item in report_data["validations"] if item["candidate"]==c15["candidate"]]
     require(len(checks)>=2 and all(item["status"]=="PASSED" for item in checks),
             "C16 report omitted successful validation and revalidation results")
+    coding = next(job for job in findings if job["job"] == c15["candidate"])
+    references = {
+        "INC": incident_data["operationalId"], "INV": root["operationalId"],
+        "COD": coding["operationalId"], "PKG": coding["packageOperationalId"],
+        "REP": candidate_record["operationalId"], "VAL": checks[0]["operationalId"],
+        "RUN": incident_data["failureObservation"]["runOperationalId"],
+    }
+    for prefix, reference in references.items():
+        require(re.fullmatch(prefix + r"[0-9]{9,19}", reference), "Missing operational identifier: " + prefix)
+        matches = parse(report_base + "/incidents?q=" + reference, token=operator)
+        require(any(item["incident"] == incident for item in matches["items"]), "Operational search missed " + reference)
+    require(len({check["operationalId"] for check in checks}) == len(checks),
+            "Revalidation reused a validation identifier")
+    require(parse(report_base + "/incidents/" + references["INC"], token=operator)["incident"]["id"] == incident,
+            "Incident identifier did not resolve to the original UUID")
     review=next((item for item in report_data["reviews"] if item["candidate"]==c15["candidate"]),None)
     require(review and review["decision"]=="APPROVE" and review["publicationStatus"]=="PUBLISHED"
             and review["publicationProvenance"]=="SIMULATED" and review["commit"]==published["commit"],

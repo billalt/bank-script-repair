@@ -24,15 +24,28 @@ import static local.bankscriptrepair.incident.InvestigationContract.*;
 @Service
 @ConditionalOnProperty(name = "incident.reporting.enabled", havingValue = "true")
 class IncidentReporting {
-    record Summary(UUID incident, String bank, String operation, String scriptVersion, String status,
+    record Summary(UUID incident, String operationalId, String bank, String operation, String scriptVersion, String status,
                    OffsetDateTime detectedAt, String category, long failures) {}
     record Page(List<Summary> items, int limit, int offset, long total) {}
 
     private final JdbcClient jdbc;
 
-    IncidentReporting(JdbcClient jdbc) { this.jdbc = jdbc; }
+    private final OperationalIds identifiers;
+
+    IncidentReporting(JdbcClient jdbc, OperationalIds identifiers) {
+        this.jdbc = jdbc;
+        this.identifiers = identifiers;
+    }
+
+    UUID incidentUuid(String reference) {
+        return identifiers.uuid(OperationalIds.Kind.INCIDENT, reference);
+    }
 
     Page page(String bank, String status, OffsetDateTime from, OffsetDateTime to, int limit, int offset) {
+        return page(bank, status, from, to, limit, offset, null);
+    }
+
+    Page page(String bank, String status, OffsetDateTime from, OffsetDateTime to, int limit, int offset, String query) {
         if (bank != null && !bank.matches("[a-z0-9][a-z0-9._-]{0,63}")) throw invalid();
         if (status != null && !List.of("OPEN", "NEEDS_REVIEW", "RESOLVED", "SUPERSEDED").contains(status)) throw invalid();
         if (from != null && to != null && !from.isBefore(to)) throw invalid();
@@ -45,14 +58,20 @@ class IncidentReporting {
         var params = new LinkedHashMap<String,Object>();
         params.put("bank",bank); params.put("status",status); params.put("fromTime",from); params.put("toTime",to);
         params.put("limit",limit); params.put("offset",offset);
+        if (query != null && !query.isBlank()) {
+            var matches = identifiers.associatedIncidents(query);
+            if (matches.isEmpty()) return new Page(List.of(), limit, offset, 0);
+            where += " AND i.incident_id IN (:matches)";
+            params.put("matches", matches);
+        }
         long total = jdbc.sql("SELECT count(*) FROM incident i " + where).params(params).query(Long.class).single();
         var items = jdbc.sql("""
                 SELECT i.incident_id,i.bank_id,i.operation,i.script_version,i.state,i.first_second,i.first_nano,
-                    d.failure_context->>'category',i.failure_count
+                    d.failure_context->>'category',i.failure_count,i.operational_id
                 FROM incident i LEFT JOIN LATERAL (SELECT failure_context FROM diagnosis_job
                     WHERE incident_id=i.incident_id ORDER BY generation DESC LIMIT 1) d ON true
                 """ + where + " ORDER BY i.first_second DESC,i.first_nano DESC,i.incident_id LIMIT :limit OFFSET :offset")
-                .params(params).query((r,n) -> new Summary(r.getObject(1,UUID.class),r.getString(2),r.getString(3),
+                .params(params).query((r,n) -> new Summary(r.getObject(1,UUID.class),r.getString(10),r.getString(2),r.getString(3),
                         r.getString(4),r.getString(5),instant(r.getLong(6),r.getInt(7)),r.getString(8),r.getLong(9))).list();
         return new Page(items, limit, offset, total);
     }
@@ -60,14 +79,15 @@ class IncidentReporting {
     Map<String,Object> report(UUID id) {
         var incident = jdbc.sql("""
                 SELECT i.incident_id,i.bank_id,i.operation,i.script_version,i.epoch,i.state,i.page_role,
-                    i.failure_count,i.first_second,i.first_nano,a.artifact_revision,a.artifact_digest
+                    i.failure_count,i.first_second,i.first_nano,a.artifact_revision,a.artifact_digest,i.operational_id
                 FROM incident i JOIN script_activation a USING(bank_id,script_version,epoch)
                 WHERE i.incident_id=:id
                 """).param("id",id).query((r,n) -> {
             var m = obj("id",r.getObject(1,UUID.class),"bank",r.getString(2),"operation",r.getString(3),
                     "scriptVersion",r.getString(4),"activationEpoch",r.getLong(5),"status",r.getString(6),
                     "pageRole",r.getString(7),"failureCount",r.getLong(8),"detectedAt",instant(r.getLong(9),r.getInt(10)),
-                    "sourceRevision",r.getString(11),"sourceDigest",r.getString(12),"incidentCreatedAt",null);
+                    "sourceRevision",r.getString(11),"sourceDigest",r.getString(12),"incidentCreatedAt",null,
+                    "operationalId",r.getString(13));
             return m;
         }).optional().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
         var evidences = jdbc.sql("""
@@ -80,13 +100,18 @@ class IncidentReporting {
         incident.put("evidence", evidences);
 
         var investigations = jdbc.sql("""
-                SELECT job_id,model,state,result::text,reason,created_at,parent_investigation,manual_parent,retry_of
-                FROM investigation_job WHERE incident_id=:id ORDER BY created_at,job_id
+                SELECT j.job_id,j.model,j.state,j.result::text,j.reason,j.created_at,j.parent_investigation,j.manual_parent,j.retry_of,
+                    j.operational_id,p.package_id,p.operational_id,parent.operational_id,prior.operational_id
+                FROM investigation_job j LEFT JOIN coding_task_package p ON p.coding_job=j.job_id
+                LEFT JOIN investigation_job parent ON parent.job_id=j.parent_investigation
+                LEFT JOIN investigation_job prior ON prior.job_id=j.retry_of
+                WHERE j.incident_id=:id ORDER BY j.created_at,j.job_id
                 """).param("id",id).query((r,n) -> {
             var row = obj("job",r.getObject(1,UUID.class),"model",r.getString(2),"state",r.getString(3),
                     "reason",r.getString(5),"createdAt",r.getObject(6,OffsetDateTime.class),
                     "parentInvestigation",r.getObject(7,UUID.class),"supersedesCandidate",r.getObject(8,UUID.class),
-                    "retryOf",r.getObject(9,UUID.class));
+                    "retryOf",r.getObject(9,UUID.class),"operationalId",r.getString(10),"package",r.getObject(11,UUID.class),
+                    "packageOperationalId",r.getString(12),"parentOperationalId",r.getString(13),"retryOfOperationalId",r.getString(14));
             if (r.getString(4) != null && r.getObject(7) == null) row.put("findings", findings(json(r.getString(4))));
             return row;
         }).list();
@@ -152,6 +177,24 @@ class IncidentReporting {
         var validations = validations(id);
         var reviews = reviews(id);
         var usage = usage(id);
+        var jobIds = identifiers.displays(OperationalIds.Kind.JOB, keys(investigations, "job"));
+        var candidateKeys = new ArrayList<>(keys(candidates, "job"));
+        candidateKeys.addAll(keys(listOfMaps(knowledge.get("matches")), "candidate"));
+        var candidateIds = identifiers.displays(OperationalIds.Kind.CANDIDATE, candidateKeys.stream().distinct().toList());
+        var executionKeys = new ArrayList<>(keys(evidences, "runId"));
+        if (failureReference != null) executionKeys.addAll(keys(List.of(failureReference), "run"));
+        var executionIds = identifiers.executionDisplays(executionKeys.stream().distinct().toList());
+        addIds(evidences, "runId", "runOperationalId", executionIds);
+        if (failureReference != null) addIds(List.of(failureReference), "run", "runOperationalId", executionIds);
+        addIds(turns, "job", "jobOperationalId", jobIds);
+        addIds(candidates, "job", "operationalId", candidateIds);
+        addIds(candidates, "investigation", "investigationOperationalId", jobIds);
+        addIds(candidates, "supersedesCandidate", "supersedesOperationalId", candidateIds);
+        addIds(validations, "candidate", "candidateOperationalId", candidateIds);
+        addIds(reviews, "candidate", "candidateOperationalId", candidateIds);
+        for (String section : List.of("matches", "retrievals", "prompts"))
+            addIds(listOfMaps(knowledge.get(section)), "job", "jobOperationalId", jobIds);
+        addIds(listOfMaps(knowledge.get("matches")), "candidate", "candidateOperationalId", candidateIds);
         var timeline = timeline(incident,evidences,diagnosisJobs,investigations,turns,candidates,validations,reviews);
         var report=obj("incident",incident,"diagnosis",diagnosis,"historicalKnowledge",knowledge,
                 "candidates",candidates,"validations",validations,"reviews",reviews,
@@ -187,7 +230,7 @@ class IncidentReporting {
         var r = report(id);
         var i = map(r.get("incident")); var d = map(r.get("diagnosis"));
         var out = new StringBuilder("# Incident report\n\n")
-                .append("- Incident: `").append(i.get("id")).append("`\n- Bank: `").append(i.get("bank"))
+                .append("- Incident: `").append(i.get("operationalId")).append("` (`").append(i.get("id")).append("`)\n- Bank: `").append(i.get("bank"))
                 .append("`\n- Operation: `").append(i.get("operation")).append("`\n- Status: `")
                 .append(i.get("status")).append("`\n- Detected: ").append(i.get("detectedAt"))
                 .append("\n- Source revision: `").append(i.get("sourceRevision")).append("`\n\n## Investigation\n\n");
@@ -223,13 +266,13 @@ class IncidentReporting {
                 .append("`; ").append(md(x.get("summary"))).append("\n"); }
         out.append("\n## Candidates\n\n");
         for (Object candidate : list(r.get("candidates"))) {
-            var c=map(candidate); out.append("- `").append(md(c.get("job"))).append("`: ").append(md(c.get("summary")))
+            var c=map(candidate); out.append("- `").append(md(c.getOrDefault("operationalId", c.get("job")))).append("`: ").append(md(c.get("summary")))
                     .append("; changed files: ").append(md(c.get("changedFiles"))).append("; source: `").append(md(c.get("sourceRevision")))
                     .append("`; candidate digest: `").append(md(c.get("candidateDigest"))).append("`; patch: ")
                     .append(md(c.get("patchReference"))).append("; supersedes: ").append(md(c.get("supersedesCandidate"))).append("\n");
         }
         out.append("\n## Validation runs\n\n");
-        for(Object validation:list(r.get("validations"))) { var v=map(validation); out.append("- `").append(md(v.get("run"))).append("` ")
+        for(Object validation:list(r.get("validations"))) { var v=map(validation); out.append("- `").append(md(v.getOrDefault("operationalId", v.get("run")))).append("` ")
                 .append(md(v.get("status"))).append(" (attempt ").append(md(v.get("attempt"))).append(", ").append(md(v.get("recordType")))
                 .append("): report ").append(md(v.get("report"))).append("\n"); }
         out.append("\n## Human review and publication\n\n");
@@ -253,12 +296,35 @@ class IncidentReporting {
         return out.toString();
     }
 
+    private static List<Map<String,Object>> listOfMaps(Object value) {
+        return list(value).stream().map(IncidentReporting::map).toList();
+    }
+
+    private static UUID key(Object value) {
+        if (value instanceof UUID uuid) return uuid;
+        if (value instanceof String text) return UUID.fromString(text);
+        return null;
+    }
+
+    private static List<UUID> keys(List<Map<String,Object>> rows, String field) {
+        return rows.stream().map(row -> key(row.get(field))).filter(java.util.Objects::nonNull).distinct().toList();
+    }
+
+    private static void addIds(List<Map<String,Object>> rows, String key, String label, Map<UUID,String> values) {
+        for (var row : rows) {
+            UUID id = key(row.get(key));
+            if (id != null && values.containsKey(id)) row.put(label, values.get(id));
+        }
+    }
+
     private List<Map<String,Object>> candidates(UUID id) {
         return jdbc.sql("""
                 SELECT j.job_id,j.parent_investigation,j.manual_parent,j.created_at,c.candidate::text,
-                    v.run_id,v.state,v.candidate_hash
+                    v.run_id,v.state,v.candidate_hash,vid.operational_id
                 FROM java_repair_candidate c JOIN investigation_job j USING(job_id)
-                LEFT JOIN patch_validation v USING(job_id) WHERE j.incident_id=:id ORDER BY j.created_at,j.job_id
+                LEFT JOIN patch_validation v USING(job_id)
+                LEFT JOIN validation_operational_id vid ON (vid.job_id,vid.run_id)=(v.job_id,v.run_id)
+                WHERE j.incident_id=:id ORDER BY j.created_at,j.job_id
                 """).param("id",id).query((r,n) -> {
             JsonNode c=json(r.getString(5));
             return obj("job",r.getObject(1,UUID.class),"investigation",r.getObject(2,UUID.class),
@@ -268,25 +334,29 @@ class IncidentReporting {
                     "sourceRevision",safeValue(c.path("source").path("commit").asText(null)),
                     "candidateDigest",r.getString(8),"patchDigest",safeValue(c.path("diffSha256").asText(null)),
                     "patchReference","/internal/v1/review/"+r.getObject(1,UUID.class)+"/patch",
-                    "validationRun",r.getObject(6,UUID.class),"validationStatus",r.getString(7));
+                    "validationRun",r.getObject(6,UUID.class),"validationStatus",r.getString(7),"validationOperationalId",r.getString(9));
         }).list();
     }
 
     private List<Map<String,Object>> validations(UUID id) {
         var rows=jdbc.sql("""
-                SELECT v.job_id,v.run_id,v.previous_run_id,v.profile,v.state,v.attempt,v.report::text,v.progress::text,
-                    v.created_at,'CURRENT' AS record_type
-                FROM patch_validation v JOIN investigation_job j USING(job_id) WHERE j.incident_id=:id
-                UNION ALL
-                SELECT h.job_id,h.run_id,h.previous_run_id,h.profile,h.state,h.attempt,h.report::text,'[]',
-                    h.archived_at,'PREVIOUS'
-                FROM patch_validation_history h JOIN investigation_job j USING(job_id) WHERE j.incident_id=:id
-                ORDER BY 9,2
+                WITH runs AS (
+                    SELECT job_id,run_id,previous_run_id,profile,state,attempt,report::text,progress::text,
+                        created_at AS stamp,'CURRENT' AS record_type FROM patch_validation
+                    UNION ALL
+                    SELECT job_id,run_id,previous_run_id,profile,state,attempt,report::text,'[]',
+                        archived_at,'PREVIOUS' FROM patch_validation_history
+                )
+                SELECT v.*,vid.operational_id,prior.operational_id
+                FROM runs v JOIN investigation_job j USING(job_id)
+                JOIN validation_operational_id vid ON (vid.job_id,vid.run_id)=(v.job_id,v.run_id)
+                LEFT JOIN validation_operational_id prior ON (prior.job_id,prior.run_id)=(v.job_id,v.previous_run_id)
+                WHERE j.incident_id=:id ORDER BY v.stamp,v.run_id,v.job_id
                 """).param("id",id).query((r,n)->obj("candidate",r.getObject(1,UUID.class),"run",r.getObject(2,UUID.class),
                 "previousRun",r.getObject(3,UUID.class),"profile",r.getString(4),"status",r.getString(5),
                 "attempt",r.getInt(6),"report",safeJson(r.getString(7)),"progress",safeJson(r.getString(8)),
                 "queueOrArchiveTimestamp",r.getObject(9,OffsetDateTime.class),"recordType",r.getString(10),
-                "completionTimestamp",null)).list();
+                "completionTimestamp",null,"operationalId",r.getString(11),"previousRunOperationalId",r.getString(12))).list();
         return rows;
     }
 
@@ -381,25 +451,25 @@ class IncidentReporting {
             List<Map<String,Object>> jobs,List<Map<String,Object>> turns,List<Map<String,Object>> candidates,
             List<Map<String,Object>> validations,List<Map<String,Object>> reviews) {
         var events=new ArrayList<Map<String,Object>>();
-        add(events,"FAILURE_DETECTED","incident",incident.get("detectedAt"),incident.get("id"));
-        add(events,"INCIDENT_CREATED","incident",null,incident.get("id"));
-        for(var e:evidence) add(events,"EVIDENCE_RECORDED","evidence",e.get("observedAt"),e.get("id"));
+        add(events,"FAILURE_DETECTED","incident",incident.get("detectedAt"),incident.get("id"),incident.get("operationalId"));
+        add(events,"INCIDENT_CREATED","incident",null,incident.get("id"),incident.get("operationalId"));
+        for(var e:evidence) add(events,"EVIDENCE_RECORDED","evidence",e.get("observedAt"),e.get("id"),e.get("runOperationalId"));
         for(var d:diagnosisJobs) {
             add(events,"DIAGNOSIS_QUEUED","diagnosis",d.get("createdAt"),d.get("job"));
             add(events,"DIAGNOSIS_COMPLETED","diagnosis",d.get("completedAt"),d.get("job"));
         }
         for(var j:jobs) add(events,"JOB_QUEUED",j.get("parentInvestigation")==null?"investigation":"repair",
-                j.get("createdAt"),j.get("job"));
+                j.get("createdAt"),j.get("job"),j.get("operationalId"));
         for(var t:turns) {
             add(events,"MODEL_DISPATCH","model",t.get("sentAt"),t.get("dispatch"));
             add(events,"MODEL_SETTLED","model",t.get("settledAt"),t.get("dispatch"));
         }
-        for(var c:candidates) add(events,"CANDIDATE_GENERATED","repair",c.get("candidateCreatedAt"),c.get("job"));
+        for(var c:candidates) add(events,"CANDIDATE_GENERATED","repair",c.get("candidateCreatedAt"),c.get("job"),c.get("operationalId"));
         for(var v:validations) add(events,v.get("recordType").equals("CURRENT")?"VALIDATION_QUEUED":"VALIDATION_ARCHIVED",
-                "validation",v.get("queueOrArchiveTimestamp"),v.get("run"));
+                "validation",v.get("queueOrArchiveTimestamp"),v.get("run"),v.get("operationalId"));
         for(var r:reviews) {
-            add(events,"HUMAN_"+r.get("decision"),"review",r.get("decidedAt"),r.get("candidate"));
-            if ("PUBLISHED".equals(r.get("publicationStatus"))) add(events,"GIT_PUBLISHED","publication",null,r.get("candidate"));
+            add(events,"HUMAN_"+r.get("decision"),"review",r.get("decidedAt"),r.get("candidate"),r.get("candidateOperationalId"));
+            if ("PUBLISHED".equals(r.get("publicationStatus"))) add(events,"GIT_PUBLISHED","publication",null,r.get("candidate"),r.get("candidateOperationalId"));
         }
         events.sort(Comparator.comparing((Map<String,Object> e)->(String)e.get("at"),
                 Comparator.nullsLast(Comparator.naturalOrder())).thenComparing(e->(String)e.get("event")));
@@ -470,7 +540,12 @@ class IncidentReporting {
     @SuppressWarnings("unchecked") private static Map<String,Object> map(Object value) { return (Map<String,Object>)value; }
     @SuppressWarnings("unchecked") private static List<Object> list(Object value) { return (List<Object>)value; }
     private static void add(List<Map<String,Object>> events,String type,String stage,Object at,Object ref) {
-        events.add(obj("event",type,"stage",stage,"at",at==null?null:at.toString(),"reference",ref));
+        add(events,type,stage,at,ref,null);
+    }
+    private static void add(List<Map<String,Object>> events,String type,String stage,Object at,Object ref,Object display) {
+        var event=obj("event",type,"stage",stage,"at",at==null?null:at.toString(),"reference",ref);
+        if (display != null) event.put("operationalId",display);
+        events.add(event);
     }
     private static String provenance(String url) { return url==null?null:url.startsWith("https://example.invalid/")?"SIMULATED":"GITHUB"; }
     private static ResponseStatusException invalid() { return new ResponseStatusException(HttpStatus.BAD_REQUEST); }

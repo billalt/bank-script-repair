@@ -994,3 +994,33 @@ For a supported selector-only replacement, readiness requires a unique trusted c
 Sanitized captures do not establish text, data attributes or link targets. During managed setup the reviewed synthetic renderer produces a bounded fixture proof. It compares entire rendered bodies, including values, attributes and links, allowing only one ID substitution. It publishes the selector pair, an attribute-identity and topology digest, and the independently reviewed profile digest. The Incident Manager requires that proof to match the verified captures. The immutable coding package binds the proof, both snapshot digests, current citations and the original source pin. This establishes replacement fixture compatibility for proposing a repair. Independent validation still tests the exact Java patch end to end. Unsupported, incomplete, ambiguous or incompatible evidence blocks admission.
 
 The historical accounts question remains part of the original investigation. A reviewed mapping uses its investigation ID, findings digest and question index to classify it as parser compatibility. The mapping supplies no resolution. That decision still requires verified evidence. New investigations can return the typed parser compatibility requirement. Other unknown questions still block.
+
+### C18 operational identifiers
+
+Incident Manager assigns `INC`, `INV`, `COD`, `PKG`, `REP`, and `VAL`
+identifiers. Snapshot Service assigns `RUN` because it owns durable execution
+evidence. Each prefix has an independent PostgreSQL bigint sequence. Nine digits
+is the minimum padding. Gaps are expected, including after rollbacks. Database
+constraints and triggers enforce uniqueness, presence, and immutability. A
+validation registry keeps each candidate and validation UUID pair bound to one
+display identifier when revalidation archives the old run. This preserves
+candidate-scoped revalidation idempotency keys.
+
+V26 backfills Incident Manager records in timestamp and UUID order. Candidate
+backfill uses the owning coding job's creation timestamp. Archived validations
+use the retained archive timestamp. Snapshot Service V7 merges existing run
+manifests and observations by run UUID and orders them by the earliest retained
+timestamp with UUID tie-breaking. The NGWI API uses an authenticated, idempotent
+Snapshot Service registration after an accepted execution, and evidence
+ingestion can register the same UUID. During a storage outage, an outcome can
+carry only its UUID until evidence is recorded. Historical executions with
+neither retained evidence nor a registry entry cannot be recovered from the
+current stores.
+
+Display IDs are additive metadata, outside source pins, candidate digests,
+approval bindings, Kafka envelopes, agent claims, and budget accounting.
+Operational lookup uses the existing report, review, and evidence authorization
+boundaries. The Incidents search accepts complete identifiers, including those of
+related jobs, packages, candidates, validations, and evidence runs. Mutation
+requests continue to use UUIDs so retries and approvals keep their existing
+identity and authorization checks.

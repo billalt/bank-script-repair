@@ -1,5 +1,14 @@
 # Project progress
 
+### C18 · Operational identifiers · 2026-12-22
+
+- Added permanent operational identifiers for incidents, investigation and coding jobs, coding packages, repair candidates, validation runs, and script executions. V26 and V7 backfill existing UUID-keyed records and preserve distinct IDs for retries and revalidations.
+- Incident reports, review, evidence, knowledge and per-job usage display operational identifiers alongside existing UUIDs. Incident search accepts any complete identifier for a related record.
+- The managed workflow includes an isolated PostgreSQL migration test via `./run.sh operational-ids test` and identifier checks in the existing offline demo. The focused PostgreSQL tests passed timestamp and UUID backfill, sequence concurrency and rollback, immutability, restart persistence, expanded IDs, and candidate-scoped validation UUIDs.
+- Reporting, PostgreSQL/Kafka transport and retry, shared-budget integration, and the dashboard tests and build passed. The historical claim transport fixture now supplies its optional parser proof as null when the original wire payload omits it.
+
+- The final managed offline demo passed all 25 stages, including all seven ID types, UUID and display-ID lookups, and review and publication controls. The demo made zero paid calls.
+
 ### Parser compatibility readiness · 2026-12-21
 
 - The live accounts captures differed only by their verified list ID in the full sanitized projection. The captures preserved two rows and two links but omitted text and href values. The readiness gate previously had no way to classify or verify the persisted parser compatibility question.

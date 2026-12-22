@@ -23,15 +23,17 @@ class PatchReview {
     record Change(UUID request, String candidateHash, String summary, List<JavaRepairWorkspace.FileChange> files,
                   String diff) {}
     record Decide(Decision decision, UUID run, String candidateHash, String comment) {}
-    record Entry(UUID job, UUID incident, UUID run, String candidateHash, String summary) {}
+    record Entry(UUID job, UUID incident, UUID run, String candidateHash, String summary,
+                 String operationalId, String incidentOperationalId, String validationOperationalId) {}
     record Incident(UUID id, String bank, String version, long epoch, String state,
-                    String operation, String pageRole, long failures) {}
+                    String operation, String pageRole, long failures, String operationalId) {}
     record Approval(Decision decision, String reviewer, String comment, OffsetDateTime decidedAt, String candidateHash,
                     String diffSha, String sourceCommit, long epoch, UUID run, PatchValidation.Report report,
                     String publicationState, String branch, String commit, String prUrl, PublicationError error) {}
     record Detail(JavaRepairWorkspace.Candidate candidate, String candidateHash, Incident incident, JsonNode findings,
                   List<InvestigationContract.Turn> investigationEvidence, List<InvestigationContract.Turn> repairEvidence,
-                  PatchValidation.Status validation, List<PatchValidation.Status> previousValidations, Approval review) {}
+                  PatchValidation.Status validation, List<PatchValidation.Status> previousValidations, Approval review,
+                  String operationalId, String investigationOperationalId) {}
     record Publication(UUID key, JavaRepairWorkspace.Candidate candidate, Approval approval, Incident incident) {}
     record Lease(UUID key) {}
     record Published(UUID key, String commit, String prUrl, PublicationError error) {}
@@ -40,25 +42,35 @@ class PatchReview {
     private final InvestigationQueue repairs;
     private final PatchValidation validations;
 
-    PatchReview(JdbcClient jdbc, InvestigationQueue repairs, PatchValidation validations) {
+    private final OperationalIds identifiers;
+
+    PatchReview(JdbcClient jdbc, InvestigationQueue repairs, PatchValidation validations, OperationalIds identifiers) {
         this.jdbc = jdbc;
         this.repairs = repairs;
         this.validations = validations;
+        this.identifiers = identifiers;
+    }
+
+    UUID candidateUuid(String reference) {
+        return identifiers.uuid(OperationalIds.Kind.CANDIDATE, reference);
     }
 
     List<Entry> queue() {
         return jdbc.sql("""
-                SELECT c.job_id,i.incident_id,v.run_id,v.candidate_hash,c.candidate->>'summary'
+                SELECT c.job_id,i.incident_id,v.run_id,v.candidate_hash,c.candidate->>'summary',
+                    c.operational_id,i.operational_id,ids.operational_id
                 FROM patch_validation v JOIN java_repair_candidate c USING(job_id)
-                JOIN investigation_job j USING(job_id) JOIN incident i ON i.incident_id=j.incident_id
+                JOIN validation_operational_id ids ON (ids.job_id,ids.run_id)=(v.job_id,v.run_id)
+                JOIN investigation_job j ON j.job_id=c.job_id JOIN incident i ON i.incident_id=j.incident_id
                 JOIN script_registration s ON (s.bank_id,s.script_version)=(i.bank_id,i.script_version)
-                LEFT JOIN patch_review r USING(job_id)
+                LEFT JOIN patch_review r ON r.job_id=c.job_id
                 WHERE j.state='COMPLETED' AND v.state='PASSED' AND r.job_id IS NULL
                   AND s.epoch=i.epoch AND s.state='ACTIVE' AND i.state IN ('OPEN','NEEDS_REVIEW')
                   AND v.candidate_hash=encode(sha256(convert_to(c.candidate::text,'UTF8')),'hex')
                 ORDER BY v.created_at,c.job_id LIMIT 100
                 """).query((r,i) -> new Entry(r.getObject(1, UUID.class), r.getObject(2, UUID.class),
-                        r.getObject(3, UUID.class), r.getString(4), r.getString(5))).list();
+                        r.getObject(3, UUID.class), r.getString(4), r.getString(5),
+                        r.getString(6),r.getString(7),r.getString(8))).list();
     }
 
     Detail detail(UUID job) {
@@ -68,7 +80,9 @@ class PatchReview {
                 .param("job", job).query(UUID.class).single();
         return new Detail(candidate, candidateHash(job), incident(candidate.incident()), investigation.result(),
                 investigation.turns(), repairs.status(evidenceJob).turns(), validations.status(job),
-                validations.history(job), approval(job));
+                validations.history(job), approval(job),
+                identifiers.display(OperationalIds.Kind.CANDIDATE, job),
+                identifiers.display(OperationalIds.Kind.JOB, candidate.investigation()));
     }
 
     JavaRepairWorkspace.Candidate patch(UUID job) {
@@ -318,9 +332,9 @@ class PatchReview {
 
     private Incident incident(UUID id) {
         return jdbc.sql("""
-                SELECT bank_id,script_version,epoch,state,operation,page_role,failure_count FROM incident WHERE incident_id=:id
+                SELECT bank_id,script_version,epoch,state,operation,page_role,failure_count,operational_id FROM incident WHERE incident_id=:id
                 """).param("id", id).query((r,i) -> new Incident(id, r.getString(1), r.getString(2), r.getLong(3),
-                        r.getString(4), r.getString(5), r.getString(6), r.getLong(7))).single();
+                        r.getString(4), r.getString(5), r.getString(6), r.getLong(7), r.getString(8))).single();
     }
 
     private Approval approval(UUID job) {

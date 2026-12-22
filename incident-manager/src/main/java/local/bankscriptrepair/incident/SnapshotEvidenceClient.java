@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
@@ -145,6 +146,44 @@ final class SnapshotEvidenceClient implements AutoCloseable {
 
     String profileId(EvidenceReference pinned) {
         return normalizationPolicies.profileId(pinned.run(), pinned.pageRole());
+    }
+
+    Map<UUID, String> executionIds(List<UUID> runs) {
+        var identifiers = new java.util.HashMap<UUID, String>();
+        try {
+            for (int start = 0; start < runs.size(); start += 100) {
+                var batch = runs.subList(start, Math.min(start + 100, runs.size()));
+                String query = String.join("&", batch.stream().map(id -> "runId=" + id).toList());
+                var bytes = request("/execution-identities?" + query, 12_288);
+                if (bytes.isEmpty()) return identifiers;
+                var values = FailureEvent.JSON.readTree(bytes.get());
+                for (var value : values) {
+                    UUID id = UUID.fromString(value.path("runId").asText());
+                    String display = value.path("operationalId").asText();
+                    if (batch.contains(id) && display.matches("RUN[0-9]{9,19}")) identifiers.put(id, display);
+                }
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException unavailable) {
+            // Identifiers supplement reports. Evidence remains available by UUID.
+        }
+        return identifiers;
+    }
+
+    Optional<UUID> executionUuid(String display) {
+        if (!display.matches("RUN[0-9]{9,19}")) return Optional.empty();
+        try {
+            return request("/runs/" + display + "/identity", 512)
+                    .map(bytes -> FailureEvent.JSON.readTree(bytes))
+                    .filter(value -> value.path("operationalId").asText().equals(display))
+                    .map(value -> UUID.fromString(value.path("runId").asText()));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return Optional.empty();
+        } catch (RuntimeException unavailable) {
+            return Optional.empty();
+        }
     }
 
     private Optional<byte[]> request(String path, int limit) throws InterruptedException {

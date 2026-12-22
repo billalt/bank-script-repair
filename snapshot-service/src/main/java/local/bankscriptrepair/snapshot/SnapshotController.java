@@ -35,13 +35,30 @@ final class SnapshotController {
     private final SnapshotIngestion ingestion;
     private final RunEvidenceStore runEvidence;
     private final SnapshotSettings settings;
+    private final ExecutionIdentifiers identifiers;
 
     SnapshotController(SnapshotStorage storage, SnapshotIngestion ingestion, RunEvidenceStore runEvidence,
-                       SnapshotSettings settings) {
+                       SnapshotSettings settings, ExecutionIdentifiers identifiers) {
         this.storage = storage;
         this.ingestion = ingestion;
         this.runEvidence = runEvidence;
         this.settings = settings;
+        this.identifiers = identifiers;
+    }
+
+    @PostMapping("/runs/{runId}/identity")
+    ExecutionIdentifiers.Identity registerExecution(@PathVariable("runId") UUID runId) {
+        return identifiers.register(runId);
+    }
+
+    @GetMapping("/runs/{reference}/identity")
+    ExecutionIdentifiers.Identity executionIdentity(@PathVariable("reference") String reference) {
+        return identifiers.find(reference);
+    }
+
+    @GetMapping("/execution-identities")
+    java.util.List<ExecutionIdentifiers.Identity> executionIdentities(@RequestParam("runId") java.util.List<UUID> runs) {
+        return identifiers.findAll(runs);
     }
 
     @GetMapping("/runs/{runId}/evidence")

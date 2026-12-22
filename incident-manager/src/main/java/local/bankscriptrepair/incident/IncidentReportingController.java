@@ -5,7 +5,6 @@ import java.security.MessageDigest;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.Map;
-import java.util.UUID;
 
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Value;
@@ -43,21 +42,22 @@ class IncidentReportingController {
             @RequestParam(name="from",required=false) String from,
             @RequestParam(name="to",required=false) String to,
             @RequestParam(name="limit",defaultValue="25") int limit,
-            @RequestParam(name="offset",defaultValue="0") int offset) {
+            @RequestParam(name="offset",defaultValue="0") int offset,
+            @RequestParam(name="q",required=false) String query) {
         authorize(request);
-        return noStore(reporting.page(bank,status,date(from),date(to),limit,offset));
+        return noStore(reporting.page(bank,status,date(from),date(to),limit,offset,query));
     }
 
     @GetMapping("/incidents/{id}")
-    ResponseEntity<Map<String,Object>> incident(HttpServletRequest request,@PathVariable("id") UUID id) {
+    ResponseEntity<Map<String,Object>> incident(HttpServletRequest request,@PathVariable("id") String id) {
         authorize(request);
-        return noStore(reporting.report(id));
+        return noStore(reporting.report(reporting.incidentUuid(id)));
     }
 
     @GetMapping("/incidents/{id}/timeline")
-    ResponseEntity<Map<String,Object>> timeline(HttpServletRequest request,@PathVariable("id") UUID id) {
+    ResponseEntity<Map<String,Object>> timeline(HttpServletRequest request,@PathVariable("id") String id) {
         authorize(request);
-        return noStore(reporting.timeline(id));
+        return noStore(reporting.timeline(reporting.incidentUuid(id)));
     }
 
     @GetMapping("/usage")
@@ -73,9 +73,9 @@ class IncidentReportingController {
     }
 
     @GetMapping(value="/incidents/{id}/markdown",produces="text/markdown;charset=UTF-8")
-    ResponseEntity<byte[]> markdown(HttpServletRequest request,@PathVariable("id") UUID id) {
+    ResponseEntity<byte[]> markdown(HttpServletRequest request,@PathVariable("id") String id) {
         authorize(request);
-        byte[] body=reporting.markdown(id).getBytes(StandardCharsets.UTF_8);
+        byte[] body=reporting.markdown(reporting.incidentUuid(id)).getBytes(StandardCharsets.UTF_8);
         return ResponseEntity.ok().contentType(new MediaType("text","markdown",StandardCharsets.UTF_8))
                 .header("Cache-Control","no-store")
                 .header("Content-Disposition","attachment; filename=incident-"+id+".md")

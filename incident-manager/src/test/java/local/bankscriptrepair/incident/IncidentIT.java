@@ -971,8 +971,12 @@ class IncidentIT {
                     new InvestigationController.Retry(request, providerFailure));
             assertEquals(200,repeated.statusCode(),repeated.body());
             assertEquals(retried.body(),repeated.body());
-            UUID attempt=FailureEvent.JSON.readValue(retried.body(),InvestigationQueue.Admission.class).job();
+            var admitted = FailureEvent.JSON.readValue(retried.body(),InvestigationQueue.Admission.class);
+            UUID attempt = admitted.job();
             assertNotEquals(original,attempt);
+            assertTrue(admitted.operationalId().matches("INV[0-9]{9,19}"));
+            assertNotEquals(admitted.operationalId(),db.sql("SELECT operational_id FROM investigation_job WHERE job_id=:job")
+                    .param("job",original).query(String.class).single());
             UUID otherRequest = request.equals(requestA) ? requestB : requestA;
             assertEquals(409,investigationRequest(base,"retry/"+original,INVESTIGATION_OPERATOR,null,
                     new InvestigationController.Retry(otherRequest, providerFailure)).statusCode());
@@ -990,8 +994,10 @@ class IncidentIT {
             var thirdResponse=investigationRequest(base,"retry/"+attempt,INVESTIGATION_OPERATOR,null,
                     new InvestigationController.Retry(requestC));
             assertEquals(200,thirdResponse.statusCode(),thirdResponse.body());
-            UUID third=FailureEvent.JSON.readValue(thirdResponse.body(),InvestigationQueue.Admission.class).job();
+            var successor = FailureEvent.JSON.readValue(thirdResponse.body(),InvestigationQueue.Admission.class);
+            UUID third = successor.job();
             assertNotEquals(attempt,third);
+            assertNotEquals(admitted.operationalId(),successor.operationalId());
             assertEquals(200,investigationRequest(base,"retry/"+attempt,INVESTIGATION_OPERATOR,null,
                     new InvestigationController.Retry(requestC)).statusCode());
             assertEquals(409,investigationRequest(base,"retry/"+attempt,INVESTIGATION_OPERATOR,null,
@@ -1333,6 +1339,9 @@ class IncidentIT {
                 var wireClaim = FailureEvent.JSON.readTree(claimed.body());
                 var repairContext = (tools.jackson.databind.node.ObjectNode) wireClaim.path("repair");
                 repairContext.set("findings", InvestigationContract.findingsWithDefaults(repairContext.path("findings")));
+                // The wire DTO omits null compatibility proof for non-accounts packages.
+                var packageNode = (tools.jackson.databind.node.ObjectNode) repairContext.path("taskPackage");
+                if (!packageNode.has("parserCompatibility")) packageNode.putNull("parserCompatibility");
                 var repairClaim = FailureEvent.JSON.treeToValue(wireClaim, InvestigationContract.RepairClaim.class);
                 var coding = repairClaim.claim();
                 var binding = new InvestigationQueue.RequestBinding(repairClaim.repair().taskPackage().packageDigest(),

@@ -55,28 +55,28 @@ class PatchReviewController {
     }
 
     @GetMapping("/{job}")
-    ResponseEntity<PatchReview.Detail> detail(@PathVariable("job") UUID job, HttpServletRequest request) {
+    ResponseEntity<PatchReview.Detail> detail(@PathVariable("job") String reference, HttpServletRequest request) {
         reviewer(request);
-        return InvestigationController.noStore(review.detail(job));
+        return InvestigationController.noStore(review.detail(review.candidateUuid(reference)));
     }
 
     @GetMapping("/{job}/patch")
-    ResponseEntity<byte[]> patch(@PathVariable("job") UUID job, HttpServletRequest request) {
+    ResponseEntity<byte[]> patch(@PathVariable("job") String reference, HttpServletRequest request) {
         reviewer(request);
-        var candidate = review.patch(job);
+        var candidate = review.patch(review.candidateUuid(reference));
         return ResponseEntity.ok().header("Cache-Control", "no-store")
                 .header("Content-Type", "application/octet-stream")
-                .header("Content-Disposition", "attachment; filename=\"repair-" + job + ".patch\"")
+                .header("Content-Disposition", "attachment; filename=\"repair-" + reference + ".patch\"")
                 .header("X-Patch-SHA256", candidate.diffSha256())
                 .header("X-Source-Commit", candidate.source().commit())
                 .body(candidate.diff().getBytes(StandardCharsets.UTF_8));
     }
 
     @GetMapping(value = "/{job}/source", produces = "text/plain;charset=UTF-8")
-    ResponseEntity<byte[]> source(@PathVariable("job") UUID job, @RequestParam("path") String path,
+    ResponseEntity<byte[]> source(@PathVariable("job") String reference, @RequestParam("path") String path,
                                   HttpServletRequest request) {
         reviewer(request);
-        var bytes = review.pinnedSource(job, path).getBytes(StandardCharsets.UTF_8);
+        var bytes = review.pinnedSource(review.candidateUuid(reference), path).getBytes(StandardCharsets.UTF_8);
         if (bytes.length > 262144) throw RepairQueue.invalid();
         return ResponseEntity.ok().header("Cache-Control", "no-store").body(bytes);
     }

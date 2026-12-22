@@ -102,9 +102,23 @@ class IncidentReportingIT {
             assertEquals(writesBefore,db.sql("SELECT (SELECT count(*) FROM incident)+(SELECT count(*) FROM investigation_turn) " +
                     "+(SELECT count(*) FROM patch_review)").query(Long.class).single());
 
+            String incidentDisplay = (String) incident.get("operationalId");
+            assertTrue(incidentDisplay.matches("INC[0-9]{9,19}"));
+            assertEquals(current, reporting.incidentUuid(incidentDisplay));
+            assertEquals(current, reporting.incidentUuid(current.toString()));
+            var candidate = candidates.stream().map(IncidentReportingIT::map)
+                    .filter(c -> currentCandidate.equals(c.get("job"))).findFirst().orElseThrow();
+            for (String reference : List.of(incidentDisplay, current.toString(), currentCandidate.toString(),
+                    (String) candidate.get("operationalId"), (String) map(validations.getFirst()).get("operationalId"))) {
+                assertEquals(List.of(current), reporting.page(null,null,null,null,25,0,reference)
+                        .items().stream().map(IncidentReporting.Summary::incident).toList());
+            }
+            assertEquals(0, reporting.page(null,null,null,null,25,0,"INC999999999").total());
+            assertThrows(ResponseStatusException.class, () -> reporting.page(null,null,null,null,25,0,"INC01"));
             var controller=new IncidentReportingController(reporting,TOKEN,"w".repeat(40));
-            assertThrows(ResponseStatusException.class,()->controller.incidents(request(null),null,null,null,null,25,0));
-            assertEquals(200,controller.incidents(request("Bearer "+TOKEN),null,null,null,null,25,0).getStatusCode().value());
+            assertThrows(ResponseStatusException.class,()->controller.incidents(request(null),null,null,null,null,25,0,incidentDisplay));
+            assertThrows(ResponseStatusException.class, ()->controller.incident(request(null),incidentDisplay));
+            assertEquals(200,controller.incidents(request("Bearer "+TOKEN),null,null,null,null,25,0,null).getStatusCode().value());
         }
     }
 
