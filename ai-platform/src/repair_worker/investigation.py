@@ -1,5 +1,7 @@
 """Read-only investigation graph. PostgreSQL checkpoints every accepted decision and tool receipt."""
 
+from . import telemetry
+
 import asyncio
 import copy
 import hashlib
@@ -284,6 +286,7 @@ class InvestigationApi:
                 or address.path not in ("", "/") or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token)):
             raise ValueError("Invalid loopback investigation configuration")
         self.repair = repair
+        self.telemetry_id = None
         self.http = httpx.AsyncClient(base_url=url.rstrip("/") + "/internal/v1/investigation/",
                                       timeout=httpx.Timeout(25, connect=3), trust_env=False, follow_redirects=False,
                                       headers={"Authorization": "Bearer " + token, "Accept-Encoding": "identity"})
@@ -293,12 +296,12 @@ class InvestigationApi:
             r"knowledge/[0-9a-f-]{36}/store", action)
         if not knowledge and action not in {"claim", "reserve", "record", "advance", "stop"}:
             raise ValueError("Unknown internal action")
-        headers = {}
+        headers = telemetry.headers()
         route = "java-repair/claim" if self.repair and action == "claim" else action
         if claim is not None:
             route = f"{UUID(claim['job'])}/{action}"
             lease = claim["lease"]
-            headers = {"Investigation-Lease": str(UUID(lease["key"])), "Investigation-Fence": str(int(lease["fence"]))}
+            headers.update({"Investigation-Lease": str(UUID(lease["key"])), "Investigation-Fence": str(int(lease["fence"]))})
         operation = "knowledge" if knowledge else action
         limit = {"knowledge": 24_576, "advance": ADVANCE_RESPONSE_BYTES, "claim": CLAIM_RESPONSE_BYTES}.get(
             operation, 8192)
@@ -308,6 +311,8 @@ class InvestigationApi:
         try:
             async with self.http.stream("POST", route, headers=headers, json=body) as response:
                 status = response.status_code
+                if action == "claim":
+                    self.telemetry_id = response.headers.get("x-repair-operational-id")
                 if status == 204:
                     return None
                 if status != 200 and not (status == 429 and action == "reserve"):
@@ -1153,20 +1158,22 @@ def build_graph(api, provider, *, repair=False, history=None):
         if (monotonic() - started > 5 or ticket["inputCap"] != INPUT_CAP or ticket["outputCap"] != OUTPUT_CAP
                 or ticket["step"] != state["last_step"] + 1):
             raise ApiFailure(503)
-        try:
-            async with asyncio.timeout(45):
-                reply = await provider.complete(state["claim"]["model"], system, context,
-                                                decision_schema, OUTPUT_CAP)
-        except TimeoutError:
-            reply = Reply("RETRYABLE", diagnostic="PROVIDER_TIMEOUT")
-        except Exception as error:
-            # Keep a deterministic fixture or provider bug from killing the
-            # durable worker with an unsettled reservation. Log only the
-            # exception type; request bodies and evidence stay private.
-            print(f"investigation provider exception type={type(error).__name__}", flush=True)
-            fixture = os.environ.get("AI_EXECUTION_MODE", "offline") == "offline"
-            reply = Reply("PROVIDER_FAILED", diagnostic="OFFLINE_FIXTURE_FAILURE" if fixture
-                          else "PROVIDER_PROTOCOL")
+        with telemetry.span("model.dispatch") as model_span:
+            try:
+                async with asyncio.timeout(45):
+                    reply = await provider.complete(state["claim"]["model"], system, context,
+                                                    decision_schema, OUTPUT_CAP)
+            except TimeoutError:
+                reply = Reply("RETRYABLE", diagnostic="PROVIDER_TIMEOUT")
+            except Exception as error:
+                # Keep a deterministic fixture or provider bug from killing the
+                # durable worker with an unsettled reservation. Log only the
+                # exception type; request bodies and evidence stay private.
+                print(f"investigation provider exception type={type(error).__name__}", flush=True)
+                fixture = os.environ.get("AI_EXECUTION_MODE", "offline") == "offline"
+                reply = Reply("PROVIDER_FAILED", diagnostic="OFFLINE_FIXTURE_FAILURE" if fixture
+                              else "PROVIDER_PROTOCOL")
+            model_span.outcome = "ok" if reply.outcome == "SUCCESS" else "failed"
         action = None
         outcome, diagnostic = reply.outcome, reply.diagnostic
         if isinstance(api, InvestigationApi) and (reply.request_id is not None or diagnostic is not None):
@@ -1276,7 +1283,9 @@ async def investigate_once(api, provider, *, repair=False, embedding=None):
             raise failure from error
         raise ApiFailure(422, "INVALID_RESTORED_STATE") from error
     history = History(api, embedding) if embedding else None
-    with tracing_context(enabled=False):
+    with tracing_context(enabled=False), telemetry.span(
+            "coding.run" if repair else "investigation.run", link=telemetry.anchor("agent", claim["job"]),
+            operational_id=getattr(api, "telemetry_id", None), entity=claim["job"]):
         state = await build_graph(api, provider, repair=repair, history=history).ainvoke(
             {"claim": claim, "turns": claim["turns"], "next": "", "last_step": claim["lastStep"],
              "correction": claim.get("correction")},

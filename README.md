@@ -384,3 +384,9 @@ technical details and tooltips, and existing UUID API clients continue to work.
 Run `./run.sh operational-ids test` for the isolated PostgreSQL migration,
 concurrency, and restart checks. The default paid-call-free demo checks all seven
 ID types and dashboard navigation as part of its existing stages.
+
+### Local observability
+
+Use `./run.sh up --observability` to start the optional Collector, Prometheus,
+Grafana, and Jaeger services. `./run.sh demo --observability` verifies the
+telemetry with the offline fixture workflow. [Local observability](docs/observability.md)

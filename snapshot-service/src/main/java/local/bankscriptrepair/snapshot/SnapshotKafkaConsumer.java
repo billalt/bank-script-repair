@@ -1,5 +1,6 @@
 package local.bankscriptrepair.snapshot;
 
+import local.bankscriptrepair.observability.RepairTelemetry;
 import local.bankscriptrepair.hintsdk.SnapshotKafkaEvents;
 import local.bankscriptrepair.hintsdk.RunEvidence;
 
@@ -49,19 +50,29 @@ final class SnapshotKafkaConsumer {
     }
 
     void consume(ConsumerRecord<String, byte[]> record, Acknowledgment acknowledgment) {
-        try {
+        var header = record.headers().lastHeader("traceparent");
+        byte[] context = header == null || !RepairTelemetry.enabled() ? null : header.value();
+        var parent = context == null || context.length != 55 ? null
+                : RepairTelemetry.parse(new String(context, java.nio.charset.StandardCharsets.US_ASCII));
+        try (var span = RepairTelemetry.linked("kafka.evidence.consume", parent)) {
             try {
                 if (RunEvidence.OBSERVED.equals(record.topic())) {
                     var manifest = SnapshotIngestion.decodeRunEvidence(record.value());
                     if (manifest == null || !manifest.run().bankId().equals(record.key())) throw SnapshotFailure.invalid();
+                    span.identity(null, manifest.run().runId());
                     runEvidence.store(manifest);
                 } else {
                     var event = SnapshotIngestion.decodeObservation(record.topic(), record.value());
                     if (event == null || !event.matchesIdentity(record.key())) throw SnapshotFailure.invalid();
+                    span.identity(null, event.observation().run().runId());
                     ingestion.store(event.observation(), true, event.failureContext());
                 }
             } catch (SnapshotFailure failure) {
-                if (!failure.status.is4xxClientError()) throw failure;
+                if (!failure.status.is4xxClientError()) {
+                    span.outcome("retry");
+                    throw failure;
+                }
+                span.outcome("rejected");
                 reject(record, failure.code);
             }
         } catch (RuntimeException | ExecutionException | TimeoutException error) {

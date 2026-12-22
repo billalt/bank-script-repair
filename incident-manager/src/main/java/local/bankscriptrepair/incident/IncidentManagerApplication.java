@@ -16,6 +16,11 @@ import local.bankscriptrepair.incident.ActivationLedger.Slot;
 @SpringBootApplication
 @EnableScheduling
 public class IncidentManagerApplication {
+    @org.springframework.context.annotation.Bean
+    jakarta.servlet.Filter repairTelemetryHttp() {
+        return new local.bankscriptrepair.observability.RepairTelemetryHttp();
+    }
+
     public static void main(String[] args) {
         if (args.length > 0 && args[0].equals("redrive")) {
             System.exit(IncidentRedrive.run(args));

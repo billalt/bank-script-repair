@@ -71,3 +71,11 @@ For a root investigation that ended `EXPIRED` or `ABSTAINED`, sign in as **opera
 - The local publisher makes a local repair branch and fake pull request record; it never contacts GitHub.
 - Normalization beyond existing configured policy remains optional. Classification is artifact-scoped; missing source-step metadata is resolved only when the release catalog has one unambiguous operation/failure-category rule.
 - Worker process readiness is reported by the managed process owner. The dashboard does not claim container or model-level health beyond available probes.
+
+### Local observability
+
+Start the optional local stack with `./run.sh up --observability` alongside
+normal mode flags. Use `./run.sh status` for the Grafana, Prometheus and Jaeger
+URLs, and `./run.sh logs collector` for collector diagnostics. The managed
+profile keeps JSON workflow events in its private `telemetry` directory.
+[Configuration and verification](observability.md)

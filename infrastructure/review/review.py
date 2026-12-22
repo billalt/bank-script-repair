@@ -22,11 +22,15 @@ class Client:
         self.port, self.token = port, token
 
     def call(self, path="", *, method="GET", data=None, binary=False):
+        traces = {}
+        if os.environ.get("C19_ENDPOINT"):
+            from repair_worker import telemetry
+            traces = telemetry.headers()
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
             connection.request(method, "/internal/v1/review" + ("/" + path if path else ""),
                                body=None if data is None else json.dumps(data),
-                               headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+                               headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json", **traces})
             response = connection.getresponse()
             if response.status == 204:
                 return None

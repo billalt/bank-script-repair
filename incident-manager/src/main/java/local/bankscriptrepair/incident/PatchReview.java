@@ -2,6 +2,8 @@ package local.bankscriptrepair.incident;
 
 import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
+import local.bankscriptrepair.observability.RepairTelemetry;
+
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -322,6 +324,16 @@ class PatchReview {
     private static void requireDiff(String diff, String sha) {
         if (diff == null || !FailureEvent.digest(diff.getBytes(StandardCharsets.UTF_8)).equals(sha))
             throw RepairQueue.conflict();
+    }
+
+    void observe(String event, UUID job, String linkType, UUID linkId, String outcome) {
+        if (!RepairTelemetry.enabled()) return;
+        try (var span = RepairTelemetry.linked(event, RepairTelemetry.anchor(linkType, linkId))) {
+            span.identity(identifiers.display(OperationalIds.Kind.CANDIDATE, job), job);
+            span.outcome(outcome);
+        } catch (RuntimeException ignored) {
+            // The authoritative decision or publication is independent of telemetry.
+        }
     }
 
     private String candidateHash(UUID job) {

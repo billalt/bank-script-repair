@@ -9,8 +9,11 @@ import re
 from time import sleep
 import uuid
 
+from repair_worker import telemetry
+
 import accounts_validation
-from worker import ROOT, request, validate
+from managed_transport import request
+from worker import ROOT, validate
 
 
 def main():
@@ -33,22 +36,26 @@ def main():
         if job is not None:
             candidate = job["candidate"]
             job_id = str(uuid.UUID(candidate["job"]))
-            def progress(stage):
-                request(options.port, token, job_id + "/progress", {"key": job["key"], "stage": stage})
+            with telemetry.span("validation.run", link=telemetry.anchor("candidate", job_id),
+                                entity=job_id) as validation_span:
+                def progress(stage):
+                    request(options.port, token, job_id + "/progress", {"key": job["key"], "stage": stage})
 
-            if job["profile"] == "ACCOUNTS":
-                report = accounts_validation.validate(candidate, options, progress)
-            else:
-                report = validate(candidate, job["profile"], options, progress)
-            for attempt in range(3):
-                try:
-                    result = request(options.port, token, job_id + "/finish", {"key": job["key"], "report": report})
-                    break
-                except (OSError, http.client.HTTPException):
-                    if attempt == 2:
-                        raise
-                    sleep(.5)
-            print(json.dumps({"job": job_id, "state": result["state"], **report}), flush=True)
+                if job["profile"] == "ACCOUNTS":
+                    report = accounts_validation.validate(candidate, options, progress)
+                else:
+                    report = validate(candidate, job["profile"], options, progress)
+                for attempt in range(3):
+                    try:
+                        result = request(options.port, token, job_id + "/finish", {"key": job["key"], "report": report})
+                        break
+                    except (OSError, http.client.HTTPException):
+                        if attempt == 2:
+                            raise
+                        sleep(.5)
+                validation_span.operational_id = result.get("operationalId")
+                validation_span.outcome = "ok" if result["state"] == "PASSED" else "failed"
+                print(json.dumps({"job": job_id, "state": result["state"], **report}), flush=True)
         if options.once:
             return
         if job is None:

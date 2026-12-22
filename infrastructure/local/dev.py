@@ -1,5 +1,6 @@
 """Local development stack. All mutable state belongs to one checkout and profile."""
 import argparse
+import observability
 import ast
 import base64
 from contextlib import ExitStack
@@ -43,9 +44,9 @@ SCRIPT_MODULE = "bank-scripts/mock-bank-v1"
 # Maven may rebuild upstream modules in the selected reactor. Only selected
 # outputs are promoted into the local cache.
 BUILD_GROUPS = {
-    "snapshot-service": ("snapshot-service", "hintsdk", API),
-    "incident-manager": ("incident-manager", "hintsdk", API),
-    "ngwi-simulator": ("ngwi-simulator", "ngwi-worker", "hintsdk", API),
+    "snapshot-service": ("snapshot-service", "hintsdk", API, "infrastructure/observability/java"),
+    "incident-manager": ("incident-manager", "hintsdk", API, "infrastructure/observability/java"),
+    "ngwi-simulator": ("ngwi-simulator", "ngwi-worker", "hintsdk", API, "infrastructure/observability/java"),
     "worker-context": ("ngwi-worker", "hintsdk", API),
     "bank-script": (SCRIPT_MODULE, "hintsdk", API),
 }
@@ -277,6 +278,8 @@ class DockerNetworkPoolExhausted(OSError):
 
 class Stack:
     def __init__(self, state, project, isolated=False, requested_mode=None):
+        self.observability_ports = None
+        self.enable_observability = False
         self.state = state
         self.project = project
         self.isolated = isolated
@@ -1169,6 +1172,10 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         }
 
     def start(self, name, command, environment, inputs, cwd=ROOT):
+        environment = {**environment, **observability.environment(self, name)}
+        if self.observability_ports and name in ("bank", "dashboard"):
+            environment["PYTHONPATH"] = os.pathsep.join((str(ROOT / "ai-platform/src"), str(observability.FILES)))
+            inputs = [*inputs, observability.FILES / "bank_asgi.py", ROOT / "ai-platform/src/repair_worker/telemetry.py"]
         spec_path = self.state / (name + ".launch")
         spec = {"command": [str(arg) for arg in command], "cwd": str(cwd), "environment": environment}
         spec["fingerprint"] = fingerprint(inputs, json.dumps(spec, sort_keys=True))
@@ -1265,6 +1272,11 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         self.certificates()
         print("Starting Redis, PostgreSQL, MinIO and Kafka", flush=True)
         self.infrastructure()
+        try:
+            self.observability_ports = observability.start(self, self.enable_observability or os.getenv("DEV_OBSERVABILITY") == "on")
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            print("Optional observability unavailable; application startup continues.", flush=True)
+            self.observability_ports = None
         self.build(rebuild)
         self.dashboard_build()
         policy_inputs = self.prepare_normalization_policies()
@@ -1283,9 +1295,11 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             self.select_managed_artifact()
             release_inputs = self.prepare_managed_release()
         base_environment = self.ai_worker_environment() if not self.isolated else None
-        self.start("bank", [self.venv / "bin/python", "-m", "uvicorn", "app.accounts_server:app", "--host", "127.0.0.1",
+        bank_entry = "bank_asgi:app" if self.observability_ports else "app.accounts_server:app"
+        bank_log = ["--no-access-log"] if self.observability_ports else []
+        self.start("bank", [self.venv / "bin/python", "-m", "uvicorn", bank_entry, "--host", "127.0.0.1",
                             "--port", self.ports["bank"], "--ssl-certfile", self.cert / "server.crt",
-                            "--ssl-keyfile", self.cert / "server.key", "--no-proxy-headers"],
+                            "--ssl-keyfile", self.cert / "server.key", "--no-proxy-headers", *bank_log],
                    {"MOCK_BANK_SESSION_SECRET": self.env["MOCK_BANK_SESSION_SECRET"]},
                    [BANK / "app", BANK / "pyproject.toml", BANK / "uv.lock", BANK / ".python-version",
                     self.venv / "pyvenv.cfg", self.cert / "server.crt", self.cert / "server.key"], BANK)
@@ -1523,6 +1537,10 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
 
     def down(self):
         if self.setup():
+            try:
+                observability.stop(self)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                print("Optional observability did not stop cleanly.", flush=True)
             for service in reversed(HOST_SERVICES):
                 self.stop_service(service)
             if self.isolated:
@@ -1550,8 +1568,14 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                 ready = False
             location = self.url(name) if name in self.ports else "managed process"
             print(f"{name}: " + (f"ready at {location}" if ready else ("unready" if owned else "stopped")))
+        observability.status(self)
 
     def logs(self, service):
+        if service in observability.SERVICES:
+            config = observability.settings(self)
+            if config:
+                print(observability.compose(self, config, "logs", "--tail", "100", service, capture=True))
+            return
         if service in SERVICES:
             if self.setup():
                 output = self.compose("logs", "--no-color", "--tail", "100", service, capture=True)
@@ -1870,9 +1894,10 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
 def main():
     parser = argparse.ArgumentParser(prog="./dev.sh")
     parser.add_argument("command", choices=("up", "down", "restart", "status", "logs", "test", "activate"))
-    parser.add_argument("service", choices=("setup", *SERVICES, *HOST_SERVICES), nargs="?")
+    parser.add_argument("service", choices=("setup", *SERVICES, *HOST_SERVICES, *observability.SERVICES), nargs="?")
     parser.add_argument("--rebuild", action="store_true")
     parser.add_argument("--live-ai", action="store_true", help="Explicitly enable bounded OpenAI worker execution")
+    parser.add_argument("--observability", action="store_true", help="Start the local observability stack")
     parser.add_argument("--revision", help="Full immutable artifact digest for explicit script activation")
     args = parser.parse_args()
     if (args.service and args.command != "logs" or args.rebuild and args.command != "up"
@@ -1891,6 +1916,7 @@ def main():
         project = "ngwi-test-" + secrets.token_hex(5)
         base = base.parent / project
     stack = Stack(base, project, testing, "live" if args.live_ai else None)
+    stack.enable_observability = args.observability
     # Maven's target directories are shared between profiles in one checkout.
     lock_dir = ROOT / ".local"
     lock_dir.mkdir(mode=0o700, exist_ok=True)

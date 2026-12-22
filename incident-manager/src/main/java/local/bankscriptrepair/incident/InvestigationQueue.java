@@ -1,5 +1,6 @@
 package local.bankscriptrepair.incident;
 
+import local.bankscriptrepair.observability.RepairTelemetry;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -317,12 +318,20 @@ class InvestigationQueue {
             if (!stored.verifies(job.parent(), job.pin(), findings, packet)) throw RepairQueue.conflict();
             return stored;
         }
+        try (var span = RepairTelemetry.linked("coding.package", RepairTelemetry.anchor("agent", job.parent()))) {
+            return storePackage(job, packet, findings, parent, span);
+        }
+    }
+
+    private CodingTaskPackage storePackage(Job job, InvestigationEvidence.Packet packet, Findings findings, List<Turn> parent,
+                                           RepairTelemetry.Span span) {
         var task = CodingTaskPackage.prepare(job.parent(), job.pin(), findings, packet, parent, evidence);
         String display = jdbc.sql("""
                 INSERT INTO coding_task_package(package_id,coding_job,investigation_id,package_digest,manifest)
                 VALUES (:package,:job,:investigation,:digest,CAST(:manifest AS jsonb)) RETURNING operational_id
                 """).param("package", task.packageId()).param("job", job.id()).param("investigation", job.parent())
                 .param("digest", task.packageDigest()).param("manifest", FailureEvent.JSON.writeValueAsString(task)).query(String.class).single();
+        span.identity(display, task.packageId());
         LOG.info("component=incident-manager operation=prepare-package packageId={} operationalId={} codingJobId={}",
                 task.packageId(), display, job.id());
         return task;
@@ -591,6 +600,10 @@ class InvestigationQueue {
                     RETURNING operational_id
                     """).param("id", job.id()).param("candidate", FailureEvent.JSON.writeValueAsString(candidate))
                     .query(String.class).single();
+            try (var span = RepairTelemetry.anchorSpan("candidate.create", "candidate", job.id(),
+                    RepairTelemetry.anchor("agent", job.id()))) {
+                span.identity(display, job.id());
+            }
             LOG.info("component=incident-manager operation=create-candidate codingJobId={} operationalId={}",
                     job.id(), display);
         } else {
@@ -722,6 +735,28 @@ class InvestigationQueue {
         owns(id, lease);
         require(reason != null);
         finish(id, "BLOCKED", reason.name(), null);
+    }
+
+    String observeClaim(UUID id, long fence) {
+        if (!RepairTelemetry.enabled()) return null;
+        try {
+            var row = jdbc.sql("SELECT operational_id,incident_id FROM investigation_job WHERE job_id=:id")
+                    .param("id", id).query((r,n) -> Map.entry(r.getString(1),r.getObject(2, UUID.class))).single();
+            if (fence == 1) {
+                try (var span = RepairTelemetry.anchorSpan("agent.claim", "agent", id,
+                        RepairTelemetry.anchor("incident", row.getValue()))) {
+                    span.identity(row.getKey(), id);
+                }
+            } else {
+                try (var span = RepairTelemetry.linked("agent.reclaim", RepairTelemetry.anchor("agent", id))) {
+                    span.identity(row.getKey(), id);
+                    span.outcome("retry");
+                }
+            }
+            return row.getKey();
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
     }
 
     String operationalId(UUID id) {

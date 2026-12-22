@@ -1,5 +1,6 @@
 package local.bankscriptrepair.incident;
 
+import local.bankscriptrepair.observability.RepairTelemetry;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.HashMap;
@@ -160,6 +161,7 @@ final class IncidentConsumer implements SmartLifecycle, HealthIndicator {
                 client.resume(ready);
                 ready.forEach(retries::remove);
             }
+            observeLag(client);
             for (var record : client.poll(Duration.ofMillis(250))) {
                 if (!running) return;
                 var partition = new TopicPartition(record.topic(), record.partition());
@@ -176,12 +178,42 @@ final class IncidentConsumer implements SmartLifecycle, HealthIndicator {
         }
     }
 
-    private boolean handled(ConsumerRecord<String, byte[]> record) throws InterruptedException {
+    private volatile long observedLag = -1;
+    private long lastLagSample;
+
+    long observedLag() { return observedLag; }
+
+    private void observeLag(org.apache.kafka.clients.consumer.Consumer<String, byte[]> client) {
+        if (!RepairTelemetry.enabled() || System.nanoTime() - lastLagSample < TimeUnit.SECONDS.toNanos(5)) return;
+        lastLagSample = System.nanoTime();
         try {
+            observedLag = client.metrics().entrySet().stream()
+                    .filter(entry -> entry.getKey().name().equals("records-lag-max"))
+                    .map(entry -> entry.getValue().metricValue())
+                    .filter(Number.class::isInstance).map(Number.class::cast)
+                    .mapToLong(Number::longValue).max().orElse(-1);
+        } catch (RuntimeException unavailable) {
+            observedLag = -1;
+        }
+    }
+
+    private boolean handled(ConsumerRecord<String, byte[]> record) throws InterruptedException {
+        var header = record.headers().lastHeader("traceparent");
+        byte[] context = header == null || !RepairTelemetry.enabled() ? null : header.value();
+        var parent = context == null || context.length != 55 ? null
+                : RepairTelemetry.parse(new String(context, java.nio.charset.StandardCharsets.US_ASCII));
+        try (var span = RepairTelemetry.linked("kafka.failure.consume", parent)) {
             try {
                 var event = FailureEvent.decode(record.topic(), record.key(), record.value());
-                intake.accept(event, new IncidentIntake.Source(record.topic(), record.partition(), record.offset()));
+                span.identity(null, event.runId());
+                try {
+                    intake.accept(event, new IncidentIntake.Source(record.topic(), record.partition(), record.offset()));
+                } catch (RuntimeException error) {
+                    span.outcome("retry");
+                    throw error;
+                }
             } catch (Rejected rejected) {
+                span.outcome("rejected");
                 var rejection = RejectionRecord.from(record, rejected.reason);
                 publishing.send(IncidentPublishing.DLQ, rejection.eventId(), FailureEvent.JSON.writeValueAsBytes(rejection));
             }

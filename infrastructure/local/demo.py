@@ -1,6 +1,7 @@
 """Real local POC workflow. Only model responses and GitHub are simulated by default."""
 
 import argparse
+import observability
 import asyncio
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -31,7 +32,8 @@ sys.path.append(str(ROOT / "ai-platform/tests"))
 from investigation_comparison import usage_usd
 from publisher import LocalPulls, PublishError, git, publish_one
 from review import Client
-from worker import POMS, TREE, expected_snapshot, request as validation_request, validate
+from managed_transport import request as validation_request
+from worker import POMS, TREE, expected_snapshot, validate
 
 from demo_models import CompactRepairFixture, InvestigationFixture
 from repair_worker.investigation import InvestigationApi, investigate_once
@@ -466,9 +468,13 @@ def validate_job(stack, job, images, details):
     key = claim["key"]
     options = SimpleNamespace(repo=ROOT, manifests=stack.release, repository="bank-script-repair",
                               bank_image=images[0], java_image=images[1], seconds=240)
-    result = validate(claim["candidate"], claim["profile"], options, progress=lambda stage: validation_request(
-        port, token, job + "/progress", {"key": key, "stage": stage}))
-    state = validation_request(port, token, job + "/finish", {"key": key, "report": result})
+    from repair_worker import telemetry
+    with telemetry.span("validation.run", link=telemetry.anchor("candidate", job), entity=job) as event:
+        result = validate(claim["candidate"], claim["profile"], options, progress=lambda stage: validation_request(
+            port, token, job + "/progress", {"key": key, "stage": stage}))
+        state = validation_request(port, token, job + "/finish", {"key": key, "report": result})
+        event.operational_id = state.get("operationalId")
+        event.outcome = "ok" if state["state"] == "PASSED" else "failed"
     details.update(candidate=job, validation=state["run"], result=result["code"], checks=result["passed"])
     require(state["approvalEligible"], f"C12 rejected the patch at {result['stage']} with {result['code']}")
     return state
@@ -483,6 +489,11 @@ def workflow(stack, report, live, cleanup):
             if not stack.reclaim_test_networks():
                 raise
             stack.up()
+        if stack.enable_observability:
+            require(stack.observability_ports is not None, "C19 observability did not start")
+            from repair_worker import telemetry
+            os.environ.update(observability.environment(stack, "offline-demo"))
+            telemetry.configure()
     with report.stage("synthetic activation") as info:
         cleanup["layout"] = layout(stack)
         layout(stack, "v1")
@@ -908,6 +919,11 @@ def c16_reporting_demo(stack, investigation_base, operator, images, c15, info, r
                     "Stale approval was not rejected with HTTP 409")
         info.update(manualRevision=revision_id, validation=revision_status["state"],
                     rejection=rejected["decision"], staleApproval="HTTP 409", publicationRetry="passed")
+        if stack.enable_observability:
+            from observability_verify import verify_demo
+            evidence = verify_demo(stack, incident, incident_data["failureObservation"]["run"],
+                                   stack.state / "observability-report.json")
+            info.update(observability=evidence)
 
 
 def run_dashboard_browser(stack, phase, candidate, incident, candidate_hash):
@@ -957,8 +973,11 @@ def configuration(live):
 def main():
     parser = argparse.ArgumentParser(prog="./run.sh demo", description=__doc__)
     parser.add_argument("--live-ai", action="store_true")
+    parser.add_argument("--observability", action="store_true")
     parser.add_argument("--local-knowledge", action="store_true", help="Use the prepared local embedding model")
     args = parser.parse_args()
+    if args.observability and args.live_ai:
+        parser.error("The observability demo uses offline fixtures only")
     signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
     project = "ngwi-test-" + secrets.token_hex(5)
     state = ROOT / ".local" / project
@@ -975,6 +994,7 @@ def main():
                 settings["local_knowledge"] = args.local_knowledge
                 info.update(source=settings["source"], live=args.live_ai)
                 stack = DemoStack(state, project, settings)
+                stack.enable_observability = args.observability
             workflow(stack, report, args.live_ai, cleanup)
         except (Exception, KeyboardInterrupt):
             pass

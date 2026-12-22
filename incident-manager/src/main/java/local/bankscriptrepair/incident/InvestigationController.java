@@ -1,6 +1,7 @@
 package local.bankscriptrepair.incident;
 
 import java.io.IOException;
+import local.bankscriptrepair.observability.RepairTelemetry;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Map;
@@ -157,7 +158,15 @@ class InvestigationController {
     @PostMapping("/knowledge/{id}/store")
     ResponseEntity<?> storeKnowledge(@PathVariable("id") UUID id, HttpServletRequest request) {
         authorize(request, worker);
-        return noStore(Map.of("stored", knowledge().store(id, body(request, RepairKnowledge.Store.class, 16384))));
+        boolean stored = knowledge().store(id, body(request, RepairKnowledge.Store.class, 16384));
+        if (stored && RepairTelemetry.enabled()) {
+            try (var span = RepairTelemetry.linked("knowledge.indexed", RepairTelemetry.anchor("candidate", id))) {
+                span.identity(identifiers.display(OperationalIds.Kind.CANDIDATE, id), id);
+            } catch (RuntimeException ignored) {
+                // A successful knowledge write is already durable.
+            }
+        }
+        return noStore(Map.of("stored", stored));
     }
 
     @PostMapping("/{id}/knowledge")
@@ -250,11 +259,15 @@ class InvestigationController {
         }
     }
 
-    private static ResponseEntity<byte[]> claimResponse(Object claim) {
+    private ResponseEntity<byte[]> claimResponse(Object claim) {
         byte[] encoded = FailureEvent.JSON.writeValueAsBytes(claim);
         if (encoded.length > CLAIM_RESPONSE_BYTES)
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "TRANSPORT_RESPONSE_LIMIT");
-        return jsonResponse(encoded);
+        var job = claim instanceof InvestigationContract.RepairClaim coding ? coding.claim() : (InvestigationContract.Claim) claim;
+        String display = queue.observeClaim(job.job(), job.lease().fence());
+        if (display == null) return jsonResponse(encoded);
+        return ResponseEntity.ok().contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                .header("Cache-Control", "no-store").header("X-Repair-Operational-Id", display).body(encoded);
     }
 
     private static ResponseEntity<byte[]> jsonResponse(byte[] encoded) {

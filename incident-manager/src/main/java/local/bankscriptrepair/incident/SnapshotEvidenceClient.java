@@ -1,5 +1,6 @@
 package local.bankscriptrepair.incident;
 
+import local.bankscriptrepair.observability.RepairTelemetry;
 import java.io.ByteArrayOutputStream;
 import java.net.ProxySelector;
 import java.net.URI;
@@ -191,8 +192,11 @@ final class SnapshotEvidenceClient implements AutoCloseable {
     }
 
     private Optional<HttpResponse<byte[]>> requestResponse(String path, int limit) throws InterruptedException {
-        var request = HttpRequest.newBuilder(URI.create(base.toASCIIString() + path)).timeout(REQUEST_TIMEOUT)
-                .header("Authorization", "Bearer " + token).GET().build();
+        var builder = HttpRequest.newBuilder(URI.create(base.toASCIIString() + path)).timeout(REQUEST_TIMEOUT)
+                .header("Authorization", "Bearer " + token);
+        String trace = RepairTelemetry.header();
+        if (trace != null) builder.header("traceparent", trace);
+        var request = builder.GET().build();
         var pending = http.sendAsync(request, info -> info.statusCode() == 200 ? new LimitedBody(limit)
                 : HttpResponse.BodySubscribers.replacing(new byte[0]));
         try {

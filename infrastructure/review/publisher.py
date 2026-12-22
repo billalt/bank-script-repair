@@ -249,6 +249,17 @@ def publish_one(api, config):
     claim = api.call("publisher/claim", method="POST")
     if claim is None:
         return None
+    if not os.environ.get("C19_ENDPOINT"):
+        return publish_claim(api, config, claim)
+    from repair_worker import telemetry
+    job = claim["candidate"]["job"]
+    with telemetry.span("publisher.run", link=telemetry.anchor("candidate", job), entity=job) as event:
+        result = publish_claim(api, config, claim)
+        event.outcome = "ok" if result["publicationState"] == "PUBLISHED" else "failed"
+        return result
+
+
+def publish_claim(api, config, claim):
     job = str(uuid.UUID(claim["candidate"]["job"]))
     path = f"publisher/{job}/"
     lease = {"key": claim["key"]}

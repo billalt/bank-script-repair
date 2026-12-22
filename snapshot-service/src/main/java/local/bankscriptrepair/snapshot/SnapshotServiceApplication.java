@@ -9,6 +9,11 @@ import software.amazon.awssdk.services.s3.S3Client;
 @SpringBootApplication
 @EnableConfigurationProperties(SnapshotSettings.class)
 public class SnapshotServiceApplication {
+    @org.springframework.context.annotation.Bean
+    jakarta.servlet.Filter repairTelemetryHttp() {
+        return new local.bankscriptrepair.observability.RepairTelemetryHttp();
+    }
+
     public static void main(String[] args) {
         if (args.length > 0 && "redrive".equals(args[0])) {
             int status = SnapshotDlqRedrive.run(args, System.getenv(), System.out, System.err);

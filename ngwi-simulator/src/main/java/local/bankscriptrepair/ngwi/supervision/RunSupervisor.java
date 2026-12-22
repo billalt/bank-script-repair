@@ -1,5 +1,6 @@
 package local.bankscriptrepair.ngwi.supervision;
 
+import local.bankscriptrepair.observability.RepairTelemetry;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -222,10 +223,14 @@ public final class RunSupervisor implements AutoCloseable {
             deadline = Deadline.after(executionTimeout);
             active.put(run, Thread.currentThread());
         }
-        try (var evidence = new RunSnapshotDelivery(evidencePolicy, snapshotSampler, cleanupTimeout,
+        try (var span = RepairTelemetry.anchorSpan("script.execute", "run", run, null);
+             var evidence = new RunSnapshotDelivery(evidencePolicy, snapshotSampler, cleanupTimeout,
                 evidenceInbox::offer, snapshotDispatch)) {
             ScriptRegistration registration = registry.resolve(request.bankId(), request.scriptVersion());
-            return Optional.of(execute(run, registration, Objects.requireNonNull(config.apply(registration)), deadline, evidence));
+            span.identity(null, run);
+            var result = execute(run, registration, Objects.requireNonNull(config.apply(registration)), deadline, evidence);
+            span.outcome(result.status().name().equals("SUCCESS") ? "ok" : "failed");
+            return Optional.of(result);
         } finally {
             synchronized (gate) {
                 active.remove(run);

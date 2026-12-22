@@ -1,0 +1,52 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        max_request_body_size: 131072
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 145
+    spike_limit_mib: 25
+  batch:
+    timeout: 1s
+    send_batch_size: 128
+    send_batch_max_size: 256
+connectors:
+  spanmetrics:
+    namespace: repair_workflow
+    aggregation_cardinality_limit: 512
+    metrics_flush_interval: 5s
+    metrics_expiration: 30m
+    resource_metrics_key_attributes: [service.name]
+    histogram:
+      unit: s
+    dimensions:
+      - name: repair.outcome
+        default: unknown
+exporters:
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+    sending_queue:
+      queue_size: 128
+    retry_on_failure:
+      max_interval: 5s
+      max_elapsed_time: 10s
+  prometheus:
+    endpoint: 0.0.0.0:9464
+    metric_expiration: 30m
+    resource_to_telemetry_conversion:
+      enabled: false
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp/jaeger, spanmetrics]
+    metrics:
+      receivers: [otlp, spanmetrics]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus]

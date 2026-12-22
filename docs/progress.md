@@ -1,5 +1,12 @@
 # Project progress
 
+### C19 · Local observability · 2026-12-22
+
+- Added optional digest-pinned OpenTelemetry Collector, Jaeger, Prometheus and Grafana services under the managed lifecycle. The default profile has no external telemetry exporter. Grafana provisions six dashboards and all monitoring interfaces bind to loopback.
+- Added bounded Java and Python telemetry, W3C HTTP and Kafka propagation, and correlation links across durable queue stages. Workflow JSON logs use a strict field allowlist and rotate independently of legacy diagnostics. Prometheus exposes bounded span metrics and read-only aggregates from existing workflow and accounting state.
+- Preserved the pinned bank artifact and validation profiles. Validation telemetry runs around the trusted checker, which retains its original digest. The offline demo verifies real trace export, span links, dashboard provisioning, redaction, budget reporting and recovery after a local collector interruption.
+- Verification passed all 25 offline demo stages, 89 AI-platform tests, 12 validator tests, 21 dashboard tests, nine gateway tests, and the dashboard build. The demonstration used zero paid calls. Managed lifecycle, PostgreSQL reporting, Kafka transport recovery, and pgvector knowledge integration also passed.
+
 ### C18 · Operational identifiers · 2026-12-22
 
 - Added permanent operational identifiers for incidents, investigation and coding jobs, coding packages, repair candidates, validation runs, and script executions. V26 and V7 backfill existing UUID-keyed records and preserve distinct IDs for retries and revalidations.

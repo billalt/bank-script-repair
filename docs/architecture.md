@@ -1024,3 +1024,14 @@ boundaries. The Incidents search accepts complete identifiers, including those o
 related jobs, packages, candidates, validations, and evidence runs. Mutation
 requests continue to use UUIDs so retries and approvals keep their existing
 identity and authorization checks.
+
+### C19 observability
+
+The managed observability profile keeps OTLP delivery outside the repair critical
+path. It compiles common instrumentation into the host Java services rather than
+the pinned bank artifact. Java and Python emit fixed-name spans with W3C HTTP
+propagation and Kafka header propagation. Existing durable entity UUIDs anchor
+links across queue boundaries. The collector routes local spans to Jaeger and
+generates bounded metrics for Prometheus. Read-only database aggregates supply
+the authoritative token, eligibility-adjacent workflow, and reservation measures.
+The stack adds no repair database migration. [Local observability](observability.md)

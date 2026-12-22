@@ -32,7 +32,7 @@ MAX_BODY = 65536
 def managed_process(name):
     """Confirm a local owner socket without exposing launch credentials or control commands."""
     state = os.environ.get("DASHBOARD_MANAGED_STATE", "")
-    if not state or name not in ("investigation", "coding", "validation", "publisher"):
+    if not state or name not in ("investigation", "coding", "validation", "publisher", "knowledge"):
         return None
     root = Path(state)
     try:
@@ -55,8 +55,18 @@ def managed_process(name):
         return False
 
 def backend(method, base, path, token, body=None, accept="application/json", ca=None, timeout=8):
+    if os.environ.get("C19_ENDPOINT"):
+        from repair_worker import telemetry
+        with telemetry.span("http.dashboard_backend") as event:
+            result = request_backend(method, base, path, token, body, accept, ca, timeout, telemetry.headers())
+            event.outcome = "error" if result[0] >= 500 else "rejected" if result[0] >= 400 else "ok"
+            return result
+    return request_backend(method, base, path, token, body, accept, ca, timeout, {})
+
+
+def request_backend(method, base, path, token, body, accept, ca, timeout, trace_headers):
     data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
-    headers = {"Accept": accept}
+    headers = {"Accept": accept, **trace_headers}
     if token: headers["Authorization"] = "Bearer " + token
     if data is not None: headers["Content-Type"] = "application/json"
     try:
@@ -136,7 +146,30 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self): self.serve_request()
     def serve_request(self):
         parsed = urlsplit(self.path); path = parsed.path
-        if not self.valid_origin(): return self.output(403,b'{"error":"origin_rejected"}')
+        scrape = (path == "/internal/v1/telemetry/metrics" and self.command == "GET"
+                  and not self.headers.get("Origin") and os.environ.get("C19_ENDPOINT")
+                  and self.client_address[0] in ("127.0.0.1", "::1")
+                  and (self.valid_origin() or self.headers.get("Host") == f"host.docker.internal:{self.server.server_port}"))
+        if not scrape and not self.valid_origin(): return self.output(403,b'{"error":"origin_rejected"}')
+        if scrape:
+            values = ["repair_process_alive 1"]
+            for name in ("investigation", "coding", "validation", "publisher", "knowledge"):
+                state = os.environ.get("DASHBOARD_MANAGED_STATE")
+                if not state or not (Path(state) / (name + ".launch")).is_file():
+                    continue
+                status = managed_process(name)
+                if status is not None:
+                    values.append(f'repair_worker_owner_present{{worker="{name}"}} {int(status)}')
+            for name in ("postgres", "kafka", "redis", "minio"):
+                port = os.environ.get(f"DASHBOARD_{name.upper()}_PORT")
+                if port:
+                    try:
+                        with socket.create_connection(("127.0.0.1", int(port)), timeout=.35):
+                            reachable = 1
+                    except (OSError, ValueError):
+                        reachable = 0
+                    values.append(f'repair_local_tcp_reachable{{service="{name}"}} {reachable}')
+            return self.output(200, ("\n".join(values) + "\n").encode(), "text/plain")
         if path == "/api/session" and self.command == "GET":
             session=self.session(); return self.output(200,json.dumps({"authenticated":bool(session),"role":session["role"] if session else None,"csrf":session["csrf"] if session else None}).encode())
         if path == "/api/runtime" and self.command == "GET":

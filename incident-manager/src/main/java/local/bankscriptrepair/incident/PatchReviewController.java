@@ -101,8 +101,10 @@ class PatchReviewController {
         var body = InvestigationController.body(request, ObjectNode.class);
         if (!body.has("comment")) body.putNull("comment");
         try {
-            return InvestigationController.noStore(review.decide(job, reviewer,
-                    FailureEvent.JSON.treeToValue(body, PatchReview.Decide.class)));
+            var approval = review.decide(job, reviewer, FailureEvent.JSON.treeToValue(body, PatchReview.Decide.class));
+            review.observe("review.decision", job, "validation:" + job, approval.run(),
+                    approval.decision() == PatchReview.Decision.APPROVE ? "ok" : "rejected");
+            return InvestigationController.noStore(approval);
         } catch (JacksonException badBody) {
             throw RepairQueue.invalid();
         }
@@ -134,8 +136,10 @@ class PatchReviewController {
     @PostMapping("/publisher/{job}/finish")
     ResponseEntity<PatchReview.Approval> finish(@PathVariable("job") UUID job, HttpServletRequest request) {
         InvestigationController.authorize(request, publisher);
-        return InvestigationController.noStore(review.finish(job,
-                InvestigationController.body(request, PatchReview.Published.class)));
+        var publication = review.finish(job, InvestigationController.body(request, PatchReview.Published.class));
+        review.observe("publisher.finish", job, "validation:" + job, publication.run(),
+                "PUBLISHED".equals(publication.publicationState()) ? "ok" : "failed");
+        return InvestigationController.noStore(publication);
     }
 
     private String reviewer(HttpServletRequest request) {

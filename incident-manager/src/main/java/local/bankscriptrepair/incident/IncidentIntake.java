@@ -1,5 +1,6 @@
 package local.bankscriptrepair.incident;
 
+import local.bankscriptrepair.observability.RepairTelemetry;
 import java.time.OffsetDateTime;
 import java.util.HashMap;
 import java.util.Map;
@@ -178,6 +179,9 @@ class IncidentIntake {
                 .param("normalized", event.normalization() == null ? null : event.normalization().sha256())
                 .param("second", event.observed().getEpochSecond()).param("nano", event.observed().getNano())
                 .param("run", event.runId()).param("no", event.number()).query(String.class).single();
+        try (var span = RepairTelemetry.anchorSpan("incident.create", "incident", id, null)) {
+            span.identity(display, id);
+        }
         LOG.info("component=incident-manager operation=create-incident incidentId={} operationalId={} runId={}",
                 id, display, event.runId());
     }

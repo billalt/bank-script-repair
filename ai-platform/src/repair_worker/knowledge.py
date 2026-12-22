@@ -1,6 +1,8 @@
 """Bounded local embeddings and Incident Manager's durable knowledge protocol."""
 
 import argparse
+from . import telemetry
+
 import asyncio
 import hashlib
 import json
@@ -121,10 +123,12 @@ async def ingest(api, provider):
     pending = await api.call("knowledge/pending", body=model)
     count = 0
     for item in pending:
-        result = await api.call(f"knowledge/{item['id']}/store", body={
-            **model, "vector": vector(await provider.encode(item["text"])),
-            "run": item["run"], "candidateHash": item["candidateHash"],
-        })
+        with telemetry.span("knowledge.index", link=telemetry.anchor("candidate", item["id"]), entity=item["id"]):
+            with telemetry.span("rag.embedding"):
+                encoded = vector(await provider.encode(item["text"]))
+            result = await api.call(f"knowledge/{item['id']}/store", body={
+                **model, "vector": encoded, "run": item["run"], "candidateHash": item["candidateHash"],
+            })
         count += result["stored"]
     return count
 
@@ -142,23 +146,25 @@ class History:
         if self.unavailable:
             return []
         model = settings(self.provider)
-        try:
-            async with asyncio.timeout(3):
-                context = await self.api.call("knowledge", claim, {**model, "vector": None})
-            if context.get("query") and not self.attempted:
-                self.attempted = True
-                values = vector(await self.provider.encode(context["query"]))
+        with telemetry.span("rag.retrieval"):
+            try:
                 async with asyncio.timeout(3):
-                    context = await self.api.call("knowledge", claim, {**model, "vector": values})
-            matches = context["matches"]
-            if not isinstance(matches, list):
-                raise ValueError("Invalid historical context")
-            self.match_count = max(self.match_count, len(matches))
-            return matches
-        except (ApiFailure, OSError, ValueError, RuntimeError, TimeoutError, KeyError, TypeError) as error:
-            self.unavailable = True
-            self.diagnostic = f"HTTP_{error.status}" if isinstance(error, ApiFailure) else type(error).__name__
-            return []
+                    context = await self.api.call("knowledge", claim, {**model, "vector": None})
+                if context.get("query") and not self.attempted:
+                    self.attempted = True
+                    with telemetry.span("rag.embedding"):
+                        values = vector(await self.provider.encode(context["query"]))
+                    async with asyncio.timeout(3):
+                        context = await self.api.call("knowledge", claim, {**model, "vector": values})
+                matches = context["matches"]
+                if not isinstance(matches, list):
+                    raise ValueError("Invalid historical context")
+                self.match_count = max(self.match_count, len(matches))
+                return matches
+            except (ApiFailure, OSError, ValueError, RuntimeError, TimeoutError, KeyError, TypeError) as error:
+                self.unavailable = True
+                self.diagnostic = f"HTTP_{error.status}" if isinstance(error, ApiFailure) else type(error).__name__
+                return []
 
 
 def model_path():

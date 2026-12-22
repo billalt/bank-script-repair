@@ -1,6 +1,8 @@
 """Focused gateway authentication, origin, route, and credential-boundary checks."""
 import http.cookiejar
 import json
+import os
+from unittest.mock import patch
 import sys
 import threading
 import unittest
@@ -126,6 +128,18 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(self.request(path,"POST",{"requestId":"223e4567-e89b-12d3-a456-426614174000"},headers)[0],503)
         self.assertEqual(self.backend_calls[-1][1],"/internal/v1/investigation/java-repair/retry/123e4567-e89b-12d3-a456-426614174000")
         self.assertEqual(self.backend_calls[-1][2],"operator-backend-secret")
+    def test_only_metrics_accept_the_local_docker_scrape_host(self):
+        host = {"Host": f"host.docker.internal:{self.server.server_port}"}
+        metrics = "/internal/v1/telemetry/metrics"
+        self.assertEqual(self.request(metrics,headers=host)[0],403)
+        with patch.dict(os.environ, {"C19_ENDPOINT":"http://127.0.0.1:4318"}):
+            status, body, _ = self.request(metrics,headers=host)
+            self.assertEqual(status,200)
+            self.assertIn(b"repair_process_alive 1",body)
+            self.assertNotIn(b"backend-secret",body)
+            self.assertEqual(self.request(metrics,headers={**host,"Origin":"https://other.example"})[0],403)
+            self.assertEqual(self.request("/api/session",headers=host)[0],403)
+
     def test_wrong_origin_and_unknown_api_are_rejected(self):
         self.assertEqual(self.request("/api/health")[0],401)
         self.request("/api/login","POST",{"username":"operator","password":"op-secret-test"})

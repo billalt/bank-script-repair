@@ -1,5 +1,6 @@
 package local.bankscriptrepair.incident;
 
+import local.bankscriptrepair.observability.RepairTelemetry;
 import java.util.List;
 import java.util.UUID;
 
@@ -125,6 +126,11 @@ class PatchValidation {
                     .query((r,i) -> historical(job, r)).optional().orElseThrow(RepairQueue::conflict);
         }
         var status = status(job);
+        try (var span = RepairTelemetry.anchorSpan("validation.finish", "validation:" + job, status.run(),
+                RepairTelemetry.anchor("candidate", job))) {
+            span.identity(status.operationalId(), status.run());
+            span.outcome(status.state() == State.PASSED ? "ok" : "failed");
+        }
         LOG.info("component=validation operation=finish candidateId={} runId={} operationalId={} state={}",
                 job, status.run(), status.operationalId(), status.state());
         return status;

@@ -1,6 +1,9 @@
 package local.bankscriptrepair.snapshot;
 
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
+import local.bankscriptrepair.observability.RepairTelemetry;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -50,13 +53,31 @@ final class SnapshotOutboxPublisher {
     }
 
     private boolean publish(SnapshotOutbox.Claim claim) throws InterruptedException {
-        try {
-            kafka.send(claim.topic(), claim.key(), claim.payload()).get(11, TimeUnit.SECONDS);
-        } catch (ExecutionException | TimeoutException | RuntimeException error) {
-            outbox.retry(claim);
-            return false;
+        UUID run = observedRun(claim);
+        try (var span = RepairTelemetry.linked("kafka.snapshot.publish", RepairTelemetry.anchor("run", run))) {
+            span.identity(null, run);
+            try {
+                var message = new ProducerRecord<>(claim.topic(), claim.key(), claim.payload());
+                String trace = RepairTelemetry.header();
+                if (trace != null) message.headers().add("traceparent", trace.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                kafka.send(message).get(11, TimeUnit.SECONDS);
+            } catch (ExecutionException | TimeoutException | RuntimeException error) {
+                span.outcome("retry");
+                outbox.retry(claim);
+                return false;
+            }
         }
         outbox.sent(claim);
         return true;
+    }
+    private static UUID observedRun(SnapshotOutbox.Claim claim) {
+        if (!RepairTelemetry.enabled()) return null;
+        try {
+            var payload = SnapshotIngestion.JSON.readTree(claim.payload());
+            var stored = payload.has("stored") ? payload.path("stored") : payload;
+            return UUID.fromString(stored.path("run").path("runId").asText());
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
     }
 }

@@ -1,5 +1,6 @@
 package local.bankscriptrepair.ngwi.api;
 
+import local.bankscriptrepair.observability.RepairTelemetry;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -83,6 +84,10 @@ final class SimulatorApi {
             var outcome = admitted.orElseThrow();
             var identity = identities.register(outcome.runId());
             if (identity.isPresent()) {
+                try (var span = RepairTelemetry.linked("script.result", RepairTelemetry.anchor("run", outcome.runId()))) {
+                    span.identity(identity.orElseThrow(), outcome.runId());
+                    span.outcome(outcome.status().name().equals("SUCCESS") ? "ok" : "failed");
+                }
                 LOG.info("component=script-execution runId={} operationalId={} status={}",
                         outcome.runId(), identity.orElseThrow(), outcome.status());
                 return ResponseEntity.status(statusFor(outcome.status())).body(

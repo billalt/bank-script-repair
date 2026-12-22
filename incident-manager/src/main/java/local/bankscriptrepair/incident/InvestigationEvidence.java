@@ -1,5 +1,6 @@
 package local.bankscriptrepair.incident;
 
+import local.bankscriptrepair.observability.RepairTelemetry;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -278,6 +279,13 @@ class InvestigationEvidence {
     }
 
     Packet collect(Pin pin) {
+        try (var span = RepairTelemetry.linked("evidence.collect", RepairTelemetry.anchor("incident", pin.incident()))) {
+            span.identity(null, pin.incident());
+            return collectPinned(pin);
+        }
+    }
+
+    private Packet collectPinned(Pin pin) {
         var items = new ArrayList<Collected>();
         String sourceRevision = pin.source().commit();
         String manifest = pin.source().manifestSha256();

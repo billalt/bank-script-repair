@@ -1,7 +1,9 @@
 package local.bankscriptrepair.ngwi.supervision;
 
+import local.bankscriptrepair.observability.RepairTelemetry;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.UUID;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -309,7 +311,7 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
             var evidence = manifest.evidence();
             byte[] payload = SnapshotReceipts.JSON.writeValueAsBytes(evidence);
             if (payload.length > RunEvidence.MAX_BYTES
-                    || !send(producer(), RunEvidence.OBSERVED, evidence.run().bankId(), payload)) droppedTimelines.increment();
+                    || !send(producer(), RunEvidence.OBSERVED, evidence.run().bankId(), payload, evidence.run().runId())) droppedTimelines.increment();
         } catch (RuntimeException ignored) {
             droppedTimelines.increment();
         }
@@ -352,7 +354,7 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
             return;
         }
         bind(task);
-        if (!send(client, event.topic(), observation.run().bankId(), payload) && spool != null) defer(event, payload);
+        if (!send(client, event.topic(), observation.run().bankId(), payload, observation.run().runId()) && spool != null) defer(event, payload);
     }
 
     private void bind(Task task) {
@@ -374,7 +376,7 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
         if (next == null) return false;
         boolean acknowledged = false;
         try {
-            acknowledged = send(producer(), next.topic(), next.key(), next.payload());
+            acknowledged = send(producer(), next.topic(), next.key(), next.payload(), null);
         } catch (RuntimeException error) {
             unconfirmed.increment();
         } finally {
@@ -383,9 +385,26 @@ public final class SnapshotKafkaDelivery implements SnapshotDispatch, AutoClosea
         return true;
     }
 
-    private boolean send(Producer<String, byte[]> client, String topic, String key, byte[] payload) throws InterruptedException {
+    private boolean send(Producer<String, byte[]> client, String topic, String key, byte[] payload, UUID run) throws InterruptedException {
+        try (var span = RepairTelemetry.linked("kafka.publish", RepairTelemetry.anchor("run", run))) {
+            span.identity(null, run);
+            var record = new ProducerRecord<>(topic, key, payload);
+            String trace = RepairTelemetry.header();
+            if (trace != null) record.headers().add("traceparent", trace.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            try {
+                boolean sent = sendRecord(client, record);
+                if (!sent) span.outcome("retry");
+                return sent;
+            } catch (RuntimeException error) {
+                span.outcome("retry");
+                throw error;
+            }
+        }
+    }
+
+    private boolean sendRecord(Producer<String, byte[]> client, ProducerRecord<String,byte[]> record) throws InterruptedException {
         try {
-            var send = client.send(new ProducerRecord<>(topic, key, payload));
+            var send = client.send(record);
             try {
                 send.get(settings.deliveryTimeout().toMillis() + 1000, TimeUnit.MILLISECONDS);
             } catch (TimeoutException error) {
