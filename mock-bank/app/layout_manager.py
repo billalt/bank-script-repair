@@ -6,6 +6,7 @@ class LayoutVersion(StrEnum):
     V1 = "v1"
     V2 = "v2"
     ACCOUNTS = "accounts"
+    TRANSACTIONS = "transactions"
 
 
 class LayoutManager:

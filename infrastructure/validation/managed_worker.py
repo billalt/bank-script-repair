@@ -12,9 +12,18 @@ import uuid
 from repair_worker import telemetry
 
 import accounts_validation
+import transactions_validation
 from managed_transport import request
-from worker import ROOT, validate
+from worker import ROOT, validate as validate_legacy
 
+
+
+def validate(candidate, profile, options, progress=None):
+    if profile == "ACCOUNTS":
+        return accounts_validation.validate(candidate, options, progress)
+    if profile == "TRANSACTIONS":
+        return transactions_validation.validate(candidate, options, progress)
+    return validate_legacy(candidate, profile, options, progress)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -41,10 +50,7 @@ def main():
                 def progress(stage):
                     request(options.port, token, job_id + "/progress", {"key": job["key"], "stage": stage})
 
-                if job["profile"] == "ACCOUNTS":
-                    report = accounts_validation.validate(candidate, options, progress)
-                else:
-                    report = validate(candidate, job["profile"], options, progress)
+                report = validate(candidate, job["profile"], options, progress)
                 for attempt in range(3):
                     try:
                         result = request(options.port, token, job_id + "/finish", {"key": job["key"], "report": report})

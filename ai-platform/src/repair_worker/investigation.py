@@ -804,6 +804,7 @@ def collected_context_items(packet):
     """Convert durable collector entries into atomic, citation-grade items."""
     if not isinstance(packet, dict) or not isinstance(packet.get("items"), list):
         return []
+    transaction_profile = any(item.get("kind") == "PARSER_COMPATIBILITY" for item in packet["items"])
     priority = {"RUNTIME": 0, "SOURCE": 1, "SNAPSHOT": 5, "BASELINE": 6}
     result = []
     def evidence_order(item):
@@ -820,6 +821,8 @@ def collected_context_items(packet):
             rank = 1
         elif kind == "SOURCE" and role == "FAILURE_REFERENCE":
             rank = 2
+        elif kind == "PARSER_COMPATIBILITY":
+            rank = 3
         elif kind == "SOURCE" and role == "RELATED_TEST":
             rank = 3
         elif kind in {"SNAPSHOT", "BASELINE"} and any(
@@ -849,6 +852,10 @@ def collected_context_items(packet):
             if isinstance(data.get("role"), str):
                 record["role"] = data["role"]
             record["lines"] = data.get("lines", [])
+        elif item.get("kind") == "PARSER_COMPATIBILITY":
+            record.update({key: data[key] for key in ("oldId", "newId", "baselineCapture", "currentCapture",
+                                                       "fixtureProofDigest", "shapeDigest") if key in data})
+            record["result"] = data.get("kind")
         elif item.get("kind") in {"SNAPSHOT", "BASELINE"}:
             record["observation"] = data.get("observation")
             record["contentSha256"] = data.get("contentSha256")
@@ -871,6 +878,9 @@ def collected_context_items(packet):
                 # may be needed for source lines. Their bounded count remains
                 # visible below; complete metadata stays in the durable packet.
                 trusted = [token for token in valid if token.get("provenance") == "TRUSTED_LITERAL"]
+                if transaction_profile:
+                    trusted = [token for token in trusted if token.get("tag") == "table" and
+                               token.get("attribute") == "id"]
                 record["selectorTokens"] = trusted[:24]
                 record["selectorTokenSummary"] = {
                     "trustedLiteralCount": sum(token.get("provenance") == "TRUSTED_LITERAL" for token in valid),
@@ -887,6 +897,11 @@ def collected_context_items(packet):
             if not tokens:
                 record["sanitizedHtml"] = data.get("sanitizedHtml", "")
         elif item.get("kind") == "RUNTIME":
+            if transaction_profile:
+                data = {**data,
+                        "events": [event for event in data.get("events", []) if event.get("count") == 0
+                                   or event.get("kind") == "CAPTURED"][:4],
+                        "frames": data.get("frames", [])[:3]}
             record["runtime"] = data
         if len(payload(record).encode("utf-8")) > 4200:
             continue
@@ -956,6 +971,10 @@ def build_prompt(turns, last_step=0, decision_schema=InvestigationDecision, corr
                                       "guidance": CORRECTION_GUIDANCE.get(code, "Correct the specific reported contract violation.")}
 
     items = collected_context_items(collected_evidence)
+    transaction_profile = any(item.label.endswith(":PARSER_COMPATIBILITY") for item in items)
+    mandatory = {item.label for item in items} if transaction_profile else set()
+    if transaction_profile:
+        base["remainingModelTurns"] = max(0, 1 - last_step)
     recalled_ids = set()
     for turn in successful:
         if turn["choice"].get("tool") != "RECALL_EVIDENCE":
@@ -1028,8 +1047,11 @@ def build_prompt(turns, last_step=0, decision_schema=InvestigationDecision, corr
 
     items.extend(historical_items(historical, ("untrustedHistoricalRepairs",)))
 
-    return allocate_context(investigation_instructions(decision_schema), decision_schema, base, items,
-                            INPUT_CAP - CONTEXT_HEADROOM)
+    context, report = allocate_context(investigation_instructions(decision_schema), decision_schema, base, items,
+                                       INPUT_CAP - CONTEXT_HEADROOM)
+    if mandatory.intersection(report.omitted):
+        return None, report
+    return context, report
 
 
 def prompt(turns, last_step=0, decision_schema=InvestigationDecision, correction=None, historical=None,

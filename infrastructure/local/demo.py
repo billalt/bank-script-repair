@@ -33,7 +33,8 @@ from investigation_comparison import usage_usd
 from publisher import LocalPulls, PublishError, git, publish_one
 from review import Client
 from managed_transport import request as validation_request
-from worker import POMS, TREE, expected_snapshot, validate
+from worker import POMS, TREE, expected_snapshot
+from managed_worker import validate
 
 from demo_models import CompactRepairFixture, InvestigationFixture
 from repair_worker.investigation import InvestigationApi, investigate_once
@@ -125,6 +126,8 @@ class Report:
 
 
 class DemoStack(Stack):
+    failure_policies = ()
+
     def __init__(self, state, project, config):
         super().__init__(state, project, isolated=True)
         self.classified_smoke = True
@@ -148,7 +151,7 @@ class DemoStack(Stack):
         pin = self.configured["source"]
         inventory = [{"path": path, "sha256": digest(ROOT / path), "bytes": (ROOT / path).stat().st_size}
                      for path in INVENTORY]
-        path = provision_release(self.revision, self.release, self.revision.name, [],
+        path = provision_release(self.revision, self.release, self.revision.name, self.failure_policies,
                                  source={"repository": "bank-script-repair", "commit": pin, "files": inventory},
                                  repository=ROOT, retain_source=True)
         self.workflow = {

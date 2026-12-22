@@ -114,10 +114,31 @@ class InvestigationEvidence {
         }
     }
 
+    private ReleaseEvidence transactionsRelease = ReleaseEvidence.load("");
+    private Path transactionsManifests;
+    @Value("${incident.investigation.transactions-editable-file:}")
+    private String transactionsEditableFile = "";
+
+    @Value("${incident.investigation.transactions-catalog:}")
+    void transactionsCatalog(String path) {
+        if (!path.isBlank()) {
+            transactionsRelease = ReleaseEvidence.load(path);
+            transactionsManifests = Path.of(path).getParent();
+        }
+    }
+
+    private ReleaseEvidence.Source supplementalSource(String artifact, BankOperation operation) {
+        return switch (operation) {
+            case GET_ACCOUNTS -> accountsRelease.source(artifact);
+            case GET_TRANSACTIONS -> transactionsRelease.source(artifact);
+            default -> null;
+        };
+    }
+
     ReleaseEvidence.Source authorizedSource(String bank, String artifact, BankOperation operation) {
         var initial = releases.source(artifact);
-        var additional = accountsRelease.source(artifact);
-        var source = operation == BankOperation.GET_ACCOUNTS && sameRelease(initial, additional) ? additional : initial;
+        var additional = supplementalSource(artifact, operation);
+        var source = sameRelease(initial, additional) ? additional : initial;
         if (!authorizes(bank, artifact, source, operation)) throw RepairQueue.conflict();
         try {
             inventory(source);
@@ -135,13 +156,22 @@ class InvestigationEvidence {
     boolean authorizes(String bank, String artifact, ReleaseEvidence.Source source, BankOperation operation) {
         if (!scope.contains(bank + ":" + artifact) || source == null) return false;
         var initial = releases.source(artifact);
-        return source.equals(initial) || operation == BankOperation.GET_ACCOUNTS && sameRelease(initial, source)
-                && source.equals(accountsRelease.source(artifact));
+        return source.equals(initial) || sameRelease(initial, source)
+                && source.equals(supplementalSource(artifact, operation));
     }
 
     boolean usesAccountsProfile(Pin pin) {
         return pin.anchor().operation() == BankOperation.GET_ACCOUNTS
                 && pin.source().equals(accountsRelease.source(pin.source().bundleDigest()));
+    }
+
+    boolean usesTransactionsProfile(Pin pin) {
+        return pin.anchor().operation() == BankOperation.GET_TRANSACTIONS
+                && pin.source().equals(transactionsRelease.source(pin.source().bundleDigest()));
+    }
+
+    boolean usesPreparedSelectorProfile(Pin pin) {
+        return usesAccountsProfile(pin) || usesTransactionsProfile(pin);
     }
 
     FailureContext trustedContext(String artifact, FailureContext context) {
@@ -297,7 +327,7 @@ class InvestigationEvidence {
                 value.trace().frames().stream().filter(frame -> frame.site() == RunEvidence.CodeSite.SCRIPT_ENTRY)
                         .map(RunEvidence.Frame::line).forEach(scriptFrameLines::add);
                 var events = value.trace().events().stream()
-                        .filter(event -> !usesAccountsProfile(pin) || event.operation() == pin.anchor().operation())
+                        .filter(event -> !usesPreparedSelectorProfile(pin) || event.operation() == pin.anchor().operation())
                         .filter(event -> switch (event.kind()) {
                     case MATCH_COUNT, CAPTURED, CAPTURE_UNAVAILABLE, NAVIGATION_TIMEOUT,
                             NAVIGATION_FAILED, DOCUMENT_CHANGED, WAIT_TIMEOUT, WAIT_FAILED -> true;
@@ -311,7 +341,8 @@ class InvestigationEvidence {
                 var runtime = new java.util.LinkedHashMap<String, Object>(Map.of(
                         "runId", pin.anchor().run().runId(), "failureKind", value.trace().failureKind(),
                         "frames", frames, "events", events, "truncated", value.trace().truncated()));
-                if (usesAccountsProfile(pin)) runtime.put("modelTurnCap", 1);
+                if (usesPreparedSelectorProfile(pin)) runtime.put("modelTurnCap", 1);
+                if (usesTransactionsProfile(pin)) runtime.put("artifactDigest", pin.source().bundleDigest());
                 add(items, "RUNTIME", "OK", sourceRevision, manifest, null, null, 0, 0, runtime);
             } else add(items, "RUNTIME", "UNAVAILABLE", sourceRevision, manifest, null, null, 0, 0, Map.of());
         } catch (Exception unavailable) {
@@ -320,13 +351,15 @@ class InvestigationEvidence {
         collectSnapshot(items, pin, pin.anchor(), "SNAPSHOT", sourceRevision, manifest);
         if (pin.baseline() == null) add(items, "BASELINE", "ABSENT", sourceRevision, manifest, null, null, 0, 0, Map.of());
         else collectSnapshot(items, pin, pin.baseline(), "BASELINE", sourceRevision, manifest);
-        if (usesAccountsProfile(pin)) {
+        if (usesPreparedSelectorProfile(pin)) {
             try {
                 collectChangedSelectorSites(items, pin, inventory(pin.source()));
             } catch (IOException | IllegalArgumentException unavailable) {
                 add(items, "SOURCE", "UNAVAILABLE", sourceRevision, manifest, null, null, 0, 0, Map.of());
             }
-            collectRelatedTestEvidence(items, pin, sourceRevision, manifest);
+            if (usesTransactionsProfile(pin)) {
+                collectTransactionProof(items, pin, sourceRevision, manifest);
+            } else collectRelatedTestEvidence(items, pin, sourceRevision, manifest);
             return boundedPacket(items, sourceRevision, manifest);
         }
         int sourceBytes = 0;
@@ -940,14 +973,33 @@ class InvestigationEvidence {
             // emits bounded attribute tokens and labels provenance from the pinned
             // policy; raw HTML beyond the preview never enters the model context.
             var selectorTokens = selectorMetadata(html, view.verifiedSelectorPolicy());
-            if (usesAccountsProfile(pin))
+            if (usesPreparedSelectorProfile(pin))
                 selectorTokens = selectorTokens.stream().filter(token ->
                         token.provenance() == DomSanitizer.SelectorKind.TRUSTED_LITERAL).toList();
+            if (usesTransactionsProfile(pin))
+                selectorTokens = selectorTokens.stream().filter(token ->
+                        "table".equals(token.tag()) && "id".equals(token.attribute())).toList();
             add(items, kind, "OK", revision, manifest, ref.contentSha256(), null, 0, 0,
                     Map.of("observation", ref.observationNo(), "contentSha256", ref.contentSha256(),
                             "sanitizedHtml", excerpt, "selectorTokens", selectorTokens));
         } catch (Exception unavailable) {
             add(items, kind, "UNAVAILABLE", revision, manifest, ref.contentSha256(), null, 0, 0, Map.of());
+        }
+    }
+
+    private void collectTransactionProof(List<Collected> items, Pin pin, String revision, String manifest) {
+        try {
+            var binding = reviewedValidation(pin);
+            var lookup = items.stream().filter(item -> "SOURCE".equals(item.kind())
+                    && item.data().path("file").path("editable").asBoolean()).toList();
+            var proof = verifyParserCompatibility(pin, binding.digest(), oldId -> lookup.size() == 1
+                    && items.stream().filter(item -> "SOURCE".equals(item.kind()))
+                        .flatMap(item -> item.data().path("lines").valueStream())
+                        .anyMatch(line -> line.asText().contains("\"#" + oldId + "\"")));
+            if (proof != null) add(items, "PARSER_COMPATIBILITY", "OK", revision, manifest,
+                    proof.fixtureProofDigest(), null, 0, 0, FailureEvent.JSON.valueToTree(proof));
+        } catch (IOException | RuntimeException unavailable) {
+            // The prepared claim checks for a verified proof before dispatch.
         }
     }
 
@@ -975,14 +1027,18 @@ class InvestigationEvidence {
     @Value("${incident.investigation.parser-fixture-proof:}")
     private String parserFixtureProof = "";
 
+    @Value("${incident.investigation.transactions-fixture-proof:}")
+    private String transactionsFixtureProof = "";
+
     ParserCompatibility.Proof verifyParserCompatibility(Pin pin, String profileDigest,
             java.util.function.Predicate<String> verifiedLookup) {
-        if (parserFixtureProof.isBlank() || pin.baseline() == null || !pin.baseline().baselineFor(pin.anchor())) return null;
+        String proofPath = usesTransactionsProfile(pin) ? transactionsFixtureProof : parserFixtureProof;
+        if (proofPath.isBlank() || pin.baseline() == null || !pin.baseline().baselineFor(pin.anchor())) return null;
         try {
             var baseline = snapshots.runEvidence(pin.baseline().run());
             if (baseline.isEmpty() || baseline.orElseThrow().manifest().terminal() != RunEvidence.Terminal.SUCCESS)
                 return null;
-            byte[] bytes = ReleaseEvidence.read(Path.of(parserFixtureProof), 8192);
+            byte[] bytes = ReleaseEvidence.read(Path.of(proofPath), 8192);
             var fixture = FailureEvent.JSON.readValue(bytes, ParserCompatibility.Fixture.class);
             var match = ParserCompatibility.verify(snapshots.verifiedSnapshot(pin.baseline()),
                     snapshots.verifiedSnapshot(pin.anchor()), fixture, profileDigest);
@@ -1008,7 +1064,8 @@ class InvestigationEvidence {
 
     ReviewedValidation.Binding reviewedValidation(Pin pin) throws IOException {
         if (repository == null) throw new IOException("Reviewed validation repository unavailable");
-        var binding = ReviewedValidation.read(repository, usesAccountsProfile(pin));
+        var binding = ReviewedValidation.read(repository, usesTransactionsProfile(pin) ? PatchValidation.Profile.TRANSACTIONS
+                : usesAccountsProfile(pin) ? PatchValidation.Profile.ACCOUNTS : PatchValidation.Profile.SELECTOR);
         var file = binding.contract().file();
         var original = inventory(pin.source()).stream().filter(entry -> entry.path().equals(file.path())
                 && entry.digest().equals(file.originalSha256())
@@ -1290,16 +1347,48 @@ class InvestigationEvidence {
             for (int line : visit.anchors()) {
                 var field = Pattern.compile("([A-Z][A-Z_0-9]*)\\s*=").matcher(declaration.get(line - 1));
                 if (!field.find()) continue;
-                var usage = Pattern.compile(Pattern.quote(owner + "." + field.group(1)) + "(?![A-Za-z0-9_])");
-                for (var file : files) {
-                    if (!JavaRepairWorkspace.editable(file)) continue;
-                    var lines = source(file);
-                    for (int index = 0; index < lines.size(); index++) {
-                        String text = lines.get(index);
-                        if (!text.contains("locator(") || !usage.matcher(text).find()) continue;
-                        addSelectorSource(items, pin, visit.file(), line, declaration.get(line - 1));
-                        addSelectorSource(items, pin, file, index + 1, text);
-                        break;
+                String fieldName = field.group(1);
+                var aliases = new java.util.LinkedHashMap<String, Integer>();
+                aliases.put(fieldName, line);
+                if (usesTransactionsProfile(pin)) {
+                    var alias = Pattern.compile("String\\s+([A-Z][A-Z_0-9]*)\\s*=\\s*\"table\"\\s*\\+\\s*"
+                            + Pattern.quote(fieldName) + "\\s*;");
+                    for (int i = 0; i < declaration.size(); i++) {
+                        var match = alias.matcher(declaration.get(i));
+                        if (match.find()) aliases.put(match.group(1), i + 1);
+                    }
+                }
+                for (var entry : aliases.entrySet()) {
+                    var usage = Pattern.compile(Pattern.quote(owner + "." + entry.getKey()) + "(?![A-Za-z0-9_])");
+                    for (var file : files) {
+                        if (!JavaRepairWorkspace.editable(file)) continue;
+                        var lines = source(file);
+                        for (int index = 0; index < lines.size(); index++) {
+                            String text = lines.get(index);
+                            if (!text.contains("locator(") || !usage.matcher(text).find()) continue;
+                            if (usesTransactionsProfile(pin)) {
+                                final int callLine = index + 1;
+                                var method = JavaSourceUnits.parse(String.join("\n", lines)).stream()
+                                        .filter(unit -> unit.method() && unit.covers(callLine, callLine)).findFirst();
+                                if (method.isEmpty()) continue;
+                                var unit = method.orElseThrow();
+                                var body = String.join("\n", lines.subList(unit.first() - 1, unit.last()));
+                                int lastField = Math.max(line, entry.getValue());
+                                int fieldLimit = Math.min(declaration.size(), lastField + 12);
+                                for (int i = lastField; i < fieldLimit; i++) {
+                                    var dependency = Pattern.compile("([A-Z][A-Z_0-9]*)\\s*=").matcher(declaration.get(i));
+                                    if (dependency.find() && body.contains(owner + "." + dependency.group(1))) {
+                                        lastField = i + 1;
+                                    }
+                                }
+                                addSelectorSource(items, pin, visit.file(), line, lastField, declaration);
+                                addSelectorSource(items, pin, file, unit.first(), unit.last(), lines);
+                            } else {
+                                addSelectorSource(items, pin, visit.file(), line, line, declaration);
+                                addSelectorSource(items, pin, file, index + 1, index + 1, lines);
+                            }
+                            break;
+                        }
                     }
                 }
                 if (items.size() >= 7) return;
@@ -1307,11 +1396,12 @@ class InvestigationEvidence {
         }
     }
 
-    private static void addSelectorSource(List<Collected> items, Pin pin, Entry file, int line, String content) {
+    private static void addSelectorSource(List<Collected> items, Pin pin, Entry file, int first, int last, List<String> lines) {
         add(items, "SOURCE", "OK", pin.source().commit(), pin.source().manifestSha256(), file.digest(),
-                file.id(), line, line, Map.of("file", Map.of("id", file.id(), "path", file.path(),
-                    "sdk", file.sdk(), "editable", file.editable()), "range", new SourceRange(file.id(), line, line),
-                    "role", "FAILURE_REFERENCE", "lines", List.of(content)));
+                file.id(), first, last, Map.of("file", Map.of("id", file.id(), "path", file.path(),
+                    "sdk", file.sdk(), "editable", file.editable(), "digest", file.digest()),
+                    "range", new SourceRange(file.id(), first, last),
+                    "role", "FAILURE_REFERENCE", "lines", lines.subList(first - 1, last)));
     }
 
     private static boolean containsJavaStringToken(String line, String token) {
@@ -1405,7 +1495,9 @@ class InvestigationEvidence {
 
     private List<Entry> buildInventory(ReleaseEvidence.Source source) throws IOException {
         boolean accounts = source.equals(accountsRelease.source(source.bundleDigest()));
-        Path directory = accounts ? accountsManifests : manifests;
+        boolean transactions = source.equals(transactionsRelease.source(source.bundleDigest()));
+        Path directory = transactions ? transactionsManifests : accounts ? accountsManifests : manifests;
+        String editable = transactions ? transactionsEditableFile : accountsEditableFile;
         byte[] manifest = ReleaseEvidence.read(directory.resolve(source.manifestSha256() + ".tsv"), 8192);
         if (!source.verifies(manifest)) throw new IllegalArgumentException();
         var lines = new String(manifest, StandardCharsets.US_ASCII).lines().skip(1).toList();
@@ -1413,7 +1505,7 @@ class InvestigationEvidence {
         for (int i = 0; i < lines.size(); i++) {
             var f = lines.get(i).split("\\t", -1);
             boolean sdk = f[0].contains("bank-script-api/src/main/java/") || f[0].startsWith("hintsdk/src/main/java/");
-            entries.add(new Entry("f" + i, f[0], f[1], Integer.parseInt(f[2]), sdk, !accounts || f[0].equals(accountsEditableFile), accounts ? source.commit() : null));
+            entries.add(new Entry("f" + i, f[0], f[1], Integer.parseInt(f[2]), sdk, !(accounts || transactions) || f[0].equals(editable), accounts || transactions ? source.commit() : null));
         }
         discover(source, entries);
         return List.copyOf(entries);

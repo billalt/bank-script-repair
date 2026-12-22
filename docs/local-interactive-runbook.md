@@ -67,7 +67,7 @@ For a root investigation that ended `EXPIRED` or `ABSTAINED`, sign in as **opera
 
 ## Current limits
 
-- Offline model fixtures support the synthetic login selector scenario only. Unsupported cases remain visible as failed/abstained work.
+- Managed offline model fixtures support the reviewed login and transaction selector scenarios. `./run.sh accounts test` exercises the accounts-specific deterministic fixture in isolation. Unsupported cases remain visible in the workflow.
 - The local publisher makes a local repair branch and fake pull request record; it never contacts GitHub.
 - Normalization beyond existing configured policy remains optional. Classification is artifact-scoped; missing source-step metadata is resolved only when the release catalog has one unambiguous operation/failure-category rule.
 - Worker process readiness is reported by the managed process owner. The dashboard does not claim container or model-level health beyond available probes.
@@ -79,3 +79,23 @@ normal mode flags. Use `./run.sh status` for the Grafana, Prometheus and Jaeger
 URLs, and `./run.sh logs collector` for collector diagnostics. The managed
 profile keeps JSON workflow events in its private `telemetry` directory.
 [Configuration and verification](observability.md)
+
+## Transaction-page repair
+
+Run `./run.sh transactions test` with the cached MiniLM revision at `.local/embedding-models/8b3219a92973c328a8e22fadcfa821b5dc75636a` or set `INCIDENT_EMBEDDING_DIR` to the prepared revision directory. The command owns a disposable stack, starts C19, uses deterministic LLM responses, and saves `transactions-report.json` and `observability-report.json` under its `.local/ngwi-test-*` directory.
+
+For a separately authorized live-model run, select the existing managed state and its current budget. Supply the provider key privately and start the verified C20 checkout with the existing mode and observability flags.
+
+```sh
+export DEV_PROJECT=ngwi-live-c17
+export DEV_STATE_DIR="$PWD/.local/ngwi-live-c17"
+export INCIDENT_EMBEDDING_DIR="$PWD/.local/embedding-models/8b3219a92973c328a8e22fadcfa821b5dc75636a"
+DEV_MANUAL_WORKFLOW=true ./run.sh up --live-ai --observability
+./run.sh status
+```
+
+1. Sign in as operator at `http://127.0.0.1:18184`. Select **V1**, run `mock-bank / v1`, and confirm two accounts and ten transactions. Wait for the baseline transaction evidence to reach the Snapshot Service. A recently used managed state may reuse an eligible sampled baseline from the same artifact.
+2. Select **Transactions**, run the same active script, and confirm `GET_TRANSACTIONS / SELECTOR_MISMATCH`. Record the incident and completed diagnosis UUIDs from its report.
+3. After confirming authorization and available budget, call `POST /internal/v1/investigation/admit/{diagnosis}` on local Incident Manager (`http://127.0.0.1:18183`) with the existing investigation operator credential. Wait for `GET /internal/v1/investigation/{job}/status` and inspect the accepted evidence and findings before proceeding.
+4. Admit one coding attempt via `POST /internal/v1/investigation/java-repair/admit/{investigation}`. Inspect `GET /internal/v1/investigation/java-repair/{job}/package-preview` for `READY` and check the result via the existing status endpoint. A blocked package consumes no coding dispatch.
+5. Submit the candidate through `POST /internal/v1/validation/{candidate}/submit` with `{"profile":"TRANSACTIONS"}`. Wait for the nine-stage report, then use the reviewer dashboard to inspect the diff and make an explicit decision. An approval can enqueue simulated publication and local indexing. Restore the synthetic bank layout to V1 when done.

@@ -4,3 +4,5 @@
 !infrastructure/validation/accounts_bank.py
 !mock-bank/pyproject.toml
 !mock-bank/uv.lock
+!infrastructure/validation/legacy_layout_manager.py
+!infrastructure/validation/transactions_bank.py

@@ -995,6 +995,16 @@ Sanitized captures do not establish text, data attributes or link targets. Durin
 
 The historical accounts question remains part of the original investigation. A reviewed mapping uses its investigation ID, findings digest and question index to classify it as parser compatibility. The mapping supplies no resolution. That decision still requires verified evidence. New investigations can return the typed parser compatibility requirement. Other unknown questions still block.
 
+## Transaction-page repair workflow
+
+The managed Mock Bank `transactions` layout retains the V1 login, accounts, navigation and fixture records and changes the transaction table ID from `transactionsTable` to `transaction-history`. The unchanged original bank script supplies the successful baseline and reproduces `GET_TRANSACTIONS / SELECTOR_MISMATCH`. HintSDK retains both reviewed table identifiers in sanitized evidence. The bank script and its SDK stay outside this component's runtime changes.
+
+Managed setup provisions a transaction source manifest against the existing artifact's attested commit. It grants edits only in the pinned transaction extractor. Incident Manager verifies the complete capture pair, a successful baseline run, the zero-match observation, the pinned table lookup and selector declarations, and the independently reviewed fixture projection before admitting one investigation dispatch. The model reasons from these citations and may return findings or abstain. Missing, inconsistent or ambiguous evidence blocks before dispatch. `PARSER_COMPATIBILITY` resolves through the verified capture and fixture binding. The coding package permits only digest-bound application method edits, uses one tool-free call, and preserves the existing budget and recovery protocol.
+
+V27 admits `TRANSACTIONS` on the current validation queue. The profile checks the original failure, exact default, expanded and empty outputs, unchanged login and accounts behavior, invalid credentials, and rejection of ambiguous tables, malformed data, duplicate IDs, and wrong-account data. Fresh pinned tests exercise navigation and session handling. The profile binds the validator and fixture bytes and excludes tests from candidate edits. Existing selector, accounts, and pagination profiles retain their independent validation contracts.
+
+`./run.sh transactions test` uses the managed lifecycle with a disposable PostgreSQL, Kafka and C19 stack. It drives synthetic approval and simulated publication through the same review and publisher gates. The existing knowledge worker and pgvector bind the local MiniLM embedding to the approved run. A separate transaction incident can retrieve that advice by operation and category. Both agents allocate current evidence first, with historical advice admitted within the remaining context budget.
+
 ### C18 operational identifiers
 
 Incident Manager assigns `INC`, `INV`, `COD`, `PKG`, `REP`, and `VAL`

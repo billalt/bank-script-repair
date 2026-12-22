@@ -95,19 +95,24 @@ class InvestigationQueue {
         require(run.bankId().equals(binding.bank()) && run.scriptVersion().equals(binding.version())
                 && run.artifactDigest().equals(binding.artifact()) && run.artifactRevision().equals(binding.revision())
                 && "FAILURE".equals(anchor.outcome().name()));
-        var source = evidence.authorizedSource(binding.bank(), binding.artifact(), anchor.operation());
         var baseline = binding.baseline();
         require(baseline == null || baseline.baselineFor(anchor));
-        var pin = new Pin(VERSION, binding.incident(), binding.epoch(), anchor, baseline,
-                evidence.trustedContext(binding.artifact(), binding.context()), source);
+        var classification = evidence.trustedContext(binding.artifact(), binding.context());
         lockQuota();
         var existing = jdbc.sql("SELECT job_id FROM investigation_job WHERE incident_id=:incident AND parent_investigation IS NULL AND manual_parent IS NULL AND retry_of IS NULL")
                 .param("incident", binding.incident()).query(UUID.class).optional();
         if (existing.isPresent()) {
             var prior = job(existing.orElseThrow(), false);
-            if (!diagnosis.equals(prior.diagnosis()) || !pin.equals(prior.pin())) throw RepairQueue.conflict();
+            var previous = prior.pin();
+            var bound = new Pin(VERSION, binding.incident(), binding.epoch(), anchor, baseline,
+                    classification, previous.source());
+            if (!diagnosis.equals(prior.diagnosis()) || !bound.equals(previous)
+                    || !evidence.authorizes(binding.bank(), binding.artifact(), previous.source(), anchor.operation()))
+                throw RepairQueue.conflict();
             return new Admission(diagnosis, prior.id(), VERSION);
         }
+        var source = evidence.authorizedSource(binding.bank(), binding.artifact(), anchor.operation());
+        var pin = new Pin(VERSION, binding.incident(), binding.epoch(), anchor, baseline, classification, source);
         return enqueue(binding, pin, model, null);
     }
 
@@ -298,8 +303,10 @@ class InvestigationQueue {
         var last = last(id);
         int lastStep = last == null ? 0 : last.step();
         var collected = job.parent() == null ? collectedEvidence(id, job.pin()) : null;
-        if (collected != null && evidence.usesAccountsProfile(job.pin())
+        if (collected != null && evidence.usesPreparedSelectorProfile(job.pin())
                 && (!CodingTaskPackage.verifiedIdChange(collected)
+                    || evidence.usesTransactionsProfile(job.pin()) && collected.items().stream().noneMatch(item ->
+                        "PARSER_COMPATIBILITY".equals(item.kind()) && "OK".equals(item.status()))
                     || collected.items().stream().noneMatch(item -> "RUNTIME".equals(item.kind())
                         && item.data().path("events").valueStream().anyMatch(event -> event.path("count").asInt(-1) == 0))
                     || collected.items().stream().noneMatch(item -> "SOURCE".equals(item.kind())
@@ -384,7 +391,7 @@ class InvestigationQueue {
         var turns = history(id);
         if (pending(turns) != null || (last != null && last.uncertainLive())) throw RepairQueue.conflict();
         int step = last == null ? 1 : last.step() + 1;
-        if (step > MAX_TURNS || step > 1 && evidence.usesAccountsProfile(job.pin()))
+        if (step > MAX_TURNS || step > 1 && evidence.usesPreparedSelectorProfile(job.pin()))
             throw new LimitExceeded("TURN_LIMIT");
         var correction = correction(id, step - 1);
         if (correction != null && correction.remainingAttempts() == 0)

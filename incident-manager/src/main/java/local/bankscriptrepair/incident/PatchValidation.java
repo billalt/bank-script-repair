@@ -13,7 +13,7 @@ import org.springframework.transaction.annotation.Transactional;
 @ConditionalOnProperty(name = "incident.validation.enabled", havingValue = "true")
 class PatchValidation {
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(PatchValidation.class);
-    enum Profile { SELECTOR, MULTI_FILE, PAGINATION, ACCOUNTS }
+    enum Profile { SELECTOR, MULTI_FILE, PAGINATION, ACCOUNTS, TRANSACTIONS }
     enum State { QUEUED, RUNNING, PASSED, FAILED }
     enum Stage { SOURCE, PATCH, ORIGINAL, COMPILE, TESTS, TARGET, PRESERVATION, AUTHENTICATION, FAILURE }
     enum Code { OK, SOURCE_UNVERIFIED, PATCH_REJECTED, BASELINE_MISMATCH, COMPILE_FAILED, TESTS_FAILED,
@@ -53,9 +53,12 @@ class PatchValidation {
         String operation = jdbc.sql("""
                 SELECT i.operation FROM investigation_job j JOIN incident i USING(incident_id) WHERE j.job_id=:job
                 """).param("job", job).query(String.class).single();
+        boolean reviewed = candidate.validationProfileDigest() != null;
+        boolean transactions = "GET_TRANSACTIONS".equals(operation) && reviewed;
         if (("GET_ACCOUNTS".equals(operation)) != (profile == Profile.ACCOUNTS)
-                || ("GET_ACCOUNTS".equals(operation) && candidate.validationProfileDigest() == null)
-                || (candidate.validationProfileDigest() != null && profile != Profile.SELECTOR && profile != Profile.ACCOUNTS))
+                || transactions != (profile == Profile.TRANSACTIONS)
+                || ("GET_ACCOUNTS".equals(operation) && !reviewed)
+                || (reviewed && profile != Profile.SELECTOR && profile != Profile.ACCOUNTS && profile != Profile.TRANSACTIONS))
             throw RepairQueue.conflict();
         jdbc.sql("""
                 INSERT INTO patch_validation(job_id,profile,candidate_hash)

@@ -83,7 +83,7 @@ LABEL = "local.ngwi.owner"
 # Reviewed synthetic Mock Bank selector literals. V2 retains different IDs for
 # all login controls; only these identifiers may survive DOM sanitization as
 # executable-selector evidence.
-SELECTORS = "loginForm,sign-in-form,sign-in-username,sign-in-password,submit-login,accountsList,account-overview,transactionsTable"
+SELECTORS = "loginForm,sign-in-form,sign-in-username,sign-in-password,submit-login,accountsList,account-overview,transactionsTable,transaction-history"
 NORMALIZATION_SELECTORS = (
     "totalBalance,amount,transaction-row,transaction-id,transaction-date,transaction-description,"
     "transaction-amount,transaction-type,transaction-currency,account-item,account-type,number,"
@@ -118,10 +118,19 @@ ACCOUNTS_SOURCE = (
       for name in ("MockBankV1AccountsExtractor", "V1Selectors", "V1PageReader")),
 )
 
+TRANSACTIONS_SOURCE = (
+    REPAIR_INVENTORY[1], REPAIR_INVENTORY[2],
+    *(f"bank-scripts/mock-bank-v1/src/main/java/local/bankscriptrepair/mockbank/v1/{name}.java"
+      for name in ("MockBankV1TransactionsExtractor", "V1Selectors", "V1PageReader", "MockBankV1AccountsExtractor")),
+    "bank-scripts/mock-bank-v1/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1TransactionsIT.java",
+)
+
 VALIDATION_BANK_OVERLAYS = ("mock-bank/app/main.py", "mock-bank/app/validation_layout.py",
                             "mock-bank/app/layout_manager.py", "mock-bank/app/accounts_layout.py",
-                            "mock-bank/app/accounts_server.py", "infrastructure/validation/bank.py",
-                            "infrastructure/validation/accounts_bank.py")
+                            "mock-bank/app/accounts_server.py", "mock-bank/app/transactions_layout.py",
+                            "infrastructure/validation/bank.py", "infrastructure/validation/accounts_bank.py",
+                            "infrastructure/validation/transactions_bank.py",
+                            "infrastructure/validation/legacy_layout_manager.py")
 
 
 def save(path, value):
@@ -712,16 +721,22 @@ class Stack:
         self.source_commit = source["commit"]
         self.manifests = release
         supplemental = self.prepare_accounts_release(release, source)
-        return [catalog, supplemental]
+        return [catalog, supplemental, self.prepare_transactions_release(release, source)]
 
     def prepare_accounts_release(self, release, source):
-        accounts = release / "accounts"
+        return self.prepare_scoped_release(release / "accounts", source, ACCOUNTS_SOURCE, ACCOUNTS_POLICY)
+
+    def prepare_transactions_release(self, release, source):
+        return self.prepare_scoped_release(release / "transactions", source, TRANSACTIONS_SOURCE,
+                                           (RELEASE_FAILURE_POLICIES[1],))
+
+    def prepare_scoped_release(self, directory, source, inventory, policy):
         repo = {"repository": source["repository"], "commit": source["commit"], "files": []}
-        for path in ACCOUNTS_SOURCE:
+        for path in inventory:
             content = subprocess.check_output(
                 ["git", "--no-replace-objects", "show", f"{source['commit']}:{path}"], cwd=ROOT, timeout=10)
             repo["files"].append({"path": path, "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)})
-        return provision_release(self.revision, accounts, self.revision.name, ACCOUNTS_POLICY,
+        return provision_release(self.revision, directory, self.revision.name, policy,
                                  source=repo, repository=ROOT)
 
     def prepare_classified_smoke_release(self):
@@ -780,6 +795,9 @@ class Stack:
             "INCIDENT_INVESTIGATION_ACCOUNTS_CATALOG": str(configured_manifest / "accounts/release.tsv")
                 if (configured_manifest / "accounts/release.tsv").is_file() else "",
             "INCIDENT_INVESTIGATION_ACCOUNTS_EDITABLE_FILE": ACCOUNTS_SOURCE[2],
+            "INCIDENT_INVESTIGATION_TRANSACTIONS_CATALOG": str(configured_manifest / "transactions/release.tsv")
+                if (configured_manifest / "transactions/release.tsv").is_file() else "",
+            "INCIDENT_INVESTIGATION_TRANSACTIONS_EDITABLE_FILE": TRANSACTIONS_SOURCE[2],
             "INCIDENT_BEHAVIORAL_TEMPLATE_ROOT": "mock-bank/app/templates/",
             "INCIDENT_BEHAVIORAL_PROFILE": self.behavioral_profile(),
             "INCIDENT_INVESTIGATION_WORKER_TOKEN": settings.get("INVESTIGATION_WORKER_TOKEN", "x" * 48),
@@ -1295,7 +1313,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             self.select_managed_artifact()
             release_inputs = self.prepare_managed_release()
         base_environment = self.ai_worker_environment() if not self.isolated else None
-        bank_entry = "bank_asgi:app" if self.observability_ports else "app.accounts_server:app"
+        bank_entry = "bank_asgi:app" if self.observability_ports else "app.managed_server:app"
         bank_log = ["--no-access-log"] if self.observability_ports else []
         self.start("bank", [self.venv / "bin/python", "-m", "uvicorn", bank_entry, "--host", "127.0.0.1",
                             "--port", self.ports["bank"], "--ssl-certfile", self.cert / "server.crt",
@@ -1327,10 +1345,14 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                    [self.app_jars["ngwi-simulator"], config, WORKER / "seccomp.json", *release_inputs])
         incident_environment = self.incident_environment()
         proof_inputs = []
-        if incident_environment.get("INCIDENT_INVESTIGATION_ACCOUNTS_CATALOG"):
-            proof = self.state / "parser-fixture-proof.json"
+        for profile, setting, proof_name in (
+                ("accounts", "PARSER_FIXTURE_PROOF", "parser-fixture-proof.json"),
+                ("transactions", "TRANSACTIONS_FIXTURE_PROOF", "transactions-fixture-proof.json")):
+            if not incident_environment.get(f"INCIDENT_INVESTIGATION_{profile.upper()}_CATALOG"):
+                continue
+            proof = self.state / proof_name
             try:
-                result = self.cmd([self.venv / "bin/python", "-B", LOCAL / "parser_fixture.py", ROOT],
+                result = self.cmd([self.venv / "bin/python", "-B", LOCAL / "parser_fixture.py", ROOT, profile],
                                   capture=True, timeout=10, check=False)
             except subprocess.TimeoutExpired:
                 result = None
@@ -1338,7 +1360,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                 data = result.encode("ascii")
                 if not proof.exists() or proof.read_bytes() != data:
                     atomic(proof, data)
-                incident_environment["INCIDENT_INVESTIGATION_PARSER_FIXTURE_PROOF"] = str(proof)
+                incident_environment[f"INCIDENT_INVESTIGATION_{setting}"] = str(proof)
                 proof_inputs.append(proof)
             else:
                 print("Reviewed parser fixture proof unavailable. Dependent coding packages will block.", flush=True)

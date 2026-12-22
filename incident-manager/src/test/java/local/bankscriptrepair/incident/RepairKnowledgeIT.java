@@ -30,6 +30,7 @@ class RepairKnowledgeIT {
             var cross = knowledge(true);
             var selector = candidate("test-a", "LOGIN", "UNKNOWN", "selector login form", "APPROVE", "PASSED");
             var pagination = candidate("test-a", "GET_TRANSACTIONS", "UNKNOWN", "transaction pagination", "APPROVE", "PASSED");
+            var accounts = candidate("test-a", "GET_ACCOUNTS", "UNKNOWN", "accounts list selector", "APPROVE", "PASSED");
             var otherBank = candidate("test-b", "LOGIN", "UNKNOWN", "selector login form", "APPROVE", "PASSED");
             var unauthorized = candidate("outside", "LOGIN", "UNKNOWN", "selector login form", "APPROVE", "PASSED");
             var irrelevant = candidate("test-a", "LOGIN", "UNKNOWN", "network outage", "APPROVE", "PASSED");
@@ -44,18 +45,18 @@ class RepairKnowledgeIT {
                     """, Embedding.class);
             assertNull(queryBody.vector());
             var pending = local.pending(model);
-            assertEquals(5, pending.size());
+            assertEquals(6, pending.size());
             assertTrue(pending.stream().noneMatch(row -> row.text().contains("<html>")));
             assertFalse(pending.stream().map(Pending::id).anyMatch(List.of(unauthorized, rejected, failed, unapproved)::contains));
             assertEquals(pending, knowledge(false).pending(model), "Interrupted before embedding: still durable pending work");
             for (var row : pending) {
-                var value = basis(row.id().equals(pagination) ? 1 : row.id().equals(irrelevant) ? 2 : 0);
+                var value = basis(List.of(pagination, accounts).contains(row.id()) ? 1 : row.id().equals(irrelevant) ? 2 : 0);
                 var input = new Store(FIXTURE, FIXTURE_REVISION, value, row.run(), row.candidateHash());
                 assertTrue(local.store(row.id(), input));
                 assertFalse(local.store(row.id(), input));
             }
             assertTrue(local.pending(model).isEmpty());
-            assertEquals(5L, db.sql("SELECT count(*) FROM repair_knowledge").query(Long.class).single());
+            assertEquals(6L, db.sql("SELECT count(*) FROM repair_knowledge").query(Long.class).single());
             assertThrows(RuntimeException.class, () -> local.pending(new Model(FIXTURE, "v2")));
             assertThrows(RuntimeException.class, () -> vector(List.of(1.0)));
 
@@ -72,6 +73,12 @@ class RepairKnowledgeIT {
                     .matches().getFirst().similarity(), 1e-6);
             assertEquals(List.of(pagination), ids(local.lookup(queryJob(),
                     new Search("test-a", "GET_TRANSACTIONS", "UNKNOWN", UUID.randomUUID()), embedding(1))));
+            assertTrue(ids(local.lookup(queryJob(), new Search("test-a", "GET_TRANSACTIONS", "UNKNOWN",
+                    incidents.get(1)), embedding(1))).isEmpty(), "The current transaction incident is excluded");
+            assertTrue(ids(local.lookup(queryJob(), new Search("test-a", "GET_TRANSACTIONS", "UNKNOWN",
+                    UUID.randomUUID()), embedding(0))).isEmpty(), "Identical login embeddings cannot match transactions");
+            assertEquals(List.of(accounts), ids(local.lookup(queryJob(),
+                    new Search("test-a", "GET_ACCOUNTS", "UNKNOWN", UUID.randomUUID()), embedding(1))));
             assertEquals(List.of(anotherCategory), ids(local.lookup(queryJob(),
                     new Search("test-a", "LOGIN", "NETWORK", UUID.randomUUID()), embedding(0))));
             assertTrue(ids(local.lookup(queryJob(), login, embedding(8))).isEmpty());

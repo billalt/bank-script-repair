@@ -46,15 +46,17 @@ class Body(HTMLParser):
             self.tokens.append(("text", data))
 
 
-def shape_signature(tokens):
+def shape_signature(tokens, projected_tags=None):
     """Preserve attribute positions and token equality without exposing selector spellings."""
     numbers = {}
     result = []
+    projected_tags = projected_tags or {}
     for token in tokens:
         if token[0] == "text":
             continue
+        tag = projected_tags.get(token[1], token[1])
         if token[0] == "close":
-            result.append(f"</{token[1]}>")
+            result.append(f"</{tag}>")
             continue
         attrs = dict(token[2])
         values = []
@@ -65,11 +67,11 @@ def shape_signature(tokens):
                        if len(value) <= 160 and LITERAL.fullmatch(part)]
             if aliases:
                 values.append(f' {name}="' + " ".join(aliases) + '"')
-        result.append(f"<{token[1]}" + "".join(values) + ">")
+        result.append(f"<{tag}" + "".join(values) + ">")
     return "".join(result)
 
 
-def equivalence(before, after):
+def equivalence(before, after, *, projected_tags=None):
     """Accept a unique ID rename. Preserve every other attribute and all body text."""
     left, right = Body(before).tokens, Body(after).tokens
     differences = [(a, b) for a, b in zip(left, right) if a != b]
@@ -85,37 +87,54 @@ def equivalence(before, after):
     for tokens, value in ((left, old_id), (right, new_id)):
         if sum(t[0] == "open" and dict(t[2]).get("id") == value for t in tokens) != 1:
             raise ValueError("Fixture ID is ambiguous")
-    shape = shape_signature(left)
+    shape = shape_signature(left, projected_tags)
     return {"tag": a[1], "oldId": old_id, "newId": new_id, "shapeDigest": sha256(shape.encode("ascii")).hexdigest()}
 
 
-def main(root):
+def main(root, profile_name="accounts"):
     from jinja2 import Environment, FileSystemLoader
     sys.path.insert(0, str(root / "mock-bank"))
-    from app.accounts_layout import install
     from app.account_data import CURRENCY
-    from app.data_variations import accounts_for
+    from app.data_variations import accounts_for, transactions_for
 
-    path = root / "infrastructure/validation/profiles/accounts-v1.json"
+    path = root / f"infrastructure/validation/profiles/{profile_name}-v1.json"
     profile_bytes = path.read_bytes()
     profile = json.loads(profile_bytes)
     for path, digest in profile["fixtureFiles"].items():
         if path.startswith("/bank/app/"):
-            file = root / ("mock-bank" + path.removeprefix("/bank"))
+            file = (root / "infrastructure/validation/legacy_layout_manager.py"
+                    if path == "/bank/app/layout_manager.py"
+                    else root / ("mock-bank" + path.removeprefix("/bank")))
             if sha256(file.read_bytes()).hexdigest() != digest:
                 raise ValueError("Reviewed fixture differs from managed renderer")
     templates = Environment(loader=FileSystemLoader(root / "mock-bank/app/templates"), autoescape=True)
-    install(templates)
-    variants = []
-    for mode in ("default", "expanded", "empty"):
-        accounts = accounts_for(mode)
-        context = {"accounts": accounts, "total_balance": sum((x.balance for x in accounts), Decimal("0.00")),
-                   "currency": CURRENCY}
-        result = equivalence(templates.get_template("v1/accounts.html").render(context),
-                             templates.get_template("accounts/accounts.html").render(context))
-        variants.append(result)
+    if profile_name == "transactions":
+        from app.transactions_layout import install
+
+        install(templates)
+        variants = []
+        for mode in ("default", "expanded", "empty-transactions", "evidence-hierarchy"):
+            for account in accounts_for(mode):
+                rows = () if mode == "empty-transactions" else transactions_for(mode, account.account_id)
+                context = {"account": account, "transactions": rows, "evidence_hierarchy": mode == "evidence-hierarchy"}
+                result = equivalence(templates.get_template("v1/transactions.html").render(context),
+                                     templates.get_template("transactions/transactions.html").render(context),
+                                     projected_tags={"caption": "div"})
+                if result not in variants:
+                    variants.append(result)
+    else:
+        from app.accounts_layout import install
+
+        install(templates)
+        variants = []
+        for mode in ("default", "expanded", "empty"):
+            accounts = accounts_for(mode)
+            context = {"accounts": accounts, "total_balance": sum((x.balance for x in accounts), Decimal("0.00")),
+                       "currency": CURRENCY}
+            variants.append(equivalence(templates.get_template("v1/accounts.html").render(context),
+                                        templates.get_template("accounts/accounts.html").render(context)))
     print(json.dumps({"version": 1, "profileDigest": sha256(profile_bytes).hexdigest(), "variants": variants}))
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else "accounts")

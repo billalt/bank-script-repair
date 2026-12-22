@@ -20,6 +20,7 @@ from review import ApiError, Client
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "validation"))
 import accounts_validation
+import transactions_validation
 from worker import DIGEST, ROOT, Invalid, apply_patch, checked_profile, digest, pinned_workspace
 
 
@@ -189,6 +190,9 @@ def publish(claim, repo, manifests, repository, remote, pulls, verify, network_e
             if accounts_validation.profile_matches(candidate):
                 accounts_validation.checked_profile(candidate)
                 source_manifests = manifests / "accounts"
+            elif transactions_validation.profile_matches(candidate):
+                transactions_validation.checked_profile(candidate)
+                source_manifests = manifests / "transactions"
             else:
                 checked_profile(candidate)
                 source_manifests = manifests

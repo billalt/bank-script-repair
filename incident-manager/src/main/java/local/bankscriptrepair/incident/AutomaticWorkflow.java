@@ -40,16 +40,17 @@ class AutomaticWorkflow {
                 """).query(UUID.class).list()) safe(() -> investigations.admitRepair(parent));
 
         for (var candidate : jdbc.sql("""
-                SELECT c.job_id,i.operation FROM java_repair_candidate c
+                SELECT c.job_id,i.operation,(c.candidate->>'validationProfileDigest') IS NOT NULL FROM java_repair_candidate c
                 JOIN investigation_job j ON j.job_id=c.job_id
                 JOIN incident i ON i.incident_id=j.incident_id
                 WHERE NOT EXISTS (SELECT 1 FROM patch_validation v WHERE v.job_id=c.job_id)
                 ORDER BY j.created_at,c.job_id LIMIT 8
-                """).query((r,n) -> new Candidate(r.getObject(1, UUID.class), r.getString(2))).list()) {
+                """).query((r,n) -> new Candidate(r.getObject(1, UUID.class), r.getString(2), r.getBoolean(3))).list()) {
             var profile = switch (candidate.operation()) {
                 case "LOGIN" -> PatchValidation.Profile.SELECTOR;
                 case "GET_ACCOUNTS" -> PatchValidation.Profile.ACCOUNTS;
-                case "GET_TRANSACTIONS" -> PatchValidation.Profile.PAGINATION;
+                case "GET_TRANSACTIONS" -> candidate.reviewed()
+                        ? PatchValidation.Profile.TRANSACTIONS : PatchValidation.Profile.PAGINATION;
                 default -> null;
             };
             if (profile != null) safe(() -> validation.submit(candidate.job(), profile));
@@ -62,5 +63,5 @@ class AutomaticWorkflow {
         }
     }
 
-    private record Candidate(UUID job, String operation) {}
+    private record Candidate(UUID job, String operation, boolean reviewed) {}
 }

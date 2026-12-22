@@ -79,6 +79,26 @@ def test_accounts_only_layout_preserves_login_session_and_transactions(client: T
     assert client.get("/accounts").text.strip() == baseline["/accounts"]
 
 
+def test_transaction_only_layout_changes_one_table_id_per_account(client: TestClient) -> None:
+    from app.main import templates
+    from app.transactions_layout import NEW_TABLE_ID, OLD_TABLE_ID, install
+
+    install(templates.env)
+    assert client.post("/login", data=CREDENTIALS).status_code == 303
+    session = client.cookies["mock_bank_session"]
+    paths = ("/login", "/accounts", "/accounts/acc-001/transactions", "/accounts/acc-002/transactions")
+    baseline = {path: client.get(path).text.strip() for path in paths}
+    assert client.put(ADMIN_PATH, json={"version": "transactions"}).json() == {"version": "transactions"}
+    for path in paths[:2]:
+        assert client.get(path).text.strip() == baseline[path]
+    for path in paths[2:]:
+        assert baseline[path].count(f'id="{OLD_TABLE_ID}"') == 1
+        assert client.get(path).text.strip() == baseline[path].replace(f'id="{OLD_TABLE_ID}"', f'id="{NEW_TABLE_ID}"')
+    assert client.cookies["mock_bank_session"] == session
+    assert client.put(ADMIN_PATH, json={"version": "v1"}).status_code == 200
+    assert client.get(paths[2]).text.strip() == baseline[paths[2]]
+
+
 @pytest.mark.parametrize(
     "body",
     [

@@ -159,19 +159,30 @@ def application_prompt(repair, historical):
         "editScope": scope, "requiredPreservation": specification["preservedBehavior"],
         "rejectionBehavior": specification["negativeTests"],
     }
-    accounts = specification["operation"] == "GET_ACCOUNTS" and bool(package.get("validationProfileDigest"))
-    if accounts:
-        task["validationProfile"] = {"name": "ACCOUNTS", "digest": package["validationProfileDigest"]}
+    selector_profile = {"GET_ACCOUNTS": "ACCOUNTS", "GET_TRANSACTIONS": "TRANSACTIONS"}.get(specification["operation"])
+    scoped_selector = bool(selector_profile and package.get("validationProfileDigest"))
+    if scoped_selector:
+        task["validationProfile"] = {"name": selector_profile, "digest": package["validationProfileDigest"]}
         if proof := package.get("parserCompatibility"):
             task["parserCompatibility"] = {"result": proof["kind"], "oldId": proof["oldId"], "newId": proof["newId"],
                                            "fixtureProof": proof["fixtureProofDigest"],
                                            "scope": "Verified snapshot structure and equivalent reviewed fixture inputs. "
                                                     "Historical text and link targets were redacted."}
-        task["acceptance"] = (
-            "Support the verified accounts-page layouts using current and baseline selector evidence. "
-            "Keep unique lookup and reject ambiguous layouts. Preserve account IDs, counts, balances, order, "
-            "transaction links and extraction, navigation and authentication. Tests and fixtures are read-only."
-        )
+        if selector_profile == "TRANSACTIONS":
+            task["acceptance"] = (
+                "Support both verified transaction table IDs with one unique, table-scoped lookup. "
+                "Preserve exact IDs, account association, date, order, signed amounts, type, currency and empty results. "
+                "Preserve login, accounts and guarded navigation. Reject ambiguous tables, malformed rows and duplicate IDs. "
+                "Tests and fixtures are read-only."
+            )
+            task["scopeResolution"] = [[row["id"], row["result"]] for row in package.get("requirementResolutions", [])
+                                       if row["status"] == "RESOLVED"]
+        else:
+            task["acceptance"] = (
+                "Support the verified accounts-page layouts using current and baseline selector evidence. "
+                "Keep unique lookup and reject ambiguous layouts. Preserve account IDs, counts, balances, order, "
+                "transaction links and extraction, navigation and authentication. Tests and fixtures are read-only."
+            )
     elif package.get("validationProfileDigest"):
         task["validationProfile"] = {"name": "SELECTOR", "digest": package["validationProfileDigest"]}
         task["acceptance"] = (
@@ -206,16 +217,18 @@ def application_prompt(repair, historical):
         if item["kind"] == "RUNTIME":
             events = data.get("events", [])
             failure = next((event for event in events if event.get("count") == 0
-                            and (not accounts or event.get("operation") == specification["operation"])), None)
+                            and (not scoped_selector or event.get("operation") == specification["operation"])), None)
             data = {"failureKind": data.get("failureKind"), "events": [failure] if failure else events[:2],
                     "frames": data.get("frames", [])[:2]}
         else:
             data = {key: data[key] for key in ("contentSha256", "selectorTokens") if key in data}
-            if package.get("validationProfileDigest") and not accounts:
+            if package.get("validationProfileDigest") and not scoped_selector:
                 data = {}  # Snapshot citations and verified structural attributes are in the task.
             if "selectorTokens" in data:
                 data["selectorTokens"] = [token for token in data["selectorTokens"]
-                                          if token.get("provenance") == "TRUSTED_LITERAL"]
+                                          if token.get("provenance") == "TRUSTED_LITERAL"
+                                          and (selector_profile != "TRANSACTIONS" or
+                                               (token["tag"], token["attribute"]) == ("table", "id"))]
         evidence.append({"evidence": item["id"], "kind": item["kind"], **data})
     if not any(item["kind"] == "RUNTIME" for item in evidence):
         for turn in repair["evidence"]:

@@ -73,6 +73,8 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         if (layout && !hasSnapshot(parent, "anchor")) missing.add("CURRENT_SNAPSHOT");
         if (layout && pin.baseline() != null && !hasSnapshot(parent, "baseline")) missing.add("PINNED_BASELINE");
         boolean accounts = evidence.usesAccountsProfile(pin);
+        boolean transactions = evidence.usesTransactionsProfile(pin);
+        boolean selectorSubstitution = accounts || transactions;
         boolean login = pin.anchor().operation().name().equals("LOGIN");
         var forms = layout && login ? evidence.verifiedForms(pin) : new InvestigationEvidence.FormEvidence(List.of(), List.of(), false);
         var currentForms = forms.current();
@@ -83,9 +85,9 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                 && evidence.hasBehavioralProfile();
         boolean controlsVerified = verifiedFormRepair &&
                 reviewedFormShape(currentForms, baselineForms, forms.unchangedSanitizedControls());
-        if (accounts && (!hasSnapshot(parent, "anchor") || !hasSnapshot(parent, "baseline")
-                || !verifiedIdChange(packet))) missing.add("VERIFIED_ACCOUNTS_LAYOUT");
-        if (verifiedFormRepair || accounts) {
+        if (selectorSubstitution && (!hasSnapshot(parent, "anchor") || !hasSnapshot(parent, "baseline")
+                || !verifiedIdChange(packet))) missing.add(transactions ? "VERIFIED_TRANSACTIONS_LAYOUT" : "VERIFIED_ACCOUNTS_LAYOUT");
+        if (verifiedFormRepair || selectorSubstitution) {
             if (verifiedFormRepair && scope == null) missing.add("BEHAVIORAL_SCOPE");
             if (verifiedFormRepair && !controlsVerified) missing.add("FORM_CONTROL_ROLES");
             try {
@@ -124,7 +126,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                 allowed.add(new EditRange(entry.id(), declaration.first(), declaration.last(), entry.digest()));
         }
         if (allowed.isEmpty()) missing.add("EDITABLE_CALL_SITE");
-        if (verifiedFormRepair || accounts) {
+        if (verifiedFormRepair || selectorSubstitution) {
             for (var target : allowed) {
                 if (!addDependencies(target, selected, verifiedSource, pinnedLines, units))
                     missing.add("INCOMPLETE_METHOD_DEPENDENCIES");
@@ -158,9 +160,9 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                 missing.add("REQUIREMENT_REVIEW_UNAVAILABLE");
             }
         }
-        var parserProof = accounts && missing.isEmpty() ? evidence.verifyParserCompatibility(pin, profileDigest,
+        var parserProof = selectorSubstitution && missing.isEmpty() ? evidence.verifyParserCompatibility(pin, profileDigest,
                 oldId -> hasPinnedLookup(oldId, selected, allowed, verifiedSource, pinnedLines)) : null;
-        if (accounts && parserProof == null) missing.add("PARSER_COMPATIBILITY_EVIDENCE");
+        if (selectorSubstitution && parserProof == null) missing.add("PARSER_COMPATIBILITY_EVIDENCE");
         var snapshots = java.util.stream.Stream.of("anchor", "baseline")
                 .flatMap(which -> parent.stream().filter(turn -> "OK".equals(turn.receipt().status())
                         && turn.action().tool() == Tool.SNAPSHOT && which.equals(turn.action().args(Snapshot.class).id()))
@@ -179,7 +181,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         var negativeTests = findings.plan().stream().map(RepairStep::negativeTest).filter(java.util.Objects::nonNull).toList();
         var specification = new Specification(pin.anchor().operation().name(),
                 pin.classification() == null ? "UNKNOWN" : pin.classification().reason().name(),
-                accounts ? List.of("Existing pinned login, accounts and transaction checks") : List.of(),
+                selectorSubstitution ? List.of("Existing pinned login, accounts and transaction checks") : List.of(),
                 preserved.isEmpty() ? List.of("Preserve unaffected behavior and authorization.") : preserved,
                 findings.plan().stream().map(RepairStep::test).toList(),
                 negativeTests.isEmpty() ? List.of("Reject missing or ambiguous matches and preserve rejection paths.") : negativeTests);
@@ -225,6 +227,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                                            Map<String, List<String>> lines) {
         String literal = Pattern.quote("\"#" + oldId + "\"");
         var references = new ArrayList<>(List.of(literal));
+        var declarations = new java.util.LinkedHashMap<String, String>();
         for (var citation : citations) {
             var citedLines = lines.get(citation.file());
             if (citedLines == null || citation.first() < 1 || citation.last() > citedLines.size()
@@ -232,11 +235,24 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
             String excerpt = String.join("\n", citedLines.subList(citation.first() - 1, citation.last()));
             var declaration = Pattern.compile("\\bString\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*" + literal + "\\s*;")
                     .matcher(excerpt);
+            String owner = java.nio.file.Path.of(files.get(citation.file()).path()).getFileName().toString()
+                    .replaceFirst("[.]java$", "");
             if (declaration.find()) {
-                String owner = java.nio.file.Path.of(files.get(citation.file()).path()).getFileName().toString()
-                        .replaceFirst("[.]java$", "");
+                declarations.put(owner, declaration.group(1));
                 references.add(Pattern.quote(owner + "." + declaration.group(1)));
             }
+        }
+        for (var citation : citations) {
+            var citedLines = lines.get(citation.file());
+            if (citedLines == null || citation.first() < 1 || citation.last() > citedLines.size()) continue;
+            String owner = java.nio.file.Path.of(files.get(citation.file()).path()).getFileName().toString()
+                    .replaceFirst("[.]java$", "");
+            var field = declarations.get(owner);
+            if (field == null) continue;
+            String excerpt = String.join("\n", citedLines.subList(citation.first() - 1, citation.last()));
+            var alias = Pattern.compile("\\bString\\s+([\\w$]+)\\s*=\\s*\"table\"\\s*\\+\\s*"
+                    + Pattern.quote(field) + "\\s*;").matcher(excerpt);
+            if (alias.find()) references.add(Pattern.quote(owner + "." + alias.group(1)));
         }
         var locator = Pattern.compile("\\.locator\\(\\s*(?:" + String.join("|", references) + ")\\s*\\)");
         return edits.stream().anyMatch(edit -> locator.matcher(String.join("\n",
@@ -343,8 +359,10 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
             addRead(reads, id, pin, evidence, entry, first, last, first, last, "WHOLE_SOURCE_UNIT");
             if (reads.size() == before) return false;
             var range = reads.getLast().receipt().sourceRanges().getFirst();
-            if (range.first() != first || range.last() != last) return false;
-            pending.headSet(last, true).clear();
+            if (range.first() != first || range.last() < first || range.last() > last) return false;
+            // The byte cap can return a prefix of a line window. Continue from
+            // the first uncovered line and retain the verified complete unit.
+            pending.headSet(range.last(), true).clear();
         }
         return true;
     }
@@ -387,7 +405,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
             var data = (tools.jackson.databind.node.ObjectNode) receipt.data();
             data.put("role", role);
             data.put("anchorFirst", anchorFirst);
-            data.put("anchorLast", anchorLast);
+            data.put("anchorLast", Math.min(anchorLast, receipt.sourceRanges().getFirst().last()));
             data.put("editable", JavaRepairWorkspace.editable(entry));
             reads.add(new Turn(ticket, 0, action,
                     new Receipt("p" + (reads.size() + 1), "OK", data, receipt.sourceRanges())));

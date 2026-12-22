@@ -22,6 +22,17 @@ class ParserFixtureTest(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 equivalence(self.baseline, changed)
 
+    def test_transaction_projection_preserves_table_caption_position(self):
+        baseline = ('<body><table id="original"><caption>History</caption><tbody>'
+                    '<tr><td>12.50</td></tr></tbody></table></body>')
+        target = baseline.replace('id="original"', 'id="replacement"')
+        proof = equivalence(baseline, target, projected_tags={"caption": "div"})
+        projected = baseline.replace("caption", "div")
+        self.assertEqual(proof["shapeDigest"], equivalence(projected, projected.replace(
+            'id="original"', 'id="replacement"'))["shapeDigest"])
+        with self.assertRaises(ValueError):
+            equivalence(baseline, target.replace("12.50", "12.51"), projected_tags={"caption": "div"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 """Instrument the managed Mock Bank without changing the pinned application source."""
-from app.accounts_server import app as bank
+from app.managed_server import app as bank
 from repair_worker import telemetry
 
 

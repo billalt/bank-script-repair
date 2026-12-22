@@ -29,3 +29,5 @@ Run `./run.sh validation reference <pinned-manifest> <java-image>` with the atte
 
 
 The managed worker also accepts the reviewed `ACCOUNTS` profile for a verified accounts candidate. It binds the application diff and supplemental manifest, checks the unchanged pinned login integration tests, and verifies exact default and expanded records across the original and new accounts layouts. Run `./run.sh accounts test` for the full offline regression. The legacy selector validator retains its original digest and profile.
+
+`TRANSACTIONS` uses the same fenced queue and nine stages for a digest-bound transaction extractor candidate. The sandbox reproduces the original table mismatch, checks the reviewed fixture and immutable Java source, and verifies exact default, expanded and empty records. It also checks existing login, accounts and navigation behavior and rejects ambiguous tables, malformed amounts, duplicate transaction IDs and wrong-account results. Run `./run.sh transactions test` for the complete offline workflow.

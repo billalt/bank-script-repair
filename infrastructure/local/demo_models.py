@@ -318,6 +318,65 @@ def require_successful_tools(history):
             raise RuntimeError("A required tool in the offline demonstration did not succeed")
 
 
+def _require_transaction_evidence(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def transaction_findings(context):
+    packet = context["evidenceOverview"]["collectedEvidence"]
+    by_kind = {item["kind"]: item for item in packet if item["kind"] != "SOURCE"}
+    runtime = by_kind["RUNTIME"]
+    current, baseline = by_kind["SNAPSHOT"], by_kind["BASELINE"]
+    proof = by_kind["PARSER_COMPATIBILITY"]
+    _require_transaction_evidence(any(event["operation"] == "GET_TRANSACTIONS" and event["kind"] == "MATCH_COUNT" and event["count"] == 0
+                for event in runtime["runtime"]["events"]), "Missing the zero-match runtime observation")
+    _require_transaction_evidence(proof["currentCapture"] == current["contentSha256"]
+            and proof["baselineCapture"] == baseline["contentSha256"], "Proof did not bind both captures")
+    old_id, new_id = proof["oldId"], proof["newId"]
+    for capture, selector in ((baseline, old_id), (current, new_id)):
+        _require_transaction_evidence(any(token["tag"] == "table" and token["attribute"] == "id" and token["token"] == selector
+                    for token in capture["selectorTokens"]), "Missing a reviewed table selector")
+    source = next(item for item in packet if item["kind"] == "SOURCE"
+                  and any("private static List<Transaction> readTransactions(" in line for line in item["lines"]))
+    _require_transaction_evidence(source["lines"][-1].strip() == "}" and any("TRANSACTIONS_TABLE_ELEMENT" in line for line in source["lines"]),
+            "Missing the complete pinned transaction method")
+    references = [{key: source[key] for key in ("evidence", "file", "first", "last")}]
+    citations = [item["evidence"] for item in (runtime, current, baseline)]
+    facts = [{"statement": "The pinned transaction table lookup reports no matches after the table identifier changes.",
+              "evidence": citations}]
+    hypotheses = [{"cause": f"The transaction table identifier changed from {old_id} to {new_id}.",
+                   "impact": "Transaction extraction cannot read the reviewed table rows.",
+                   "evidence": citations, "counterEvidence": [], "source": references}]
+    plan = [{"change": "Support both verified table identifiers while retaining unique table lookup.",
+             "test": "Compare exact transaction snapshots for both layouts.",
+             "preserve": "Preserve login, accounts, navigation and transaction record validation.",
+             "negativeTest": "Reject ambiguous tables, malformed rows and duplicate transaction identifiers.",
+             "source": references}]
+    return action("SUBMIT_FINDINGS", disposition="FINDINGS", facts=facts, hypotheses=hypotheses,
+                  unresolved=[], plan=plan, requirements=[
+                      {"id": "PARSER_COMPATIBILITY", "question": "Verify the parsed table shape and fixture equivalence."}])
+
+def transaction_patch(context):
+    task = context["codingTask"]
+    proof = task["parserCompatibility"]
+    _require_transaction_evidence(task["validationProfile"]["name"] == "TRANSACTIONS" and
+            any(row[0] == "PARSER_COMPATIBILITY" for row in task["scopeResolution"]),
+            "Transaction validation and parser readiness were missing from the request")
+    marker = "page.locator(V1Selectors.TRANSACTIONS_TABLE_ELEMENT)"
+    for span in context["sourceRanges"]:
+        for index, line in enumerate(span["lines"], span["first"]):
+            if marker not in line:
+                continue
+            replacement = marker[:-1] + f' + ", table#{proof["newId"]}")'
+            result = {"decision": "PATCH", "summary": "Support both verified transaction table identifiers.",
+                      "evidence": ["c1", "c2", "c3"], "edits": [
+                          {"file": span["file"], "first": index, "last": index, "evidence": span["evidence"],
+                           "lines": [" " * span["indent"] + line.replace(marker, replacement)]}]}
+            return Reply("SUCCESS", json.dumps({"result": result}), input_tokens=0, output_tokens=0)
+    raise AssertionError("The complete authorized transaction lookup was absent")
+
+
 class InvestigationFixture:
     async def complete(self, model, system, data, schema, output_cap):
         try:
@@ -338,6 +397,8 @@ class InvestigationFixture:
         evidence = receipts(history)
         overview = context.get("evidenceOverview", {})
         packet = overview.get("collectedEvidence", [])
+        if any(item.get("kind") == "PARSER_COMPATIBILITY" for item in packet):
+            return transaction_findings(context)
         packet_has_runtime = any(item.get("kind") == "RUNTIME" and item.get("status") == "OK"
                                  for item in packet)
         if "INCIDENT" not in evidence and not packet:
@@ -532,6 +593,8 @@ class CompactRepairFixture:
         try:
             context = json.loads(data)
             task = context["codingTask"]
+            if task.get("validationProfile", {}).get("name") == "TRANSACTIONS":
+                return transaction_patch(context)
             current, = task["forms"]["currentForms"]
             baseline, = task["forms"]["baselineForms"]
             replacement, legacy = current["trustedId"], baseline["trustedId"]
