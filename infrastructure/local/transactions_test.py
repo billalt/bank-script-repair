@@ -7,6 +7,7 @@ import os
 import secrets
 import tempfile
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -59,7 +60,17 @@ class Fixture:
         require({item["id"] for item in history} == expected, "Unexpected repair advice in the serialized request")
         if self.repair:
             return transaction_patch(context)
-        return transaction_findings(context)
+        reply = transaction_findings(context)
+        source = next(item for item in context["evidenceOverview"]["collectedEvidence"]
+                      if item["kind"] == "SOURCE" and any('String TRANSACTIONS_TABLE =' in line for line in item["lines"]))
+        first = next(number for number, line in enumerate(source["lines"], source["first"])
+                     if 'String TRANSACTIONS_TABLE =' in line)
+        require(first < source["last"] and 'String TRANSACTIONS_TABLE_ELEMENT =' in source["lines"][first - source["first"] + 1],
+                "Expected the old table selector and its alias in the same receipt")
+        decision = json.loads(reply.text)
+        decision["action"]["arguments"]["hypotheses"][0]["source"].append(
+            {"evidence": source["evidence"], "file": source["file"], "first": first, "last": first + 1})
+        return replace(reply, text=json.dumps(decision))
 
 
 def reproduce(stack, mode):

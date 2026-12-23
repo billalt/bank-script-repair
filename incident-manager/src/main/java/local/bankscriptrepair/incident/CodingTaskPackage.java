@@ -26,6 +26,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                          @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
                          ParserCompatibility.Proof parserCompatibility) {
     record EditRange(String file, int first, int last, String digest) {}
+    record CitationUnits(List<JavaSourceUnits.Unit> declarations, EditRange edit) {}
     private static final Pattern RECEIVER = Pattern.compile("\\b(?:var|[A-Z][\\w$]*)\\s+([\\w$]+)\\s*=\\s*new\\s+([A-Z][\\w$]*)\\s*\\(");
     private static final Pattern QUALIFIED = Pattern.compile("\\b([A-Z][\\w$]*)\\.([A-Z][A-Z_0-9]*)\\b");
     private static final int MAX_ADDITIONAL_READS = 16;
@@ -110,20 +111,15 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         for (var reference : references) {
             var entry = verifiedSource.get(reference.file());
             if (entry != null && isTest(entry.path())) continue;
-            boolean cited = entry != null && parent.stream().anyMatch(turn -> turn.receipt().id().equals(reference.evidence())
-                    && turn.receipt().sourceRanges().stream().anyMatch(range -> range.file().equals(reference.file())
-                        && range.first() <= reference.first() && range.last() >= reference.last())
-                    && entry.digest().equals(turn.receipt().data().path("file").path("digest").asText()));
-            var unit = units.getOrDefault(reference.file(), List.of()).stream()
-                    .filter(item -> item.covers(reference.first(), reference.last())).findFirst();
-            if (!cited || unit.isEmpty()) {
+            var cited = citationUnits(reference, entry, parent, pinnedLines.get(reference.file()),
+                    units.getOrDefault(reference.file(), List.of()), planReferences.contains(reference));
+            if (cited == null) {
                 missing.add("VERIFIED_SOURCE_UNIT");
                 continue;
             }
-            var declaration = unit.orElseThrow();
-            selected.add(new SourceRange(entry.id(), declaration.first(), declaration.last()));
-            if (planReferences.contains(reference) && declaration.method() && JavaRepairWorkspace.editable(entry))
-                allowed.add(new EditRange(entry.id(), declaration.first(), declaration.last(), entry.digest()));
+            for (var declaration : cited.declarations())
+                selected.add(new SourceRange(entry.id(), declaration.first(), declaration.last()));
+            if (cited.edit() != null) allowed.add(cited.edit());
         }
         if (allowed.isEmpty()) missing.add("EDITABLE_CALL_SITE");
         if (verifiedFormRepair || selectorSubstitution) {
@@ -205,6 +201,39 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                     List.of(), List.of(), false, scope, List.of(), profileDigest, resolutions, null);
         }
         return unsigned.withDigest(digest(unsigned));
+    }
+
+    static CitationUnits citationUnits(SourceCitation reference, InvestigationEvidence.Entry entry, List<Turn> parent,
+                                       List<String> lines, List<JavaSourceUnits.Unit> units, boolean planned) {
+        int first = reference.first(), last = reference.last();
+        if (entry == null || !entry.id().equals(reference.file()) || first < 1 || last < first || last > lines.size()
+                || parent.stream().noneMatch(turn -> {
+                    var receipt = turn.receipt();
+                    return receipt != null && "OK".equals(receipt.status()) && reference.evidence().equals(receipt.id())
+                            && entry.digest().equals(receipt.data().path("file").path("digest").asText())
+                            && receipt.sourceRanges().stream().anyMatch(range -> range.file().equals(entry.id())
+                                && range.first() <= first && range.last() >= last);
+                })) return null;
+
+        for (var unit : units) {
+            if (unit.covers(first, last)) {
+                var edit = planned && unit.method() && JavaRepairWorkspace.editable(entry)
+                        ? new EditRange(entry.id(), unit.first(), unit.last(), entry.digest()) : null;
+                return new CitationUnits(List.of(unit), edit);
+            }
+        }
+
+        var declarations = units.stream().filter(unit -> unit.first() <= last && unit.last() >= first)
+                .sorted(java.util.Comparator.comparingInt(JavaSourceUnits.Unit::first)).toList();
+        if (declarations.isEmpty() || declarations.getFirst().first() > first) return null;
+        int covered = first - 1;
+        for (var unit : declarations) {
+            if (unit.first() > covered + 1 && lines.subList(covered, unit.first() - 1).stream().anyMatch(line -> !line.isBlank()))
+                return null;
+            covered = Math.max(covered, unit.last());
+        }
+        // A citation across declarations supplies context only. Edits still require a plan citation inside one method.
+        return covered >= last ? new CitationUnits(declarations, null) : null;
     }
 
     boolean verifies(UUID investigation, Pin pin, Findings findings, InvestigationEvidence.Packet packet) {

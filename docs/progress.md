@@ -1,12 +1,26 @@
 # Project progress
 
+### C20 · Multi-declaration citation fix · 2026-12-23
+
+- Coding package preparation now includes the adjacent Java declarations selected by a multi-declaration citation as read-only context. The receipt still has to cover the entire citation and match the pinned file digest. Only a repair-plan citation contained in one editable method can authorize its digest-bound edit range.
+- Replayed the accepted `INV000000010` findings and verified captures through `./run.sh investigation replay-package`. The package for the `COD000000013` evidence was `READY`, with no missing evidence and the same parser compatibility proof. The only edit range was `MockBankV1TransactionsExtractor.java` lines 106–146. The serialized tool-free request measured 13,010 of 15,232 input units.
+- `COD000000013` remains queued in the live database with its original elapsed deadline. Replay did not change its state or deadline, reserve budget, rerun the investigation, or start the polling workers. The existing job cannot dispatch after its deadline.
+- Passed 37 focused Java tests, including four citation regressions. The offline `./run.sh transactions test` reproduced the two-field citation, passed all nine independent validation stages, and verified C19 collector recovery. Verification made zero paid model calls.
+
+### C20 · Controlled live verification · 2026-12-22
+
+- Deployed `de1a8800192cc6533aaefcccf83a68c6bf8894d3` to `ngwi-live-c17` in manual workflow mode with C19 observability. Verified managed service health, six Grafana dashboards, seven healthy Prometheus scrape targets, migration V27, and the existing active artifact at epoch 1. Historical approval, publication, and knowledge counts were verified before and after the run.
+- The pinned V1 execution returned two accounts and ten transactions. Switching only the transaction page reproduced `GET_TRANSACTIONS / SELECTOR_MISMATCH` on the same artifact. `INC000000004` captured verified baseline and failure snapshots and the reviewed table-ID substitution. `INV000000010` completed with accepted findings after one live call. It recorded HTTP 200, 3,657 input tokens, 556 output tokens, and a $0.056 reservation. MiniLM retrieval completed with zero matches and the serialized model request included zero historical repairs.
+- `COD000000013` was queued for a preview. The preview returned `BLOCKED` with `VERIFIED_SOURCE_UNIT` and `PARSER_COMPATIBILITY_EVIDENCE`. The accepted investigation cited `V1Selectors.java` lines 22–23 as one verified range. The range spans two field declarations, and the package builder requires each cited range to fit inside a single parsed unit. That rejection short-circuited the package proof check even though the investigation's fixture proof was present. The run stopped before a coding dispatch, candidate creation, or validation. No candidate is eligible for review.
+- Restored and confirmed V1. The investigation and coding polling workers were left stopped after the controlled run because the coding job remains queued. Automatic admission is disabled. The rolling budget available immediately after the run was $1.008 of the existing $1.12 cap. No review, publication, indexing, or activation was performed for this incident.
+
 ### C20 · Transaction-page repair · 2026-12-22
 
 - Added a managed transaction-only layout and a reviewed `TRANSACTIONS` profile on the existing validation queue. The active artifact supplies the original V1 success and the table lookup failure. C20 preserves the active source pin, and the original Java script, SDK and earlier validation profiles retain their original bytes.
 - Incident Manager verifies both sanitized captures, the successful baseline execution, the observed zero-match event, the complete transaction lookup, its declarations, and the reviewed fixture comparison. The bounded LangGraph investigation provides evidence-backed findings to a `READY` coding package. The coding worker makes one tool-free call and emits an application-only patch or an abstention.
 - In an isolated offline stack, all nine validation stages passed. The workflow simulated a reviewer approval and publication, indexed a 384-dimensional MiniLM embedding bound to the approved run, and included the historical repair in both serialized requests for a separate transaction incident. An incompatible baseline blocked before reservation. The pgvector integration verified operation, category and current-incident exclusions. The C19 test verified trace propagation, span links, structured logs, RAG and budget metrics, dashboard provisioning and collector recovery.
 - `./run.sh transactions test`, `./run.sh accounts test`, `./run.sh knowledge test`, and `./run.sh investigation transport-test` passed. The full offline `./run.sh demo --observability` passed all 25 stages, including the login workflow and browser verification. Focused verification passed 36 Java tests, 89 AI-platform tests, 79 Mock Bank tests, three fixture-proof tests, 12 validator tests, 21 dashboard tests and nine gateway tests. The dashboard production build passed.
-- The managed live environment remains on C19. C20 verification used zero paid inference and local embeddings. [Transaction repair runbook](local-interactive-runbook.md#transaction-page-repair)
+- At the offline checkpoint the managed environment was still on C19. Offline C20 verification used zero paid inference and local embeddings. [Transaction repair runbook](local-interactive-runbook.md#transaction-page-repair)
 
 ### C19 · Local observability · 2026-12-22
 

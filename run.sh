@@ -83,17 +83,23 @@ case "${1:-help}" in
           PYTHONPATH=infrastructure/local python3 -B -m unittest infrastructure.local.test_dev.ArtifactTest.test_candidate_publish_can_preserve_catalog_selection infrastructure.local.test_dev.LifecycleTest.test_platform_selects_active_ledger_artifact_not_new_build_candidate infrastructure.local.test_dev.LifecycleTest.test_managed_selection_fails_closed_for_digest_mismatch_tampering_or_missing_attestation infrastructure.local.test_dev.LifecycleTest.test_managed_startup_rejects_partial_activation_before_starting_services infrastructure.local.test_dev.LifecycleTest.test_explicit_script_activation_is_separate_from_startup infrastructure.local.test_dev.LifecycleTest.test_explicit_activation_rejects_candidate_without_existing_source_attestation infrastructure.local.test_dev.LifecycleTest.test_live_ai_workers_share_the_explicit_local_embedding_configuration infrastructure.local.test_dev.LifecycleTest.test_live_workers_reuse_prepared_embedding_directory_and_persist_it infrastructure.local.test_dev.LifecycleTest.test_offline_workers_keep_fake_embeddings_even_with_local_path_configured infrastructure.local.test_dev.LifecycleTest.test_embedding_directory_is_the_prepared_model_directory
           PYTHONPATH=infrastructure/local python3 -B -m unittest infrastructure.local.test_dev.LifecycleTest.test_live_budget_is_persisted_and_applied_to_both_agents_and_shared_ledger infrastructure.local.test_dev.LifecycleTest.test_live_budget_configuration_survives_restart_from_managed_state
         fi
-        ./mvnw -B -pl incident-manager -am -Dtest=ParserCompatibilityTest,RepairRequirementsTest,InvestigationSourceDiscoveryTest,InvestigationContractTest,InvestigationReviewTest,SharedAiBudgetTest,RepairQueueBudgetTest \
+        ./mvnw -B -pl incident-manager -am -Dtest=CodingTaskPackageTest,ParserCompatibilityTest,RepairRequirementsTest,InvestigationSourceDiscoveryTest,InvestigationContractTest,InvestigationReviewTest,SharedAiBudgetTest,RepairQueueBudgetTest \
           -Dsurefire.failIfNoSpecifiedTests=false test
         ./run.sh dashboard test
         exec python3 -B infrastructure/local/investigation_retry_test.py
         ;;
       transport-test) exec python3 -B infrastructure/local/investigation_retry_test.py --transport-only ;;
-      *) echo "Usage: ./run.sh investigation test|transport-test" >&2; exit 2 ;;
+      replay-package)
+        : "${CODING_REPLAY_INPUT:?Set CODING_REPLAY_INPUT to the private replay input}"
+        : "${CODING_REPLAY_OUTPUT:?Set CODING_REPLAY_OUTPUT to the private replay output}"
+        umask 077
+        exec ./mvnw -B -pl incident-manager -am -Dtest=CodingPreparationReplayTest -Dsurefire.failIfNoSpecifiedTests=false test
+        ;;
+      *) echo "Usage: ./run.sh investigation test|transport-test|replay-package" >&2; exit 2 ;;
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up [--live-ai] [--observability]|down|restart|status|logs [service]|test|demo [--live-ai|--observability]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-id-or-uuid> [--markdown]|observability test|operational-ids test|reporting test|accounts test|transactions test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|help"
+    echo "Usage: ./run.sh up [--live-ai] [--observability]|down|restart|status|logs [service]|test|demo [--live-ai|--observability]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-id-or-uuid> [--markdown]|observability test|operational-ids test|reporting test|accounts test|transactions test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|replay-package|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac
