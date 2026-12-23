@@ -1,5 +1,12 @@
 # Project progress
 
+### C20 · Controlled coding successor · 2026-12-23
+
+- Deployed `976cb935452edb7c0f7066481ed98d12e4e5c57d` to `ngwi-live-c17` with C19 observability and automatic admission disabled. Both live agent polling workers stayed stopped. The supported coding claim lifecycle recorded `COD000000013` as `EXPIRED / ABSOLUTE_DEADLINE_EXCEEDED`. The coding retry endpoint created `COD000000014` linked to that attempt and to the original accepted `INV000000010` for `INC000000004`.
+- The preview and claimed package `PKG000000009` were `READY`. The original parser compatibility proof, source and artifact pins, and activation epoch matched the prior replay. The only edit range was `MockBankV1TransactionsExtractor.java` lines 106–146. The bound tool-free request used 13,010 of 15,232 input units. The MiniLM retrieval returned zero matches, and the prompt allocation included zero historical repairs.
+- The one-shot operator runner reserved $0.056, then rejected the valid schema before invoking the provider. Its guard compared the class name to `RepairDecision`, which is an alias for the class `CodingDecision`. The worker persisted `BLOCKED / PROVIDER_FAILED` with diagnostic `PROVIDER_PROTOCOL`. The reservation was retained and the attempt stopped. No provider request was sent, so provider duration, HTTP status, and token usage are unavailable. The worker span measured 7.252 seconds, and the failed dispatch span measured only the local guard. No candidate or validation run exists for this attempt.
+- Rolling availability was $1.064 before the attempt and $1.008 afterward. The historical ledger, approvals, knowledge records, source pins and epoch 1 were preserved. V1 remained selected. No other job was queued and no approval, publication, indexing, or activation occurred for this successor.
+
 ### C20 · Multi-declaration citation fix · 2026-12-23
 
 - Coding package preparation now includes the adjacent Java declarations selected by a multi-declaration citation as read-only context. The receipt still has to cover the entire citation and match the pinned file digest. Only a repair-plan citation contained in one editable method can authorize its digest-bound edit range.
