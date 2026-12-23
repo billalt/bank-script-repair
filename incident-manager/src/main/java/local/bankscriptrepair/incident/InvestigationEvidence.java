@@ -1075,6 +1075,10 @@ class InvestigationEvidence {
         return binding;
     }
 
+    List<ReviewedValidation.NegativeContract> transactionNegativeContracts(String profileDigest) throws IOException {
+        return ReviewedValidation.transactionNegativeContracts(repository, profileDigest);
+    }
+
     record BehavioralProfile(String description, String path, String digest) {}
     record BehavioralScope(BehavioralProfile validator, List<String> nativeDifferences) {}
 

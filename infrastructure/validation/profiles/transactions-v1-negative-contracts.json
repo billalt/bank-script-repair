@@ -1,0 +1,9 @@
+{
+  "validationProfileDigest": "7f957e917baf3680f3810060b80c8dc22913fd21b5572cfbefd324a2793e7811",
+  "scenarios": [
+    {"operation": "GET_TRANSACTIONS", "failureReason": "SELECTOR_MISMATCH", "diagnosticSelector": "#transactionsTable"},
+    {"operation": "GET_TRANSACTIONS", "failureReason": "INVALID_DATA", "diagnosticSelector": ".transaction-amount"},
+    {"operation": "GET_TRANSACTIONS", "failureReason": "INVALID_DATA", "diagnosticSelector": ".transaction-id"},
+    {"operation": "GET_TRANSACTIONS", "failureReason": "INVALID_DATA", "diagnosticSelector": "#accountNumber"}
+  ]
+}

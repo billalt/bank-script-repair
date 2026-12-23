@@ -159,6 +159,12 @@ def application_prompt(repair, historical):
         "editScope": scope, "requiredPreservation": specification["preservedBehavior"],
         "rejectionBehavior": specification["negativeTests"],
     }
+    if contracts := specification.get("negativeContracts"):
+        task["reviewedNegativeContracts"] = contracts
+        task["reviewedNegativeContractRule"] = (
+            "Preserve each exact operation, failure reason and diagnostic selector. These reviewed contracts take "
+            "precedence over conflicting investigation suggestions, including changes to diagnostic selectors."
+        )
     selector_profile = {"GET_ACCOUNTS": "ACCOUNTS", "GET_TRANSACTIONS": "TRANSACTIONS"}.get(specification["operation"])
     scoped_selector = bool(selector_profile and package.get("validationProfileDigest"))
     if scoped_selector:

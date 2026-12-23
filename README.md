@@ -395,3 +395,5 @@ Use `./run.sh up --observability` to start the optional Collector, Prometheus,
 Grafana, and Jaeger services. `./run.sh demo --observability` verifies the
 telemetry with the offline fixture workflow. The local guide lists endpoints,
 lifecycle commands, and measured container usage. [Local observability](docs/observability.md)
+
+Transaction coding requests carry the reviewed operation, failure reason and exact diagnostic selector for each transaction failure scenario. Verify the serialized request and independent validation together with `./run.sh transactions test`.

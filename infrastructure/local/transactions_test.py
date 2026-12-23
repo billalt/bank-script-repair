@@ -59,6 +59,17 @@ class Fixture:
         expected = {self.historical} if self.historical else set()
         require({item["id"] for item in history} == expected, "Unexpected repair advice in the serialized request")
         if self.repair:
+            task = context["codingTask"]
+            contracts = task["reviewedNegativeContracts"]
+            actual = {(row["operation"], row["failureReason"], row["diagnosticSelector"]) for row in contracts}
+            require(len(contracts) == 4 and actual == {
+                ("GET_TRANSACTIONS", "SELECTOR_MISMATCH", "#transactionsTable"),
+                ("GET_TRANSACTIONS", "INVALID_DATA", ".transaction-amount"),
+                ("GET_TRANSACTIONS", "INVALID_DATA", ".transaction-id"),
+                ("GET_TRANSACTIONS", "INVALID_DATA", "#accountNumber"),
+            }, "Serialized coding request omitted exact reviewed diagnostics")
+            require("precedence over conflicting investigation suggestions" in task["reviewedNegativeContractRule"],
+                    "Serialized coding request omitted reviewed contract precedence")
             return transaction_patch(context)
         reply = transaction_findings(context)
         source = next(item for item in context["evidenceOverview"]["collectedEvidence"]

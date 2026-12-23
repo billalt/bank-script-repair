@@ -2,6 +2,7 @@ package local.bankscriptrepair.incident;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.List;
 import local.bankscriptrepair.hintsdk.ReleaseEvidence;
 
 record ReviewedValidation(int version, String profile, JavaRepairWorkspace.FileChange file, String diff,
@@ -10,6 +11,22 @@ record ReviewedValidation(int version, String profile, JavaRepairWorkspace.FileC
     static final String SELECTOR_PATH = "infrastructure/validation/profiles/selector-v1.json";
 
     record Binding(String digest, ReviewedValidation contract) {}
+
+    record NegativeContract(String operation, String failureReason, String diagnosticSelector) {}
+    private record NegativeContracts(String validationProfileDigest, List<NegativeContract> scenarios) {}
+
+    static List<NegativeContract> transactionNegativeContracts(Path repository, String profileDigest) throws IOException {
+        var path = repository.resolve("infrastructure/validation/profiles/transactions-v1-negative-contracts.json");
+        var config = FailureEvent.JSON.readValue(ReleaseEvidence.read(path, 4096), NegativeContracts.class);
+        if (!profileDigest.equals(config.validationProfileDigest()) || config.scenarios() == null
+                || config.scenarios().isEmpty() || config.scenarios().size() > 16
+                || config.scenarios().stream().distinct().count() != config.scenarios().size()
+                || config.scenarios().stream().anyMatch(row -> row == null || !"GET_TRANSACTIONS".equals(row.operation())
+                    || row.failureReason() == null || !row.failureReason().matches("[A-Z_]{1,40}")
+                    || row.diagnosticSelector() == null || !row.diagnosticSelector().matches("[.#][A-Za-z][A-Za-z0-9_-]{0,63}")))
+            throw new IOException("Invalid reviewed negative contracts");
+        return List.copyOf(config.scenarios());
+    }
 
     static Binding read(Path repository, PatchValidation.Profile profile) throws IOException {
         boolean companion = profile == PatchValidation.Profile.SELECTOR;

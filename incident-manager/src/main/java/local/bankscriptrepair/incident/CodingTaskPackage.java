@@ -32,7 +32,9 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
     private static final int MAX_ADDITIONAL_READS = 16;
 
     record Specification(String operation, String failureClassification, List<String> affectedTests,
-                         List<String> preservedBehavior, List<String> positiveTests, List<String> negativeTests) {}
+                         List<String> preservedBehavior, List<String> positiveTests, List<String> negativeTests,
+                         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                         List<ReviewedValidation.NegativeContract> negativeContracts) {}
 
     static CodingTaskPackage prepare(UUID investigation, Pin pin, Findings findings, InvestigationEvidence.Packet packet,
                                      List<Turn> parent, InvestigationEvidence evidence) {
@@ -82,6 +84,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         var baselineForms = forms.baseline();
         var scope = layout ? evidence.behavioralScope(pin, forms) : null;
         String profileDigest = null;
+        List<ReviewedValidation.NegativeContract> negativeContracts = null;
         boolean verifiedFormRepair = layout && pin.anchor().operation().name().equals("LOGIN")
                 && evidence.hasBehavioralProfile();
         boolean controlsVerified = verifiedFormRepair &&
@@ -95,6 +98,14 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                 profileDigest = evidence.reviewedValidation(pin).digest();
             } catch (IOException invalid) {
                 missing.add("VALIDATION_PROFILE");
+            }
+        }
+
+        if (transactions && profileDigest != null) {
+            try {
+                negativeContracts = evidence.transactionNegativeContracts(profileDigest);
+            } catch (IOException | tools.jackson.core.JacksonException invalid) {
+                missing.add("VALIDATION_NEGATIVE_CONTRACTS");
             }
         }
 
@@ -180,7 +191,8 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                 selectorSubstitution ? List.of("Existing pinned login, accounts and transaction checks") : List.of(),
                 preserved.isEmpty() ? List.of("Preserve unaffected behavior and authorization.") : preserved,
                 findings.plan().stream().map(RepairStep::test).toList(),
-                negativeTests.isEmpty() ? List.of("Reject missing or ambiguous matches and preserve rejection paths.") : negativeTests);
+                negativeTests.isEmpty() ? List.of("Reject missing or ambiguous matches and preserve rejection paths.") : negativeTests,
+                negativeContracts);
         var files = verifiedSource.values().stream().map(entry -> new InvestigationEvidence.SourceFile(entry.id(),
                 entry.path(), entry.sdk(), JavaRepairWorkspace.editable(entry), entry.digest())).toList();
         var unsigned = new CodingTaskPackage(id, 3, pin.incident(), investigation, pin.source().commit(),

@@ -1,5 +1,10 @@
 # Project progress
 
+### C20 · Reviewed coding diagnostics · 2026-12-23
+
+- Transaction coding packages now bind four exact negative diagnostic contracts from the reviewed configuration to the verified package. The serialized task instructs the Coding Agent to preserve them over conflicting investigation suggestions. The existing independent validation profile, validator and edit authorization remain unchanged.
+- `./run.sh transactions test` verified the serialized contracts, all nine independent validation stages, simulated publication, local embedding retrieval and observability in an isolated stack. Zero paid model calls.
+
 ### C20 · Controlled coding successor · 2026-12-23
 
 - Deployed `976cb935452edb7c0f7066481ed98d12e4e5c57d` to `ngwi-live-c17` with C19 observability and automatic admission disabled. Both live agent polling workers stayed stopped. The supported coding claim lifecycle recorded `COD000000013` as `EXPIRED / ABSOLUTE_DEADLINE_EXCEEDED`. The coding retry endpoint created `COD000000014` linked to that attempt and to the original accepted `INV000000010` for `INC000000004`.

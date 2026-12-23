@@ -1049,3 +1049,5 @@ the authoritative token, eligibility-adjacent workflow, and reservation measures
 The managed lifecycle continues application startup when the optional stack
 is unavailable. Running applications queue and drop telemetry independently of
 repair work. C19 adds no repair database migration. [Local observability](observability.md)
+
+The transaction coding package includes exact negative diagnostic contracts from the reviewed companion configuration. The companion names the immutable transaction validation profile by SHA-256. Package readiness requires a matching, well-formed companion, and the package digest covers the contracts. The Coding Agent receives the operation, failure reason and exact selector for each scenario, with explicit precedence over investigation suggestions. The independent validator and its profile remain unchanged.
