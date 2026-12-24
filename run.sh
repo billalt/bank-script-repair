@@ -50,7 +50,14 @@ case "${1:-help}" in
     [ "${2:-}" = "test" ] || { echo "Usage: ./run.sh transactions test" >&2; exit 2; }
     exec uv run --project ai-platform --locked --no-dev --extra local-knowledge python -B infrastructure/local/transactions_test.py
     ;;
-  demo) shift; exec uv run --project ai-platform --locked --no-dev python -B infrastructure/local/demo.py "$@" ;;
+  demo)
+    if [ "${2:-}" = guide ]; then
+      [ "$#" -eq 2 ] || { echo "Usage: ./run.sh demo guide" >&2; exit 2; }
+      exec cat docs/interview-demo.md
+    fi
+    shift
+    exec uv run --project ai-platform --locked --no-dev python -B infrastructure/local/demo.py "$@"
+    ;;
   report) shift; exec python3 -B infrastructure/local/report.py "$@" ;;
   observability)
     [ "${2:-}" = "test" ] || { echo "Usage: ./run.sh observability test" >&2; exit 2; }
@@ -119,7 +126,7 @@ case "${1:-help}" in
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up [--live-ai] [--observability]|down|restart|status|logs [service]|test|demo [--live-ai|--observability]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-id-or-uuid> [--markdown]|observability test|operational-ids test|reporting test|accounts test|transactions test|publication test|integration-test|classification test|integration-test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|replay-package|help"
+    echo "Usage: ./run.sh up [--live-ai] [--observability]|down|restart|status|logs [service]|test|demo [guide|--live-ai|--observability]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-id-or-uuid> [--markdown]|observability test|operational-ids test|reporting test|accounts test|transactions test|publication test|integration-test|classification test|integration-test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|replay-package|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

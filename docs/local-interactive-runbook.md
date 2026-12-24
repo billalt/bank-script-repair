@@ -6,6 +6,8 @@ Platform restarts reuse the currently active, digest-verified `mock-bank/v1` art
 
 ## Start, sign in, and inspect
 
+These commands assume a managed profile with an authorized artifact in its Activation Ledger. For a fresh checkout, `./run.sh demo --observability` provisions a disposable synthetic activation.
+
 ```sh
 ./run.sh up
 ./run.sh status
@@ -102,7 +104,7 @@ DEV_MANUAL_WORKFLOW=true ./run.sh up --live-ai --observability
 
 ## Publish REP000000005 after authorization
 
-Use the existing `ngwi-live-c17` managed state and an explicitly authorized GitHub destination that contains the pinned commit in its main history. At the last read-only check, `REP000000005` was eligible for approval with all nine stages passed on `VAL000000005`. Its pinned source is `d0f0a8b3603dc676b71c9c03d54d12dfd33dcd27` and its candidate SHA-256 is `4bbf1093700b911f57bb9d77726e509ecb1068c5b0d32e294185b26dda49a005`.
+This is the historical C20.1 publication procedure. `REP000000005` already received human approval against all nine passed stages of `VAL000000005` and was published to [GitHub PR #1](https://github.com/billalt/bank-script-repair/pull/1). Use the steps below as a reference for a separately authorized future candidate. The recorded source pin was `d0f0a8b3603dc676b71c9c03d54d12dfd33dcd27` and the candidate SHA-256 was `4bbf1093700b911f57bb9d77726e509ecb1068c5b0d32e294185b26dda49a005`. For a read-only walkthrough of the existing repair, use the [interview demo](interview-demo.md).
 
 1. Check out the verified C20.1 code. In GitHub, create a fine-grained personal access token restricted to the authorized repository. Grant **Contents → Read and write** for Git branch creation and **Pull requests → Read and write**. Obtain any required organization token approval. [GitHub token setup](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
 2. From the repository root, create an owner-only token file in the existing ignored state. The prompt accepts the token without echoing it. This command refuses to overwrite a file.

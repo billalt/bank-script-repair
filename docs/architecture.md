@@ -1,5 +1,7 @@
 # Architecture
 
+Start with the [current system design and diagrams](system-design.md) and the [function-level agent workflows](agent-workflows.md). This reference preserves component design decisions and historical verification checkpoints.
+
 Bank Script Repair is a local proof of concept for learning and demonstrating end-to-end autonomous AI investigation and Java bank script repair. The Java 21 script runs against the synthetic Mock Bank, and the Python 3.12 LangGraph workflow investigates failures from durable evidence. Favor the simplest working path from failure to a verified repair. Preserve existing security and recovery controls. Earlier capacity and deployment discussions are historical engineering exercises and are outside the current POC acceptance criteria.
 
 ## Module responsibilities
@@ -25,7 +27,7 @@ Bank Script Repair is a local proof of concept for learning and demonstrating en
 3. The worker verifies and stages the pinned bundle, runs it against Mock Bank with sandboxed Chromium, and returns a structured result. The supervisor validates the result identity and verifies container removal before releasing the slot.
 4. The API maps the final outcome to HTTP. After a crash, recovery reconciles outstanding journal records by verified Docker identity and keeps capacity reserved while cleanup is uncertain.
 
-See the [local startup instructions](../README.md#start-ngwi-locally) and [Docker worker configuration](../infrastructure/ngwi-worker/README.md).
+See the [local startup instructions](runtime-reference.md#start-ngwi-locally) and [Docker worker configuration](../infrastructure/ngwi-worker/README.md).
 
 ## Bank script diagnostics
 

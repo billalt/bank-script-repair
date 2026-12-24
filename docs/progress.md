@@ -1,5 +1,12 @@
 # Project progress
 
+### C22 · Architecture documentation and interview demo · 2026-12-24
+
+- Deployed C21 commit `8d08f1e4f8d05eda8e3ad9aa21ccdd7accff2de3` to `ngwi-live-c17` with the existing GitHub destination, manual workflow and observability configuration. Both AI polling workers stayed stopped. The dashboard returned HTTP 200, all seven Prometheus targets were healthy, and Grafana provisioned six dashboards.
+- Before-and-after read-only checks matched 12 durable tables, the credential files and the source attestation catalog. The V1 artifact and activation epoch 1, existing budget records, and published candidate were preserved. Both recorded transaction captures matched their pinned byte lengths and hashes. PR #1 remains open.
+- Added a concise README, a current [system design](system-design.md), a [function-level agent guide](agent-workflows.md) and a [15-minute interview demo](interview-demo.md). Detailed standalone procedures moved to the [runtime reference](runtime-reference.md). The demo distinguishes the live model proposal, failed validation, human-assisted revision, human approval, real publication and historical indexing from deterministic offline tests.
+- Verified `./run.sh demo guide`, rendered all 11 Mermaid diagrams in Chromium, and checked documentation links. Chromium also rendered the managed incident, its C21 eligibility and `VAL000000005`. The full observable demo passed 26 stages with four deterministic fixture calls, zero paid calls and zero reserved microdollars. The transaction regression passed nine validation stages and checked retrieval provenance and the fail-closed incompatible baseline. Fresh managed profiles require an authorized activation before startup. The guide uses the disposable automated workflow for fresh checkouts.
+
 ### C21 · Failure classification and negative scenarios · 2026-12-24
 
 - Managed startup enrolls reviewed selector, authentication and infrastructure diagnostics alongside the existing artifact attestations. Incident Manager checks classification, structural diagnosis and evidence consistency at admission, claim and reservation. Login, accounts and transaction investigations reuse verified runtime evidence and operation-specific readiness. Coding retains its single tool-free call. The dashboard reports eligibility, evidence gaps and operator actions. Provider connection and temporary HTTP outcomes are reported separately from bank failure causes.
@@ -552,7 +559,7 @@ The managed C17 follow-up adds an operator-only retry for terminal expired or ab
 
 - The final review found no critical or high-severity issues and required no production changes. The diff audit found no added secrets, generated files, or temporary artifacts.
 - The final regression passed **549 tests** with zero failures or skips. This includes **393 Java unit tests, 85 Java integration tests** (eight real Redis tests and ten Docker acceptance tests), and **71 Mock Bank Python tests**.
-- The [README](../README.md#component-6--redis-distributed-snapshot-sampling) documents local configuration. The [architecture](architecture.md#redis-distributed-success-sampling) records lease ownership, wait bounds, and recovery behavior. Abrupt power loss and failover remain unverified. A crash can lose queued evidence independently of the Redis cooldown.
+- The [README](runtime-reference.md#component-6--redis-distributed-snapshot-sampling) documents local configuration. The [architecture](architecture.md#redis-distributed-success-sampling) records lease ownership, wait bounds, and recovery behavior. Abrupt power loss and failover remain unverified. A crash can lose queued evidence independently of the Redis cooldown.
 
 ## Checkpoint · Step 6.3
 
@@ -572,11 +579,11 @@ The managed C17 follow-up adds an operator-only retry for terminal expired or ab
 - The bounded in-memory sampler defaults to one success per bank, script version, artifact digest, and operation per hour after delivery. Failures bypass sampling. Authenticated IPC carries validated projections to a bounded host handoff after verified container cleanup. Evidence is opt-in and requires a matching worker image. REST responses retain their banking payloads.
 - Final review isolated malformed optional evidence from the banking result and retained failure evidence when the frame could fit it without success evidence.
 - The final regression passed **532 tests** with no failures or skips. This includes **385 Java unit tests, 76 Java integration tests** (nine Docker acceptance tests), and **71 Mock Bank Python tests**.
-- Playwright capture remains best effort during driver stalls. Worker crashes can lose undelivered evidence. The sampler and handoff reset on restart. See the [configuration](../README.md#component-5--hintsdk) and [architecture](architecture.md#hintsdk-html-evidence).
+- Playwright capture remains best effort during driver stalls. Worker crashes can lose undelivered evidence. The sampler and handoff reset on restart. See the [configuration](runtime-reference.md#component-5--hintsdk) and [architecture](architecture.md#hintsdk-html-evidence).
 
 ## Completed checkpoint · Step 4.12
 
-- The [README](../README.md#component-4--ngwi-simulator) documents local startup, bundle publication, and API calls. The [architecture](architecture.md) records the final execution flow, isolation, resource limits, and recovery behavior.
+- The [README](runtime-reference.md#component-4--ngwi-simulator) documents local startup, bundle publication, and API calls. The [architecture](architecture.md) records the final execution flow, isolation, resource limits, and recovery behavior.
 - The final clean regression passed **515 tests** with no failures or skips. The total includes **370 Java unit tests, 74 Java integration tests** (including seven Docker acceptance tests), and **71 Mock Bank Python tests**.
 - Docker daemon restart and host power-loss recovery remain unverified. Unresolved ownership or cleanup retains the admission slot. The simulator assumes trusted local callers and trusted script bundles.
 
