@@ -105,15 +105,16 @@ final class MockBankV1TransactionsExtractor {
 
     private static List<Transaction> readTransactions(Page page, V1PageReader reader, Account account)
             throws BankScriptException {
-        // Check the V1 table first so layout V2 fails at #transactionsTable.
-        Locator table = reader.read(page.locator(V1Selectors.TRANSACTIONS_TABLE_ELEMENT),
-                V1Selectors.TRANSACTIONS_TABLE, locator -> locator);
+    String tableDiagnostic = V1Selectors.TRANSACTIONS_TABLE;
+    Locator table = reader.read(
+            page.locator("table#transaction-history, " + V1Selectors.TRANSACTIONS_TABLE_ELEMENT),
+            tableDiagnostic, locator -> locator);
         Locator body = table.locator(V1Selectors.TRANSACTIONS_BODY);
         List<Locator> rows = reader.read(body, V1Selectors.TRANSACTIONS_BODY,
                 locator -> locator.locator(V1Selectors.TRANSACTION_BODY_ROW).all());
         int bodyChildren = reader.read(body, V1Selectors.TRANSACTIONS_BODY,
                 locator -> locator.locator(V1Selectors.TRANSACTIONS_BODY_CHILD).count());
-        int markedRows = reader.read(table, V1Selectors.TRANSACTIONS_TABLE,
+    int markedRows = reader.read(table, tableDiagnostic,
                 locator -> locator.locator(V1Selectors.TRANSACTION_ROW).count());
         boolean rowMismatch = rows.size() != bodyChildren || rows.size() != markedRows;
         String accountNumber;
