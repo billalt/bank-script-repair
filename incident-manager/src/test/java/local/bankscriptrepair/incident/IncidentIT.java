@@ -816,16 +816,15 @@ class IncidentIT {
     private static final String INVESTIGATION_OPERATOR = "test-investigation-operator-" + "o".repeat(16);
 
     @Test @EnabledIfEnvironmentVariable(named = "COMPONENT11_PYTHON", matches = ".+")
-    void investigationResumesUnknownFailureWithoutPolicyAndPersistsGroundedFindings(
+    void investigationResumesVerifiedFailureAndPersistsGroundedFindings(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
         try (var snapshot = repairSnapshots(); var app = investigationApp(root, snapshot, 280000)) {
             activate("bank", 0, "r1", A);
             db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
-            var failure = snapshot.failureEvent(snapshot.failureHtml);
-            assertEquals(IncidentIntake.Result.ACCEPTED, accept(failure));
+            acceptInvestigationCapture(app, snapshot);
             var diagnosis = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
             await(() -> "COMPLETED".equals(diagnosisValue(diagnosis, "state")));
-            assertEquals("INELIGIBLE", diagnosisValue(diagnosis, "preparation_status"));
+            assertEquals("READY", diagnosisValue(diagnosis, "preparation_status"));
             String base = repairUrl(app).replace("/repair/", "/investigation/");
             assertEquals(401, investigationRequest(base, "admit/" + diagnosis, INVESTIGATOR, null, null).statusCode());
             var admission = investigationRequest(base,"admit/" + diagnosis, INVESTIGATION_OPERATOR, null, null);
@@ -886,7 +885,7 @@ class IncidentIT {
         try (var snapshot=repairSnapshots(); var app=investigationApp(root,snapshot,280000,false,true)) {
             activate("bank",0,"r1",A);
             db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
-            assertEquals(IncidentIntake.Result.ACCEPTED,accept(snapshot.failureEvent(snapshot.failureHtml)));
+            acceptInvestigationCapture(app, snapshot);
             UUID diagnosis=db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
             await(()->"COMPLETED".equals(diagnosisValue(diagnosis,"state")));
             String base=repairUrl(app).replace("/repair/","/investigation/");
@@ -1028,7 +1027,7 @@ class IncidentIT {
         try (var snapshot = repairSnapshots(); var app = investigationApp(root, snapshot, 24000)) {
             activate("bank", 0, "r1", A);
             db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
-            assertEquals(IncidentIntake.Result.ACCEPTED, accept(snapshot.failureEvent(snapshot.failureHtml)));
+            acceptInvestigationCapture(app, snapshot);
             UUID diagnosis = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
             await(() -> "COMPLETED".equals(diagnosisValue(diagnosis, "state")));
             String base = repairUrl(app).replace("/repair/", "/investigation/");
@@ -1063,7 +1062,7 @@ class IncidentIT {
         try (var snapshot = repairSnapshots(); var app = investigationApp(root, snapshot, 120000)) {
             activate("bank", 0, "r1", A);
             db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
-            assertEquals(IncidentIntake.Result.ACCEPTED, accept(snapshot.failureEvent(snapshot.failureHtml)));
+            acceptInvestigationCapture(app, snapshot);
             UUID diagnosis = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
             await(() -> "COMPLETED".equals(diagnosisValue(diagnosis, "state")));
             String base = repairUrl(app).replace("/repair/", "/investigation/");
@@ -1144,7 +1143,7 @@ class IncidentIT {
         try (var snapshot = repairSnapshots(); var app = investigationApp(root, snapshot, 120000)) {
             activate("bank", 0, "r1", A);
             db.sql("UPDATE script_activation SET activated_at=clock_timestamp()-interval '1 minute'").update();
-            assertEquals(IncidentIntake.Result.ACCEPTED, accept(snapshot.failureEvent(snapshot.failureHtml)));
+            acceptInvestigationCapture(app, snapshot);
             UUID diagnosis = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
             await(() -> "COMPLETED".equals(diagnosisValue(diagnosis, "state")));
             String base = repairUrl(app).replace("/repair/", "/investigation/");
@@ -1263,11 +1262,19 @@ class IncidentIT {
             activate("bank", 0, "r1", A);
             db.sql("UPDATE script_activation SET activated_at=CAST(:observed AS timestamptz)-interval '1 minute'")
                     .param("observed", snapshot.failure.observedAt().toString()).update();
-            assertEquals(IncidentIntake.Result.ACCEPTED, accept(snapshot.failureEvent(snapshot.failureHtml)));
+            acceptInvestigationCapture(app, snapshot);
             UUID diagnosis = db.sql("SELECT job_id FROM diagnosis_job").query(UUID.class).single();
             await(() -> "COMPLETED".equals(diagnosisValue(diagnosis, "state")));
             String base = repairUrl(app).replace("/repair/", "/investigation/");
             var admitted = investigationRequest(base, "admit/" + diagnosis, INVESTIGATION_OPERATOR, null, null);
+            if (pagination) {
+                assertEquals(409, admitted.statusCode(), "Unverified pagination must not enter the repair workflow");
+                assertEquals(0, db.sql("SELECT count(*) FROM investigation_turn").query(Integer.class).single());
+                return;
+            }
+            assertEquals("READY", diagnosisValue(diagnosis, "preparation_status"),
+                    () -> diagnosisValue(diagnosis, "result->>'finding'"));
+            assertEquals(200, admitted.statusCode(), admitted.body());
             UUID parent = FailureEvent.JSON.readValue(admitted.body(), InvestigationQueue.Admission.class).job();
             var claim = claimInvestigation(base);
             assertEquals(409, investigationRequest(base, "java-repair/admit/" + parent,
@@ -1293,6 +1300,8 @@ class IncidentIT {
                             + read.path("id").asText() + "\"}");
                 }
             }
+            investigationAction(base, claim, "SNAPSHOT", "{\"id\":\"anchor\",\"offset\":0}");
+            investigationAction(base, claim, "SNAPSHOT", "{\"id\":\"baseline\",\"offset\":0}");
             String citations = String.join(",", references);
             investigationAction(base, claim, "SUBMIT_FINDINGS", """
                     {"disposition":"FINDINGS","facts":[{"statement":"The recorded operation failed.","evidence":["e2"]}],
@@ -1337,14 +1346,9 @@ class IncidentIT {
                 var claimed = investigationRequest(base, "java-repair/claim", INVESTIGATOR, null, null);
                 assertEquals(200, claimed.statusCode(), claimed.body());
                 var wireClaim = FailureEvent.JSON.readTree(claimed.body());
-                var repairContext = (tools.jackson.databind.node.ObjectNode) wireClaim.path("repair");
-                repairContext.set("findings", InvestigationContract.findingsWithDefaults(repairContext.path("findings")));
-                // The wire DTO omits null compatibility proof for non-accounts packages.
-                var packageNode = (tools.jackson.databind.node.ObjectNode) repairContext.path("taskPackage");
-                if (!packageNode.has("parserCompatibility")) packageNode.putNull("parserCompatibility");
-                var repairClaim = FailureEvent.JSON.treeToValue(wireClaim, InvestigationContract.RepairClaim.class);
-                var coding = repairClaim.claim();
-                var binding = new InvestigationQueue.RequestBinding(repairClaim.repair().taskPackage().packageDigest(),
+                var coding = FailureEvent.JSON.treeToValue(wireClaim.path("claim"), InvestigationContract.Claim.class);
+                var task = CodingTaskPackage.decode(wireClaim.path("repair").path("taskPackage").toString());
+                var binding = new InvestigationQueue.RequestBinding(task.packageDigest(),
                         "b".repeat(64), 4000);
                 assertEquals(400, investigationRequest(base, job + "/reserve", INVESTIGATOR, coding.lease(), null).statusCode());
                 var reserved = investigationRequest(base, job + "/reserve", INVESTIGATOR, coding.lease(), binding);
@@ -1592,14 +1596,17 @@ class IncidentIT {
         String manifest = ReleaseEvidence.sha256(rows.getBytes(StandardCharsets.US_ASCII));
         java.nio.file.Files.writeString(root.resolve(manifest + ".tsv"), rows);
         var catalog = java.nio.file.Files.writeString(root.resolve("release.tsv"),
-                "source\t" + A + "\tbank-source\t" + commit + "\t" + manifest + "\n");
+                "source\t" + A + "\tbank-source\t" + commit + "\t" + manifest + "\n"
+                        + stepLine("fixture.selector", snapshot.failure.operation()));
         return new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.SERVLET)
                 .run("--server.port=0", "--incident.diagnosis.enabled=true",
+                        "--incident.workflow.automatic=false",
                         "--incident.diagnosis.snapshot-url=http://127.0.0.1:" + snapshot.server.getAddress().getPort()
                                 + EvidenceFixture.API, "--incident.diagnosis.read-token=" + EvidenceFixture.TOKEN,
                         "--incident.investigation.enabled=true", "--incident.investigation.worker-token=" + INVESTIGATOR,
                         "--incident.investigation.model=gpt-5.4-mini", "--incident.java-repair.enabled=" + javaRepair,
                         "--incident.investigation.operator-token=" + INVESTIGATION_OPERATOR,
+                        "--incident.investigation.behavioral-profile=",
                         "--incident.investigation.synthetic-scope=bank:" + A, "--incident.investigation.blobs=" + blobs,
                         "--incident.investigation.daily-micro=" + budget, "--incident.investigation.requests-per-minute=20",
                         "--incident.ai.global-daily-micro=" + budget,
@@ -1625,6 +1632,17 @@ class IncidentIT {
     private EvidenceFixture repairSnapshots() throws IOException {
         return new EvidenceFixture(now(), "<body><form id=\"previous-form\"></form></body>",
                 "<body><form id=\"replacement-form\"></form></body>");
+    }
+
+    private static void acceptInvestigationCapture(ConfigurableApplicationContext app, EvidenceFixture snapshot) {
+        var event = new SnapshotKafkaEvents.ClassifiedFailure(3, snapshot.failureEvent(snapshot.failureHtml).value(),
+                new DomNormalization.Result(1, DomNormalization.Status.UNSUPPORTED, null), null,
+                new FailureContext(snapshot.failure.operation(), FailureReason.SELECTOR_MISMATCH, "fixture.selector",
+                        FailureContext.Category.LAYOUT_CANDIDATE));
+        var topic = SnapshotKafkaEvents.FAILURE_STORED_V3;
+        assertEquals(IncidentIntake.Result.ACCEPTED, app.getBean(IncidentIntake.class).accept(
+                FailureEvent.decode(topic, "bank", FailureEvent.JSON.writeValueAsBytes(event)),
+                new IncidentIntake.Source(topic, 0, OFFSETS.incrementAndGet())));
     }
 
     private ConfigurableApplicationContext repairApp(java.nio.file.Path root, EvidenceFixture snapshots, int budget)
@@ -2015,6 +2033,10 @@ class IncidentIT {
     private ConfigurableApplicationContext app(boolean kafka, String group) {
         return new SpringApplicationBuilder(IncidentManagerApplication.class).web(WebApplicationType.NONE)
                 .run("--incident.kafka.enabled=" + kafka, "--incident.kafka.group=" + group,
+                        "--incident.diagnosis.enabled=false", "--incident.workflow.automatic=false",
+                        "--incident.investigation.enabled=false", "--incident.repair.enabled=false",
+                        "--incident.validation.enabled=false", "--incident.review.enabled=false",
+                        "--incident.knowledge.enabled=false",
                         "--logging.level.org.apache.kafka=WARN");
     }
 

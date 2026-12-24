@@ -148,7 +148,7 @@ class OpenAIProvider:
         except (json.JSONDecodeError, UnicodeDecodeError):
             return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_RESPONSE_PARSE", provider_status=_response_status.get())
         except APIConnectionError:
-            return Reply("RETRYABLE", diagnostic="PROVIDER_UNAVAILABLE", provider_status=_response_status.get())
+            return Reply("RETRYABLE", diagnostic="PROVIDER_CONNECTION", provider_status=_response_status.get())
         except APIError:
             return Reply("PROVIDER_FAILED", diagnostic="PROVIDER_PROTOCOL", provider_status=_response_status.get())
 

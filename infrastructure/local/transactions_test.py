@@ -268,6 +268,18 @@ async def verify(stack, info):
         """)
         require(included == "2" and stack.db("SELECT coalesce(sum(cost_micro),0) FROM investigation_turn") == "0",
                 "Expected advisory allocation on both turns and zero reservations")
+        retrieved = parse(base + f"/reports/incidents/{second}", token=operator)["historicalKnowledge"]["matches"]
+        matched = [row for row in retrieved if row["candidate"] == candidate]
+        expected_url = publication["mockPullRequest"] if stack.github_repository else publication
+        require(len(matched) == 2 and all(
+            row["eligible"] and row["validationRun"] == status["run"]
+            and row["candidateDigest"] == status["candidateHash"]
+            and row["provenance"]["validation"] == status["report"]
+            and row["provenance"]["reviewer"] == "synthetic-demo"
+            and row["provenance"]["publicationState"] == "PUBLISHED"
+            and row["provenance"]["pullRequest"] == expected_url for row in matched),
+            "Retrieved repair lost its exact approval, validation or publication provenance")
+        info["retrievalProvenance"] = "PASS"
         parse(stack.url("bank") + "/admin/data", method="PUT", data={"mode": "expanded"}, ca=stack.ca)
         _, unsupported_incident, unsupported_diagnosis = record_failure(stack)
         unsupported = parse(base + f"/investigation/admit/{unsupported_diagnosis}", token=operator, method="POST")["job"]

@@ -59,7 +59,8 @@ class InvestigationQueue {
         }
     }
     private record Binding(UUID diagnosis, UUID incident, String bank, String version, long epoch, String artifact,
-                           String revision, EvidenceReference anchor, EvidenceReference baseline, FailureContext context) {}
+                           String revision, EvidenceReference anchor, EvidenceReference baseline, FailureContext context,
+                           String finding, String preparation, boolean inputConsistent) {}
     private record Job(UUID id, UUID diagnosis, Pin pin, String model, String state, String reason, UUID key, long fence,
                        boolean live, boolean expired, UUID parent) {}
     private record Send(UUID ticket, int step, long fence, boolean settled, boolean uncertainLive, String outcome) {}
@@ -90,6 +91,7 @@ class InvestigationQueue {
     public Admission admit(UUID diagnosis) {
         var binding = binding(diagnosis);
         if (!active(binding) || binding.anchor() == null) throw RepairQueue.conflict();
+        requireEligible(binding);
         var anchor = binding.anchor();
         var run = anchor.run();
         require(run.bankId().equals(binding.bank()) && run.scriptVersion().equals(binding.version())
@@ -129,6 +131,7 @@ class InvestigationQueue {
             throw RepairQueue.conflict();
         var binding = binding(prior.diagnosis());
         if (!active(binding) || !pinMatches(prior, binding)) throw RepairQueue.conflict();
+        requireEligible(binding);
 
         lockQuota();
         var repeated = jdbc.sql("""
@@ -170,6 +173,7 @@ class InvestigationQueue {
         if (parent.parent() != null || !"COMPLETED".equals(parent.state()) || !active(binding)
                 || !pinMatches(parent, binding) || findings(investigation).disposition() != Disposition.FINDINGS)
             throw RepairQueue.conflict();
+        requireEligible(binding);
         lockQuota();
         var existing = jdbc.sql("SELECT job_id FROM investigation_job WHERE parent_investigation=:id AND manual_parent IS NULL AND retry_of IS NULL")
                 .param("id", investigation).query(UUID.class).optional();
@@ -188,6 +192,7 @@ class InvestigationQueue {
         if (root.parent() != null || !"COMPLETED".equals(root.state()) || !active(binding)
                 || !pinMatches(root, binding) || !pinMatches(prior, binding)
                 || findings(root.id()).disposition() != Disposition.FINDINGS) throw RepairQueue.conflict();
+        requireEligible(binding);
         int turns = jdbc.sql("SELECT count(*) FROM investigation_turn WHERE job_id=:id")
                 .param("id", priorId).query(Integer.class).single();
         boolean settled = jdbc.sql("SELECT count(*) FILTER (WHERE settled_at IS NULL)=0 FROM investigation_turn WHERE job_id=:id")
@@ -268,6 +273,10 @@ class InvestigationQueue {
             finish(id, "CANCELLED", "ACTIVATION_CHANGED", null);
             return null;
         }
+        if (!triage(binding).repairEligible()) {
+            finish(id, "BLOCKED", "INVESTIGATION_EVIDENCE_MISSING", null);
+            return null;
+        }
         if (job.expired() || job.fence() >= 5) {
             String reason = job.expired() ? "ABSOLUTE_DEADLINE_EXCEEDED" : "RECOVERY_ATTEMPTS_EXCEEDED";
             LOG.warn(
@@ -303,20 +312,30 @@ class InvestigationQueue {
         var last = last(id);
         int lastStep = last == null ? 0 : last.step();
         var collected = job.parent() == null ? collectedEvidence(id, job.pin()) : null;
-        if (collected != null && evidence.usesPreparedSelectorProfile(job.pin())
-                && (!CodingTaskPackage.verifiedIdChange(collected)
-                    || evidence.usesTransactionsProfile(job.pin()) && collected.items().stream().noneMatch(item ->
-                        "PARSER_COMPATIBILITY".equals(item.kind()) && "OK".equals(item.status()))
-                    || collected.items().stream().noneMatch(item -> "RUNTIME".equals(item.kind())
-                        && item.data().path("events").valueStream().anyMatch(event -> event.path("count").asInt(-1) == 0))
-                    || collected.items().stream().noneMatch(item -> "SOURCE".equals(item.kind())
-                        && "FAILURE_REFERENCE".equals(item.data().path("role").asText())
-                        && item.data().path("file").path("editable").asBoolean()))) {
+        if (collected != null && !readyForInvestigation(job.pin(), collected)) {
             finish(id, "BLOCKED", "INVESTIGATION_EVIDENCE_MISSING", null);
             return null;
         }
         return new RepairClaim(new Claim(VERSION, id, new Lease(key, fence), job.model(), lastStep,
                 history(id), correction(id, lastStep), collected), repair);
+    }
+
+    private boolean readyForInvestigation(Pin pin, InvestigationEvidence.Packet packet) {
+        if (!evidence.hasVerifiedRuntimeAndCaptures(packet)) return false;
+        if (pin.anchor().operation() == local.bankscriptrepair.bankscript.api.BankOperation.LOGIN && evidence.hasBehavioralProfile()) {
+            var forms = evidence.verifiedForms(pin);
+            return CodingTaskPackage.reviewedFormShape(forms.current(), forms.baseline(), forms.unchangedSanitizedControls());
+        }
+        if (!evidence.usesPreparedSelectorProfile(pin)) return true;
+        return CodingTaskPackage.verifiedIdChange(packet)
+                && packet.items().stream().anyMatch(item ->
+                        "PARSER_COMPATIBILITY".equals(item.kind()) && "OK".equals(item.status()))
+                && packet.items().stream().anyMatch(item -> "RUNTIME".equals(item.kind())
+                        && item.data().path("events").valueStream().anyMatch(event -> "MATCH_COUNT".equals(event.path("kind").asText())
+                                && event.path("count").asInt(-1) == 0))
+                && packet.items().stream().anyMatch(item -> "SOURCE".equals(item.kind())
+                        && "FAILURE_REFERENCE".equals(item.data().path("role").asText())
+                        && item.data().path("file").path("editable").asBoolean());
     }
 
     private CodingTaskPackage taskPackage(Job job, InvestigationEvidence.Packet packet, Findings findings, List<Turn> parent) {
@@ -372,6 +391,7 @@ class InvestigationQueue {
     @Transactional
     public Ticket reserve(UUID id, Lease lease, RequestBinding binding) {
         var job = owns(id, lease);
+        requireEligible(binding(job.diagnosis()));
         var last = last(id);
         if (job.parent() != null) {
             if (last != null) throw new LimitExceeded("TURN_LIMIT");
@@ -381,8 +401,11 @@ class InvestigationQueue {
                 throw RepairQueue.conflict();
             require(binding != null && task.packageDigest().equals(binding.packageDigest())
                     && FailureEvent.hash(binding.requestDigest()) && binding.inputUnits() > 0 && binding.inputUnits() <= 15232);
-        } else require(binding == null || binding.packageDigest() == null
-                && binding.requestDigest() == null && binding.inputUnits() == 0);
+        } else {
+            if (!readyForInvestigation(job.pin(), collectedEvidence(id, job.pin()))) throw RepairQueue.conflict();
+            require(binding == null || binding.packageDigest() == null
+                    && binding.requestDigest() == null && binding.inputUnits() == 0);
+        }
         var allocation = binding == null ? null : binding.promptAllocation();
         if (allocation != null) {
             require(job.parent() == null || binding.inputUnits() == allocation.inputUnits());
@@ -593,6 +616,7 @@ class InvestigationQueue {
     }
 
     private Receipt finishRepair(Job job, Turn turn, List<Turn> turns, Receipt receipt) {
+        requireEligible(binding(job.diagnosis()));
         var submission = turn.action().args(JavaRepairWorkspace.Submission.class);
         JavaRepairWorkspace.Candidate candidate;
         try {
@@ -855,20 +879,43 @@ class InvestigationQueue {
         var pin = job.pin();
         return pin.version() == VERSION && pin.incident().equals(b.incident()) && pin.epoch() == b.epoch()
                 && pin.anchor().equals(b.anchor()) && java.util.Objects.equals(pin.baseline(), b.baseline())
+                && java.util.Objects.equals(pin.classification(), evidence.trustedContext(b.artifact(), b.context()))
                 && evidence.authorizes(b.bank(), b.artifact(), pin.source(), pin.anchor().operation());
+    }
+
+    private FailureTriage triage(Binding binding) {
+        var context = evidence.trustedContext(binding.artifact(), binding.context());
+        if (!binding.inputConsistent() || context != null && (binding.anchor() == null
+                || context.operation() != binding.anchor().operation()))
+            return FailureTriage.assess(null, "COMPLETED", "EVIDENCE_CORRUPT", null);
+        return FailureTriage.assess(context, "COMPLETED", binding.finding(), binding.preparation());
+    }
+
+    private void requireEligible(Binding binding) {
+        var triage = triage(binding);
+        if (triage.repairEligible()) return;
+        try (var span = RepairTelemetry.linked("repair.eligibility", RepairTelemetry.anchor("incident", binding.incident()))) {
+            span.outcome("blocked");
+        }
+        LOG.info("component=incident-manager operation=repair-eligibility failure={}", triage.reason());
+        throw RepairQueue.conflict();
     }
 
     private Binding binding(UUID diagnosis) {
         return jdbc.sql("""
                 SELECT j.job_id,i.incident_id,i.bank_id,i.script_version,i.epoch,a.artifact_digest,a.artifact_revision,
-                       j.failure_ref::text,j.baseline_ref::text,j.failure_context::text
+                       j.failure_ref::text,j.baseline_ref::text,j.failure_context::text,j.result->>'finding',j.preparation_status,
+                       j.preparation_status IS DISTINCT FROM 'READY' OR COALESCE(
+                           j.diagnosis_input->'failure'=j.failure_ref AND j.diagnosis_input->'baseline'=j.baseline_ref
+                           AND j.diagnosis_input->'failureContext'=j.failure_context, false)
                 FROM diagnosis_job j JOIN incident i USING(incident_id)
                 JOIN script_activation a USING(bank_id,script_version,epoch)
                 WHERE j.job_id=:id AND j.state='COMPLETED'
                 """).param("id", diagnosis).query((r,n) -> new Binding(r.getObject(1, UUID.class),
                         r.getObject(2, UUID.class), r.getString(3), r.getString(4), r.getLong(5), r.getString(6),
                         r.getString(7), decode(r.getString(8), EvidenceReference.class),
-                        decode(r.getString(9), EvidenceReference.class), decode(r.getString(10), FailureContext.class)))
+                        decode(r.getString(9), EvidenceReference.class), decode(r.getString(10), FailureContext.class),
+                        r.getString(11), r.getString(12), r.getBoolean(13)))
                 .optional().orElseThrow(RepairQueue::conflict);
     }
 

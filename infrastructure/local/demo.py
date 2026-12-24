@@ -25,7 +25,8 @@ from urllib.parse import urlencode, urlsplit
 import uuid
 
 from artifact import digest, provision_release
-from dev import VALIDATION_BANK_OVERLAYS, ROOT, Stack, DockerNetworkPoolExhausted, http, poll, read, save, wait_for
+from classification_demo import verify_classification
+from dev import RELEASE_FAILURE_POLICIES, VALIDATION_BANK_OVERLAYS, ROOT, Stack, DockerNetworkPoolExhausted, http, poll, read, save, wait_for
 
 sys.path[:0] = [str(ROOT / "infrastructure" / part) for part in ("review", "validation")]
 sys.path.append(str(ROOT / "ai-platform/tests"))
@@ -126,7 +127,7 @@ class Report:
 
 
 class DemoStack(Stack):
-    failure_policies = ()
+    failure_policies = (RELEASE_FAILURE_POLICIES[0],)
 
     def __init__(self, state, project, config):
         super().__init__(state, project, isolated=True)
@@ -174,6 +175,7 @@ class DemoStack(Stack):
             "INCIDENT_KNOWLEDGE_ENABLED": "true",
             "INCIDENT_KNOWLEDGE_FAKE": "true",
             "INCIDENT_REPORTING_ENABLED": "true",
+            "INCIDENT_WORKFLOW_AUTOMATIC": "false",
         }
         return [path]
 
@@ -555,6 +557,9 @@ def workflow(stack, report, live, cleanup):
         info.update(incident=incident, diagnosis=diagnosis)
     base_url = stack.url("incident") + "/internal/v1/investigation/"
     operator = stack.workflow["INCIDENT_INVESTIGATION_OPERATOR_TOKEN"]
+    if not live:
+        with report.stage("C21 negative scenarios") as info:
+            info.update(verify_classification(stack, incident, diagnosis, operator, parse, require))
     with report.stage("investigation agent") as info:
         job = parse(base_url + "admit/" + diagnosis, token=operator, method="POST")["job"]
         info["investigation"] = job

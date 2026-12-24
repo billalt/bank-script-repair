@@ -315,6 +315,11 @@ class InvestigationEvidence {
         }
     }
 
+    boolean hasVerifiedRuntimeAndCaptures(Packet packet) {
+        return List.of("RUNTIME", "SNAPSHOT", "BASELINE").stream().allMatch(kind -> packet.items().stream()
+                .anyMatch(item -> kind.equals(item.kind()) && "OK".equals(item.status())));
+    }
+
     private Packet collectPinned(Pin pin) {
         var items = new ArrayList<Collected>();
         String sourceRevision = pin.source().commit();
@@ -322,7 +327,7 @@ class InvestigationEvidence {
         var scriptFrameLines = new ArrayList<Integer>();
         try {
             var run = snapshots.runEvidence(pin.anchor().run());
-            if (run.isPresent()) {
+            if (run.isPresent() && matchesFailure(run.orElseThrow(), pin.anchor())) {
                 var value = run.orElseThrow().manifest();
                 value.trace().frames().stream().filter(frame -> frame.site() == RunEvidence.CodeSite.SCRIPT_ENTRY)
                         .map(RunEvidence.Frame::line).forEach(scriptFrameLines::add);
@@ -357,9 +362,8 @@ class InvestigationEvidence {
             } catch (IOException | IllegalArgumentException unavailable) {
                 add(items, "SOURCE", "UNAVAILABLE", sourceRevision, manifest, null, null, 0, 0, Map.of());
             }
-            if (usesTransactionsProfile(pin)) {
-                collectTransactionProof(items, pin, sourceRevision, manifest);
-            } else collectRelatedTestEvidence(items, pin, sourceRevision, manifest);
+            collectSelectorProof(items, pin, sourceRevision, manifest);
+            if (usesAccountsProfile(pin)) collectRelatedTestEvidence(items, pin, sourceRevision, manifest);
             return boundedPacket(items, sourceRevision, manifest);
         }
         int sourceBytes = 0;
@@ -567,6 +571,16 @@ class InvestigationEvidence {
         }
         collectRelatedTestEvidence(items, pin, sourceRevision, manifest);
         return boundedPacket(items, sourceRevision, manifest);
+    }
+
+    private static boolean matchesFailure(SnapshotEvidenceClient.ManifestView view, EvidenceReference anchor) {
+        var trace = view.manifest();
+        return trace.terminal() == RunEvidence.Terminal.SCRIPT_FAILURE
+                && trace.trace().failureKind() == RunEvidence.FailureKind.BANK_SCRIPT
+                && "METADATA_MATCHED".equals(view.availability().get(anchor.observationNo()))
+                && trace.observations().stream().filter(observation -> "FAILURE".equals(observation.outcome().name())).count() == 1
+                && trace.observations().contains(new RunEvidence.Observation(anchor.observationNo(), anchor.observedAt(),
+                        anchor.operation(), anchor.pageRole(), anchor.outcome(), anchor.structuralSha256()));
     }
 
     private static Packet boundedPacket(List<Collected> items, String sourceRevision, String manifest) {
@@ -987,7 +1001,7 @@ class InvestigationEvidence {
         }
     }
 
-    private void collectTransactionProof(List<Collected> items, Pin pin, String revision, String manifest) {
+    private void collectSelectorProof(List<Collected> items, Pin pin, String revision, String manifest) {
         try {
             var binding = reviewedValidation(pin);
             var lookup = items.stream().filter(item -> "SOURCE".equals(item.kind())

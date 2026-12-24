@@ -130,7 +130,7 @@ class IncidentReportingIT {
                 "\"unresolved\":[],\"plan\":[{\"change\":\"Use the verified current login selector\",\"test\":\"Run selector validation\",\"source\":[]}] }";
         var anchorRun=db.sql("SELECT anchor_run_id FROM incident WHERE incident_id=:id").param("id",incident).query(UUID.class).single();
         db.sql("UPDATE diagnosis_job SET state='COMPLETED',completed_at=clock_timestamp(),result='{}'::jsonb,"+
-                "failure_context='{\"category\":\"LAYOUT_CANDIDATE\",\"reason\":\"SELECTOR_MISMATCH\",\"step\":\"login.submit\"}'::jsonb " +
+                "failure_context='{\"operation\":\"LOGIN\",\"category\":\"LAYOUT_CANDIDATE\",\"reason\":\"SELECTOR_MISMATCH\",\"step\":\"login.submit\"}'::jsonb " +
                 "WHERE job_id=:id").param("id",diagnosis).update();
         db.sql("INSERT INTO investigation_job(job_id,incident_id,diagnosis_id,pin,model,state,result) " +
                 "VALUES (:id,:incident,:diagnosis,CAST(:pin AS jsonb),'gpt-6.2-sol','COMPLETED',CAST(:findings AS jsonb))")

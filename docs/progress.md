@@ -1,5 +1,17 @@
 # Project progress
 
+### C21 · Failure classification and negative scenarios · 2026-12-24
+
+- Managed startup enrolls reviewed selector, authentication and infrastructure diagnostics alongside the existing artifact attestations. Incident Manager checks classification, structural diagnosis and evidence consistency at admission, claim and reservation. Login, accounts and transaction investigations reuse verified runtime evidence and operation-specific readiness. Coding retains its single tool-free call. The dashboard reports eligibility, evidence gaps and operator actions. Provider connection and temporary HTTP outcomes are reported separately from bank failure causes.
+- The full `./run.sh classification integration-test` demo passed all 26 stages. Its eight negative controls produced zero calls, reservations, investigations, candidates, approvals, publications and knowledge rows. Jaeger recorded eight blocked eligibility spans and Prometheus counted eight using bounded labels. The four positive fixture calls used zero paid inference and reserved zero microdollars.
+- The accounts and transactions regressions each passed all nine independent validation stages. The transaction regression verified compatible retrieval, matching validation and publication provenance, an incompatible baseline blocked before reservation, and collector recovery. The PostgreSQL/Kafka transport regression recovered a historical coding receipt above 8 KiB without another reservation. Reporting passed its PostgreSQL integration. Focused verification passed 47 Java tests, 22 dashboard tests, 10 gateway tests, 10 mock provider tests, 18 demo unit tests, and three fixture-proof tests.
+- C21 verification used disposable offline stacks. The managed `ngwi-live-c17` deployment and its historical data were preserved, with both live AI polling workers stopped. Bank-side network causes remain unknown when the runtime only supplies a generic navigation failure or timeout. Executions without a securely linked capture remain available through their execution result or timeline.
+
+### C20.1 · First live GitHub publication · 2026-12-24
+
+- Verified human approval by `local-reviewer` for `REP000000005`, publication mode `GITHUB`, destination `billalt/bank-script-repair`, and publication state `PUBLISHED`. The PR points to `def3def84a532b939bca55fac7a016633b9acc6e` on the dedicated repair branch. Its parent and review base are the pinned source `d0f0a8b3603dc676b71c9c03d54d12dfd33dcd27`. The commit changes only `MockBankV1TransactionsExtractor.java`, whose GitHub blob exactly matches the stored patch applied to the pin. [Open repair PR #1](https://github.com/billalt/bank-script-repair/pull/1)
+- `VAL000000005` passed SOURCE, PATCH, ORIGINAL, COMPILE, TESTS, TARGET, PRESERVATION, AUTHENTICATION and FAILURE. The eligible MiniLM record has 384 dimensions and matches the approved run, candidate digest, source revision, approval timestamp and complete validation report. Its candidate, run and hash join to the authoritative reviewer, decision, source and publication records. Read-only verification confirmed that the PR remains open and the managed V1 activation stays at epoch 1.
+
 ### C20.1 · Explicit GitHub repair publication · 2026-12-23
 
 - Added durable `SIMULATED` and `GITHUB` approval intent with repository scoping and a matching publisher claim. The managed dashboard confirms the destination before approval. The publisher uses a private token file and a dedicated review base at the exact pinned revision. The default remains simulation.

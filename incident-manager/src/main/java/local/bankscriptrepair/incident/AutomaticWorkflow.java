@@ -26,14 +26,16 @@ class AutomaticWorkflow {
         for (UUID diagnosis : jdbc.sql("""
                 SELECT d.job_id FROM diagnosis_job d JOIN incident i USING(incident_id)
                 WHERE d.state='COMPLETED' AND i.state IN ('OPEN','NEEDS_REVIEW')
+                  AND d.preparation_status='READY' AND d.result->>'finding'='STRUCTURE_CHANGED'
                   AND NOT EXISTS (SELECT 1 FROM investigation_job j WHERE j.diagnosis_id=d.job_id
                                   AND j.parent_investigation IS NULL)
                 ORDER BY d.created_at,d.job_id LIMIT 8
                 """).query(UUID.class).list()) safe(() -> investigations.admit(diagnosis));
 
         for (UUID parent : jdbc.sql("""
-                SELECT p.job_id FROM investigation_job p
+                SELECT p.job_id FROM investigation_job p JOIN diagnosis_job d ON d.job_id=p.diagnosis_id
                 WHERE p.parent_investigation IS NULL AND p.state='COMPLETED'
+                  AND d.preparation_status='READY' AND d.result->>'finding'='STRUCTURE_CHANGED'
                   AND p.result->>'disposition'='FINDINGS'
                   AND NOT EXISTS (SELECT 1 FROM investigation_job c WHERE c.parent_investigation=p.job_id)
                 ORDER BY p.created_at,p.job_id LIMIT 8

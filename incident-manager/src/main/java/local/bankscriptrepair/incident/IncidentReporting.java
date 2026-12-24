@@ -17,6 +17,7 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.http.HttpStatus;
 
 import tools.jackson.databind.JsonNode;
+import local.bankscriptrepair.hintsdk.FailureContext;
 
 import static local.bankscriptrepair.incident.InvestigationContract.*;
 
@@ -116,7 +117,10 @@ class IncidentReporting {
             return row;
         }).list();
         var diagnosisJobs=jdbc.sql("""
-                SELECT job_id,generation,state,created_at,available_at,completed_at,failure_context::text,result::text,failure_ref::text
+                SELECT job_id,generation,state,created_at,available_at,completed_at,failure_context::text,result::text,
+                    failure_ref::text,preparation_status,preparation_status IS DISTINCT FROM 'READY' OR COALESCE(
+                        diagnosis_input->'failure'=failure_ref AND diagnosis_input->'baseline'=baseline_ref
+                        AND diagnosis_input->'failureContext'=failure_context, false)
                 FROM diagnosis_job WHERE incident_id=:id ORDER BY generation,created_at,job_id
                 """).param("id",id).query((r,n)->{
                 var reference=r.getString(9)==null?null:json(r.getString(9));
@@ -125,6 +129,7 @@ class IncidentReporting {
                 "availableAt",r.getObject(5,OffsetDateTime.class),"completedAt",r.getObject(6,OffsetDateTime.class),
                 "failureContext",r.getString(7)==null?null:safeJson(r.getString(7)),
                 "result",r.getString(8)==null?null:safeJson(r.getString(8)),
+                "preparation",r.getString(10),"inputConsistent",r.getBoolean(11),
                 "failureReference",reference==null?null:obj("run",reference.path("run").path("runId").asText(null),
                         "observation",reference.path("observationNo").asInt(),"observedAt",instant(reference.path("observedSecond").asLong(),
                         reference.path("observedNano").asInt()),"operation",reference.path("operation").asText(null),
@@ -155,10 +160,10 @@ class IncidentReporting {
                 "step",r.getInt(5),"sentAt",r.getObject(6,OffsetDateTime.class),"settledAt",r.getObject(7,OffsetDateTime.class),
                 "outcome",r.getString(8),"inputTokens",nullableInt(r,9),"outputTokens",nullableInt(r,10),
                 "reservedMicrodollars",r.getLong(11),"diagnostic",r.getString(12),"providerStatus",nullableInt(r,13),
-                "tool",r.getString(14),"toolReceiptStatus",r.getString(15),"roundTripMillis",r.getObject(16,Long.class))).list();
-        var failureContext = jdbc.sql("SELECT failure_context::text FROM diagnosis_job WHERE incident_id=:id " +
-                "ORDER BY generation DESC LIMIT 1").param("id",id).query(String.class).optional()
-                .map(IncidentReporting::json).orElse(null);
+                "tool",r.getString(14),"toolReceiptStatus",r.getString(15),"roundTripMillis",r.getObject(16,Long.class),
+                "providerClassification",FailureTriage.provider(r.getString(12),nullableInt(r,13)))).list();
+        var latest = diagnosisJobs.isEmpty() ? Map.<String,Object>of() : diagnosisJobs.getLast();
+        var failureContext = (JsonNode) latest.get("failureContext");
         incident.put("failureCategory",failureContext==null?null:safeValue(failureContext.path("category").asText(null)));
         incident.put("failureReason",failureContext==null?null:safeValue(failureContext.path("reason").asText(null)));
         incident.put("failureStep",failureContext==null?null:safeValue(failureContext.path("step").asText(null)));
@@ -168,9 +173,20 @@ class IncidentReporting {
         incident.put("failureOperation",failureReference==null?null:failureReference.get("operation"));
         incident.put("failurePageRole",failureReference==null?null:failureReference.get("pageRole"));
         incident.put("failureOutcome",failureReference==null?null:failureReference.get("outcome"));
-        var diagnosis = obj("status", investigations.stream().filter(x -> x.get("parentInvestigation")==null)
-                        .map(x -> x.get("state")).findFirst().orElse(null),
-                "failureCategory",incident.get("failureCategory"),"jobs",diagnosisJobs,
+        var finding = latest.get("result") instanceof JsonNode result ? result.path("finding").asText(null) : null;
+        var context = failureContext == null ? null : FailureEvent.JSON.treeToValue(failureContext, FailureContext.class);
+        if (Boolean.FALSE.equals(latest.get("inputConsistent"))) {
+            context = null;
+            finding = "EVIDENCE_CORRUPT";
+        }
+        var triage = FailureTriage.assess(context, (String) latest.get("status"), finding, (String) latest.get("preparation"));
+        var investigation = investigations.stream().filter(x -> x.get("parentInvestigation")==null).reduce((a,b)->b).orElse(Map.of());
+        if (!investigations.isEmpty()) {
+            var attempt = investigations.getLast();
+            triage = triage.workflow((String) attempt.get("state"), (String) attempt.get("reason"));
+        }
+        var diagnosis = obj("status", investigation.get("state"),
+                "failureCategory",incident.get("failureCategory"),"triage",triage,"jobs",diagnosisJobs,
                 "investigations",investigations,"modelTurns",turns,"toolCounts",toolCounts(turns));
         var knowledge = knowledge(id);
         var candidates = candidates(id);
@@ -234,7 +250,11 @@ class IncidentReporting {
                 .append("`\n- Operation: `").append(i.get("operation")).append("`\n- Status: `")
                 .append(i.get("status")).append("`\n- Detected: ").append(i.get("detectedAt"))
                 .append("\n- Source revision: `").append(i.get("sourceRevision")).append("`\n\n## Investigation\n\n");
-        out.append("Category: ").append(md(d.get("failureCategory"))).append("\n\n## Runtime evidence\n\n");
+        out.append("Category: ").append(md(d.get("failureCategory"))).append("\n\n");
+        if (d.get("triage") instanceof FailureTriage triage)
+            out.append("Repair eligibility: ").append(triage.repairEligible() ? "Eligible" : "Blocked")
+                    .append(" · ").append(triage.reason()).append(". ").append(triage.action()).append(".\n\n");
+        out.append("## Runtime evidence\n\n");
         out.append("Failure operation: ").append(md(i.get("failureOperation"))).append("; page: ")
                 .append(md(i.get("failurePageRole"))).append("; outcome: ").append(md(i.get("failureOutcome")))
                 .append("; classified reason: ").append(md(i.get("failureReason"))).append("\n\n");
@@ -364,27 +384,31 @@ class IncidentReporting {
         return jdbc.sql("""
                 SELECT r.job_id,r.decision,r.reviewer,r.comment,r.decided_at,r.candidate_hash,r.diff_sha,
                     r.source_commit,r.activation_epoch,r.run_id,r.validation_report::text,r.publication_state,
-                    r.branch,r.commit_sha,r.pr_url,r.error
+                    r.branch,r.commit_sha,r.pr_url,r.error,r.publication_mode,r.publication_repository
                 FROM patch_review r JOIN investigation_job j USING(job_id) WHERE j.incident_id=:id ORDER BY r.decided_at,r.job_id
                 """).param("id",id).query((r,n)->obj("candidate",r.getObject(1,UUID.class),"decision",r.getString(2),
                 "reviewer",r.getString(3),"comment",safeValue(r.getString(4)),"decidedAt",r.getObject(5,OffsetDateTime.class),
                 "bindings",obj("candidateDigest",r.getString(6),"patchDigest",r.getString(7),"sourceRevision",r.getString(8),
                         "activationEpoch",r.getLong(9),"validationRun",r.getObject(10,UUID.class)),
                 "validationReport",safeJson(r.getString(11)),"publicationStatus",r.getString(12),"branch",r.getString(13),
-                "commit",r.getString(14),"pullRequest",safeValue(r.getString(15)),"failureReason",r.getString(16),
-                "publicationTimestamp",null,"publicationProvenance",provenance(r.getString(15)))).list();
+                "commit",r.getString(14),"pullRequest",pullRequest(r.getString(15)),"failureReason",r.getString(16),
+                "publicationTimestamp",null,"publicationProvenance",provenance(r.getString(15)),
+                "publicationMode",r.getString(17),"publicationRepository",r.getString(18))).list();
     }
 
     private Map<String,Object> knowledge(UUID id) {
         var matches=jdbc.sql("""
                 SELECT x.job_id,x.model,x.revision,(m->>'id')::uuid,(m->>'score')::double precision,
-                    k.document::text,e.job_id IS NOT NULL,m->>'run',m->>'hash'
+                    k.document::text,e.job_id IS NOT NULL,m->>'run',m->>'hash',
+                    r.reviewer,r.decided_at,r.diff_sha,r.source_commit,r.activation_epoch,r.validation_report::text,
+                    r.publication_mode,r.publication_repository,r.publication_state,r.commit_sha,r.pr_url,r.branch
                 FROM investigation_knowledge_context x CROSS JOIN LATERAL jsonb_array_elements(x.matches) m
                 LEFT JOIN repair_knowledge k ON k.candidate_id=(m->>'id')::uuid AND k.model=x.model AND k.revision=x.revision
                     AND k.approved_run=(m->>'run')::uuid AND k.candidate_hash=m->>'hash'
                 JOIN investigation_job j ON j.job_id=x.job_id
                 LEFT JOIN eligible_repair_knowledge e ON e.job_id=k.candidate_id AND e.run_id=k.approved_run
                     AND e.candidate_hash=k.candidate_hash
+                LEFT JOIN patch_review r ON r.job_id=k.candidate_id AND r.run_id=k.approved_run AND r.candidate_hash=k.candidate_hash
                 WHERE j.incident_id=:id ORDER BY x.job_id,(m->>'score')::double precision DESC,(m->>'id')::uuid
                 """).param("id",id).query((r,n)->{
             JsonNode doc=json(java.util.Objects.requireNonNullElse(r.getString(6), "{}"));
@@ -392,7 +416,12 @@ class IncidentReporting {
                     "job",r.getObject(1,UUID.class),"model",r.getString(2),"revision",r.getString(3),
                     "candidate",r.getObject(4,UUID.class),"similarity",r.getDouble(5),"eligible",r.getBoolean(7),
                     "bank",doc.path("bank").asText(null),"operation",doc.path("operation").asText(null),
-                    "category",doc.path("category").asText(null),"summary",safeValue(doc.path("repair").asText(null)));
+                    "category",doc.path("category").asText(null),"summary",safeValue(doc.path("repair").asText(null)),
+                    "provenance",r.getString(10)==null?null:obj("reviewer",r.getString(10),
+                            "approvedAt",r.getObject(11,OffsetDateTime.class),"patchDigest",r.getString(12),
+                            "sourceRevision",r.getString(13),"activationEpoch",r.getLong(14),"validation",safeJson(r.getString(15)),
+                            "publicationMode",r.getString(16),"publicationRepository",r.getString(17),"publicationState",r.getString(18),
+                            "commit",r.getString(19),"pullRequest",pullRequest(r.getString(20)),"branch",r.getString(21)));
         }).list();
         var retrievals=jdbc.sql("""
                 SELECT x.job_id,x.model,x.revision,jsonb_array_length(x.matches)
@@ -548,5 +577,9 @@ class IncidentReporting {
         events.add(event);
     }
     private static String provenance(String url) { return url==null?null:url.startsWith("https://example.invalid/")?"SIMULATED":"GITHUB"; }
+    private static String pullRequest(String url) {
+        return url != null && url.matches("https://(?:github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|example\\.invalid/local/repairs)/pull/[1-9][0-9]{0,11}")
+                ? url : null;
+    }
     private static ResponseStatusException invalid() { return new ResponseStatusException(HttpStatus.BAD_REQUEST); }
 }

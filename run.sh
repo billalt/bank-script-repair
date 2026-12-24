@@ -37,6 +37,15 @@ case "${1:-help}" in
       *) echo "Usage: ./run.sh publication test|integration-test" >&2; exit 2 ;;
     esac
     ;;
+  classification)
+    case "${2:-}" in
+      test) exec ./mvnw -B -pl incident-manager,ngwi-simulator -am \
+        -Dtest=FailureTriageTest,FailureContextDeliveryTest,ReleaseEvidenceTest \
+        -Dsurefire.failIfNoSpecifiedTests=false test ;;
+      integration-test) exec ./run.sh demo --observability ;;
+      *) echo "Usage: ./run.sh classification test|integration-test" >&2; exit 2 ;;
+    esac
+    ;;
   transactions)
     [ "${2:-}" = "test" ] || { echo "Usage: ./run.sh transactions test" >&2; exit 2; }
     exec uv run --project ai-platform --locked --no-dev --extra local-knowledge python -B infrastructure/local/transactions_test.py
@@ -110,7 +119,7 @@ case "${1:-help}" in
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up [--live-ai] [--observability]|down|restart|status|logs [service]|test|demo [--live-ai|--observability]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-id-or-uuid> [--markdown]|observability test|operational-ids test|reporting test|accounts test|transactions test|publication test|integration-test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|replay-package|help"
+    echo "Usage: ./run.sh up [--live-ai] [--observability]|down|restart|status|logs [service]|test|demo [--live-ai|--observability]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-id-or-uuid> [--markdown]|observability test|operational-ids test|reporting test|accounts test|transactions test|publication test|integration-test|classification test|integration-test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|replay-package|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

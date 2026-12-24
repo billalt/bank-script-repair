@@ -67,12 +67,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
 
         boolean layout = pin.classification() != null
                 && pin.classification().category() == local.bankscriptrepair.hintsdk.FailureContext.Category.LAYOUT_CANDIDATE;
-        if (pin.classification() == null)
-            layout = packet.items().stream().filter(item -> "RUNTIME".equals(item.kind()) && "OK".equals(item.status()))
-                    .flatMap(item -> item.data().path("events").valueStream())
-                    .anyMatch(event -> "MATCH_COUNT".equals(event.path("kind").asText())
-                            && event.path("count").asInt(-1) == 0
-                            && pin.anchor().pageRole().name().equals(event.path("pageRole").asText()));
+        if (!layout) missing.add("TRUSTED_LAYOUT_CLASSIFICATION");
         if (layout && !hasSnapshot(parent, "anchor")) missing.add("CURRENT_SNAPSHOT");
         if (layout && pin.baseline() != null && !hasSnapshot(parent, "baseline")) missing.add("PINNED_BASELINE");
         boolean accounts = evidence.usesAccountsProfile(pin);
@@ -316,7 +311,7 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
                 .map(token -> Map.entry(token.path("tag").asText(), token.path("token").asText())).distinct().toList();
     }
 
-    private static boolean reviewedFormShape(List<VerifiedFormEvidence.Form> current,
+    static boolean reviewedFormShape(List<VerifiedFormEvidence.Form> current,
                                              List<VerifiedFormEvidence.Form> baseline, boolean unchangedControls) {
         if (current.size() != 1 || baseline.size() != 1) return false;
         var before = baseline.getFirst();

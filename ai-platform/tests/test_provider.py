@@ -207,7 +207,10 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             raise httpx.ReadTimeout("synthetic timeout")
         async def malformed(_request):
             return httpx.Response(200, content=b"not-json", headers={"content-type":"application/json"})
+        async def connection_error(_request):
+            raise httpx.ConnectError("synthetic connection failure")
         for transport, status, category in ((timeout, None, "PROVIDER_TIMEOUT"),
+                                            (connection_error, None, "PROVIDER_CONNECTION"),
                                             (malformed, 200, "PROVIDER_RESPONSE_PARSE")):
             with self.subTest(category=category), patch.dict(os.environ, {"OPENAI_API_KEY":"synthetic-test-value"}):
                 provider = OpenAIProvider()

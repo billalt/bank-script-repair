@@ -14,6 +14,7 @@ import local.bankscriptrepair.bankscript.api.BankOperationObserver.Outcome;
 import local.bankscriptrepair.bankscript.api.BankOperationObserver.PageRole;
 import local.bankscriptrepair.bankscript.api.FailureReason;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot;
+import local.bankscriptrepair.hintsdk.FailureContext;
 import local.bankscriptrepair.hintsdk.HtmlSnapshot.RunIdentity;
 import local.bankscriptrepair.hintsdk.HtmlSnapshotCollector.Capture;
 import local.bankscriptrepair.hintsdk.ReleaseEvidence;
@@ -55,6 +56,35 @@ class FailureContextDeliveryTest {
                 "transactions.require-rows"), releases));
         assertNull(SnapshotKafkaDelivery.classify(List.of(failure), result(run.runId(), identity,
                 "transactions.caller-supplied"), releases));
+    }
+
+    @Test void classifiedTerminalDiagnosticsDoNotPromoteGenericNavigationFailures(@TempDir Path directory) throws Exception {
+        String digest = "a".repeat(64);
+        String prefix = "step\t" + digest + "\t";
+        var releases = ReleaseEvidence.load(Files.writeString(directory.resolve("release.tsv"),
+                prefix + "LOGIN\tAUTHENTICATION_FAILED\tlogin.check-authentication\tAUTHENTICATION\n"
+                + prefix + "START_BROWSER\tBROWSER_START_FAILED\tbrowser.start-failed\tINFRASTRUCTURE\n").toString());
+        var run = new RunIdentity(UUID.randomUUID(), "bank", "v1", "release", digest);
+        var identity = new ScriptIdentity(run.bankId(), run.scriptVersion(), run.artifactRevision(), run.artifactDigest());
+        var login = new Capture(new HtmlSnapshot(run, Instant.now(), BankOperation.LOGIN, PageRole.LOGIN_FORM,
+                Outcome.FAILURE, "<body></body>", digest), "0\tbody\t\t\t");
+        var auth = diagnostic(run, identity, BankOperation.LOGIN, FailureReason.AUTHENTICATION_FAILED, "login.check-authentication");
+        assertEquals(FailureContext.Category.AUTHENTICATION,
+                SnapshotKafkaDelivery.classify(List.of(login), auth, releases).category());
+        var browser = diagnostic(run, identity, BankOperation.START_BROWSER, FailureReason.BROWSER_START_FAILED, null);
+        var start = new Capture(new HtmlSnapshot(run, Instant.now(), BankOperation.START_BROWSER, PageRole.LOGIN_FORM,
+                Outcome.FAILURE, "<body></body>", digest), "0\tbody\t\t\t");
+        assertEquals(FailureContext.Category.INFRASTRUCTURE,
+                SnapshotKafkaDelivery.classify(List.of(start), browser, releases).category());
+        assertNull(SnapshotKafkaDelivery.classify(List.of(login), browser, releases));
+        assertNull(SnapshotKafkaDelivery.classify(List.of(login),
+                diagnostic(run, identity, BankOperation.LOGIN, FailureReason.NAVIGATION_FAILED, null), releases));
+    }
+
+    private static WorkerResult diagnostic(RunIdentity run, ScriptIdentity identity, BankOperation operation,
+                                           FailureReason reason, String step) {
+        return new WorkerResult(WorkerRequest.CLASSIFIED_PROTOCOL_VERSION, run.runId(), identity, WorkerResult.Status.SCRIPT_FAILURE,
+                null, new WorkerResult.ScriptFailure(operation, null, reason, null, List.of(), step), null);
     }
 
     private static WorkerResult result(UUID run, ScriptIdentity script, String step) {

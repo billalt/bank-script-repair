@@ -102,6 +102,11 @@ RELEASE_FAILURE_POLICIES = (
     {"operation": "GET_TRANSACTIONS", "reason": "SELECTOR_MISMATCH", "id": "transactions.selector-policy",
      "category": "LAYOUT_CANDIDATE"},
 )
+TERMINAL_FAILURE_POLICIES = (
+    ("LOGIN", "AUTHENTICATION_FAILED", "login.check-authentication", "AUTHENTICATION"),
+    ("START_BROWSER", "BROWSER_START_FAILED", "browser.start-failed", "INFRASTRUCTURE"),
+    ("CLEANUP", "CLEANUP_FAILED", "browser.cleanup-failed", "INFRASTRUCTURE"),
+)
 REPAIR_INVENTORY = (
     "bank-scripts/mock-bank-v1/src/main/java/local/bankscriptrepair/mockbank/v1/MockBankV1Login.java",
     "bank-scripts/mock-bank-v1/src/main/java/local/bankscriptrepair/mockbank/v1/MockBankV1Script.java",
@@ -726,6 +731,8 @@ class Stack:
         return [path]
 
     def classification_environment(self):
+        if getattr(self, "runtime_classification", None) is not None:
+            return {"FAILURE_RELEASE_CATALOG": str(self.runtime_classification)}
         if self.classified_smoke:
             return {"FAILURE_RELEASE_CATALOG": str(self.state / "release-evidence" / "release.tsv")}
         return {"FAILURE_RELEASE_CATALOG": str(getattr(
@@ -1319,6 +1326,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         return path
 
     def up(self, rebuild=False):
+        self.runtime_classification = None
         self.publication_mode, self.publication_repository, token_path = publication_configuration(self.isolated)
         self.pause_ai_workers = not self.isolated and os.environ.get("DEV_PAUSE_AI_WORKERS") == "true"
         self.prerequisites()
@@ -1352,6 +1360,21 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             self.prepare_managed_release()
             self.select_managed_artifact()
             release_inputs = self.prepare_managed_release()
+        primary = Path(self.classification_environment()["FAILURE_RELEASE_CATALOG"])
+        if primary.is_file():
+            # Add reviewed runtime policies without rewriting immutable release attestations.
+            rows = primary.read_text(encoding="ascii").splitlines()
+            accounts = primary.parent / "accounts/release.tsv"
+            scoped = accounts.read_text(encoding="ascii").splitlines() if accounts.is_file() else []
+            digests = [row.split("\t")[1] for row in rows if row.startswith("source\t")]
+            terminal = ["\t".join(("step", digest, *policy))
+                        for digest in digests for policy in TERMINAL_FAILURE_POLICIES]
+            combined = ("\n".join(dict.fromkeys([*rows, *(row for row in scoped if row.startswith("step\t")),
+                                                      *terminal])) + "\n").encode("ascii")
+            self.runtime_classification = self.state / "runtime-classification.tsv"
+            if not self.runtime_classification.exists() or self.runtime_classification.read_bytes() != combined:
+                atomic(self.runtime_classification, combined)
+            release_inputs = [*release_inputs, self.runtime_classification]
         base_environment = self.ai_worker_environment() if not self.isolated else None
         bank_entry = "bank_asgi:app" if self.observability_ports else "app.managed_server:app"
         bank_log = ["--no-access-log"] if self.observability_ports else []

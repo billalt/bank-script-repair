@@ -401,3 +401,9 @@ Transaction coding requests carry the reviewed operation, failure reason and exa
 ### GitHub repair publication
 
 Managed stacks default to `SIMULATED` publication. Set `DEV_PUBLICATION_MODE=GITHUB`, `DEV_GITHUB_REPOSITORY=OWNER/REPO` and `DEV_GITHUB_TOKEN_FILE` when starting an authorized GitHub publisher. The reviewer must confirm the repository and exact validated candidate in the dashboard. The pull request uses a dedicated branch at the pinned revision. Run `./run.sh publication test` and `./run.sh publication integration-test` to verify the publisher offline. [Configuration and REP000000005 review steps](docs/local-interactive-runbook.md#publish-rep000000005-after-authorization)
+
+### Failure triage and repair eligibility
+
+The incident dashboard shows the verified classification, repair eligibility, the blocking reason, the investigation outcome and an operator action. The workflow admits only reviewed selector mismatches with verified changed structure, consistent evidence pins and prepared source. The existing agents verify operation-specific captures and source before reserving model work. Authentication and worker infrastructure failures stay in operational triage. Generic navigation errors and timeouts stay unknown when their cause is unverified.
+
+Run `./run.sh classification test` for focused checks and `./run.sh classification integration-test` for the full offline, observable demo with negative controls. `./run.sh accounts test` and `./run.sh transactions test` exercise the other supported selector repairs.

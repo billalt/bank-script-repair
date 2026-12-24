@@ -1053,3 +1053,18 @@ is unavailable. Running applications queue and drop telemetry independently of
 repair work. C19 adds no repair database migration. [Local observability](observability.md)
 
 The transaction coding package includes exact negative diagnostic contracts from the reviewed companion configuration. The companion names the immutable transaction validation profile by SHA-256. Package readiness requires a matching, well-formed companion, and the package digest covers the contracts. The Coding Agent receives the operation, failure reason and exact selector for each scenario, with explicit precedence over investigation suggestions. The independent validator and its profile remain unchanged.
+
+### C21 failure classification and negative scenarios
+
+Managed startup derives a runtime policy catalog from existing source attestations, the reviewed accounts policy and exact authentication, browser-start and cleanup codes. NGWI still requires a terminal structured result and one uniquely bound failure capture to emit trusted context. Incident Manager uses the stored diagnosis and verified evidence pins through the existing investigation admission, claim and reservation paths. The scheduler prefilters diagnoses that cannot progress. Coding retains its single tool-free call and checks the same diagnosis plus its immutable readiness package. Existing approval and knowledge records retain their original bindings.
+
+| Evidence | Classification and handling |
+| --- | --- |
+| Reviewed selector mismatch, changed structure, consistent pins and prepared source | Eligible for investigation. Reopen the failure and successful baseline captures, verify the terminal script trace and apply the operation-specific readiness checks before reserving. |
+| Structured authentication failure with matching reviewed policy | Authentication. Check bank authentication configuration. |
+| Structured browser-start or cleanup failure with matching reviewed policy | Infrastructure. Check browser and worker health. |
+| Provider SDK connection failure, or matching HTTP 408, 429 or 5xx diagnostics | Report the provider network or temporary-provider outcome on its attempt. Existing bounded provider retry and accounting remain in force. This does not change the bank incident classification. |
+| Generic navigation failure, timeout without a reliable cause, or unclassified observation | Unknown. Inspect diagnostics and collect evidence. |
+| Missing, contradictory or ambiguous captures, unchanged structure or data variation alone | Block AI repair and show the specific evidence or eligibility reason. |
+
+The dashboard and incident report project triage from the existing durable records. Blocked admissions use the C19 span and bounded diagnostic log fields. Historical knowledge reports resolve approval and publication provenance by exact candidate, validation run and digest. The embedding text excludes publication metadata. A worker failure without a safely linked capture remains on its execution result or run timeline. C21 adds no incident for such an execution and makes no bank-network inference from generic browser messages.
