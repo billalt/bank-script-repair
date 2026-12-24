@@ -1,10 +1,12 @@
 """Drive transaction repair, approved indexing and retrieval in a disposable offline stack."""
 
+import argparse
 import asyncio
 import fcntl
 import json
 import os
 import secrets
+import sys
 import tempfile
 import uuid
 from dataclasses import replace
@@ -16,6 +18,8 @@ from accounts_test import baseline_ready
 from demo import (Client, DemoStack, LocalPulls, ROOT, configuration, expected_snapshot, git, layout, parse,
                   publish_one, require, run_script, validate_job, validation_images, wait_for)
 from demo_models import transaction_findings, transaction_patch
+from publisher import GitHubPulls
+from review import ApiError
 from dev import RELEASE_FAILURE_POLICIES, resolve_embedding_model_dir, save
 import observability
 import observability_verify
@@ -26,6 +30,7 @@ from repair_worker.provider import responses_payload
 
 
 class TransactionsStack(DemoStack):
+    github_repository = None
     failure_policies = (RELEASE_FAILURE_POLICIES[1],)
 
     def prepare_classified_smoke_release(self):
@@ -37,6 +42,9 @@ class TransactionsStack(DemoStack):
         return [*paths, catalog]
 
     def start(self, name, command, environment, inputs, cwd=ROOT):
+        if name == "incident" and self.github_repository:
+            environment = {**environment, "INCIDENT_REVIEW_PUBLICATION_MODE": "GITHUB",
+                           "INCIDENT_REVIEW_PUBLICATION_REPOSITORY": self.github_repository}
         if name == "ngwi":
             environment = {**environment, "NGWI_RUNTIME_EVIDENCE_SUCCESS_INTERVAL": "1s"}
         super().start(name, command, environment, inputs, cwd)
@@ -156,24 +164,70 @@ def approve_and_publish(stack, incident, candidate, status):
     detail = reviewer.call(candidate)
     require(detail["incident"]["id"] == incident and detail["validation"]["run"] == status["run"]
             and status["approvalEligible"], "Review does not correspond to the validated transaction repair")
-    decision = reviewer.call(candidate + "/decision", method="POST", data={
+    intent = {
         "candidateHash": detail["candidateHash"], "run": status["run"], "decision": "APPROVE",
         "comment": "Synthetic transaction fixture approval after independent validation",
-    })
+    }
+    if stack.github_repository:
+        for fields in ({}, {"publicationMode": "GITHUB", "publicationRepository": "another/repository"}):
+            try:
+                reviewer.call(candidate + "/decision", method="POST", data={**intent, **fields})
+            except ApiError as error:
+                require(error.status == 409, "Expected a publication-intent conflict")
+            else:
+                raise AssertionError("GitHub publication accepted missing or mismatched intent")
+        intent.update(publicationMode="GITHUB", publicationRepository=stack.github_repository)
+    decision = reviewer.call(candidate + "/decision", method="POST", data=intent)
     require(decision["reviewer"] == "synthetic-demo" and decision["publicationState"] == "QUEUED", "Approval mismatch")
     with tempfile.TemporaryDirectory(prefix="transactions-publication-", dir=stack.state) as folder:
         directory = Path(folder)
         remote = directory / "remote.git"
         git(directory, "clone", "--bare", "--no-local", "--", str(ROOT), str(remote))
         publisher = Client(port, stack.workflow["INCIDENT_REVIEW_PUBLISHER_TOKEN"])
-        published = publish_one(publisher, {"repo": ROOT, "manifests": stack.release,
-                                            "repository": "bank-script-repair", "remote": str(remote),
-                                            "pulls": LocalPulls(directory / "pulls.json")})
+        config = {"repo": ROOT, "manifests": stack.release,
+                  "repository": "bank-script-repair", "remote": str(remote)}
+        if stack.github_repository:
+            return publish_with_mock_github(stack, reviewer, publisher, candidate, config, remote, decision)
+        published = publish_one(publisher, {**config, "pulls": LocalPulls(directory / "pulls.json")})
         require(published is not None and published["publicationState"] == "PUBLISHED" and
                 published["prUrl"].startswith("https://example.invalid/") and
                 git(remote, "rev-parse", "main").decode().strip() == stack.configured["source"],
                 f"Transaction publication did not satisfy the simulated publisher contract: {published}")
         return published["prUrl"]
+
+
+def publish_with_mock_github(stack, reviewer, publisher, candidate, config, remote, approval):
+    sys.path.insert(0, str(ROOT / "infrastructure/review/tests"))
+    from mock_github import MockGitHub
+
+    repo = stack.github_repository
+    pin = stack.configured["source"]
+    require(approval["publicationMode"] == "GITHUB" and approval["publicationRepository"] == repo,
+            "GitHub approval did not bind its repository")
+    require(publisher.call("publisher/claim?mode=SIMULATED", method="POST") is None
+            and publisher.call("publisher/claim?mode=GITHUB&repository=another/repository", method="POST") is None,
+            "A mismatched worker was allowed to claim the approved publication")
+    advanced = git(remote, "-c", "user.name=Offline Fixture", "-c", "user.email=fixture@example.invalid",
+                   "commit-tree", pin + "^{tree}", "-p", pin, "-m", "Advance disposable main").decode().strip()
+    git(remote, "update-ref", "refs/heads/main", advanced)
+    mock = MockGitHub(repo, remote, lose_create_response=True)
+    config.update(mode="GITHUB", destination=repo, pulls=GitHubPulls(repo, "test_token_" + "x" * 24))
+    with mock.transport():
+        failed = publish_one(publisher, config)
+        require(failed["publicationState"] == "FAILED" and failed["error"] == "GITHUB_FAILED" and failed["commit"],
+                "Expected a failed result retaining the repair commit after the lost response")
+        queued = reviewer.call(candidate + "/publication/retry", method="POST")
+        require(queued["publicationState"] == "QUEUED" and queued["publicationMode"] == "GITHUB",
+                "Retry did not preserve GitHub intent")
+        result = publish_one(publisher, config)
+        require(publish_one(publisher, config) is None, "Published work was dispatched twice")
+    require(result["publicationState"] == "PUBLISHED" and result["commit"] == failed["commit"]
+            and mock.requests == ["GET", "POST", "GET"], "Expected one GitHub create with idempotent recovery")
+    base = "repair-base/" + pin
+    require(mock.ref(base)["sha"] == pin and mock.ref("main")["sha"] == advanced
+            and git(remote, "rev-parse", result["commit"] + "^").decode().strip() == pin,
+            "GitHub publication changed main or used the wrong base")
+    return {"mockPullRequest": result["prUrl"], "base": base, "source": pin, "commit": result["commit"]}
 
 
 async def verify(stack, info):
@@ -191,7 +245,8 @@ async def verify(stack, info):
         validation_details = {}
         status = validate_job(stack, candidate, validation_images(stack), validation_details)
         info["validation"] = validation_details
-        info["simulatedPullRequest"] = approve_and_publish(stack, incident, candidate, status)
+        publication = approve_and_publish(stack, incident, candidate, status)
+        info["githubPublication" if stack.github_repository else "simulatedPullRequest"] = publication
         require(await ingest(api, embedding) == 1 and await ingest(api, embedding) == 0,
                 "MiniLM ingestion did not index and reconcile the approved repair")
         row = stack.db(f"""
@@ -243,6 +298,9 @@ async def verify(stack, info):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mock-github", action="store_true", help="Use fake GitHub HTTP in the isolated stack")
+    args = parser.parse_args()
     os.environ["INCIDENT_EMBEDDING_DIR"] = str(resolve_embedding_model_dir(
         os.environ.get("INCIDENT_EMBEDDING_DIR") or ROOT / ".local" / "embedding-models" / REVISION))
     project = "ngwi-test-" + secrets.token_hex(5)
@@ -252,6 +310,8 @@ def main():
     with (state.parent / "dev.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         stack = TransactionsStack(state, project, configuration(False))
+        if args.mock_github:
+            stack.github_repository = "fixture-owner/fixture-repairs"
         stack.enable_observability = True
         try:
             stack.up()

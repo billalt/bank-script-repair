@@ -285,7 +285,36 @@ class DockerNetworkPoolExhausted(OSError):
     """Docker cannot allocate a subnet from its default pools."""
 
 
+def publication_configuration(isolated):
+    if isolated:
+        return "SIMULATED", "", None
+    mode = os.environ.get("DEV_PUBLICATION_MODE", "SIMULATED")
+    if mode == "SIMULATED":
+        return mode, "", None
+    if mode != "GITHUB":
+        raise ValueError("DEV_PUBLICATION_MODE must be SIMULATED or GITHUB")
+    repository = os.environ.get("DEV_GITHUB_REPOSITORY", "")
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repository)
+            or repository.endswith(("/.", "/..", ".git"))):
+        raise ValueError("DEV_GITHUB_REPOSITORY must be OWNER/REPO")
+    token_path = Path(os.environ.get("DEV_GITHUB_TOKEN_FILE", "")).expanduser().absolute()
+    try:
+        info = token_path.lstat()
+    except OSError:
+        raise ValueError("DEV_GITHUB_TOKEN_FILE must name a private token file") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("DEV_GITHUB_TOKEN_FILE must be an owner-only regular file")
+    resolved = token_path.resolve()
+    if ROOT in resolved.parents and ROOT / ".local" not in resolved.parents:
+        raise ValueError("Keep the GitHub token outside the checkout or under the ignored .local directory")
+    return mode, repository, resolved
+
+
 class Stack:
+    publication_mode = "SIMULATED"
+    publication_repository = ""
+    pause_ai_workers = False
+
     def __init__(self, state, project, isolated=False, requested_mode=None):
         self.observability_ports = None
         self.enable_observability = False
@@ -770,7 +799,8 @@ class Stack:
         configured_budget = os.environ.get("LOCAL_AI_BUDGET_MICRO")
         if mode == "live":
             key = os.environ.get("OPENAI_API_KEY", "")
-            if not key or not key.isascii() or not key.isprintable() or any(char.isspace() for char in key):
+            if not self.pause_ai_workers and (
+                    not key or not key.isascii() or not key.isprintable() or any(char.isspace() for char in key)):
                 raise RuntimeError("--live-ai requires a privately supplied valid OPENAI_API_KEY")
             if configured_budget is None:
                 configured_budget = str(getattr(self, "settings", {}).get("live_ai_budget_micro", ""))
@@ -814,6 +844,8 @@ class Stack:
             "INCIDENT_VALIDATION_ENABLED": "true",
             "INCIDENT_VALIDATION_WORKER_TOKEN": settings.get("VALIDATION_WORKER_TOKEN", "z" * 48),
             "INCIDENT_REVIEW_ENABLED": "true",
+            "INCIDENT_REVIEW_PUBLICATION_MODE": self.publication_mode,
+            "INCIDENT_REVIEW_PUBLICATION_REPOSITORY": self.publication_repository,
             "INCIDENT_REVIEW_REVIEWERS": "local-reviewer:" + settings.get("DASHBOARD_REVIEWER_TOKEN", "r" * 48),
             "INCIDENT_REVIEW_PUBLISHER_TOKEN": settings.get("REVIEW_PUBLISHER_TOKEN", "p" * 48),
             "INCIDENT_KNOWLEDGE_ENABLED": "true",
@@ -842,8 +874,9 @@ class Stack:
             "PYTHONPATH": str(LOCAL),
         }
         if self.execution_mode == "live":
-            environment.update(AI_INVESTIGATION_OPENAI_ENABLED="true", AI_REPAIR_OPENAI_ENABLED="true",
-                               OPENAI_API_KEY=os.environ["OPENAI_API_KEY"])
+            if not self.pause_ai_workers:
+                environment.update(AI_INVESTIGATION_OPENAI_ENABLED="true", AI_REPAIR_OPENAI_ENABLED="true",
+                                   OPENAI_API_KEY=os.environ["OPENAI_API_KEY"])
             embedding_dir = os.environ.get("INCIDENT_EMBEDDING_DIR")
             if not embedding_dir:
                 embedding_dir = self.settings.get("embedding_model_dir")
@@ -1186,6 +1219,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             "DASHBOARD_REVIEWER_PASSWORD": self.settings["DASHBOARD_REVIEWER_PASSWORD"],
             "DASHBOARD_EVIDENCE_TOKEN": self.evidence_read_token(),
             "DASHBOARD_EXECUTION_MODE": self.execution_mode,
+            "DASHBOARD_PUBLICATION_MODE": self.publication_mode,
+            "DASHBOARD_PUBLICATION_REPOSITORY": self.publication_repository,
             "DASHBOARD_MANAGED_STATE": str(self.state),
         }
 
@@ -1284,9 +1319,14 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         return path
 
     def up(self, rebuild=False):
+        self.publication_mode, self.publication_repository, token_path = publication_configuration(self.isolated)
+        self.pause_ai_workers = not self.isolated and os.environ.get("DEV_PAUSE_AI_WORKERS") == "true"
         self.prerequisites()
         self.setup(create=True)
         self.preflight_mode()
+        if self.pause_ai_workers:
+            self.stop_service("investigation")
+            self.stop_service("coding")
         self.certificates()
         print("Starting Redis, PostgreSQL, MinIO and Kafka", flush=True)
         self.infrastructure()
@@ -1369,16 +1409,14 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                    incident_environment, [self.app_jars["incident-manager"], *policy_inputs, *release_inputs, *proof_inputs])
         if not self.isolated:
             bank_image, java_image = self.validation_images()
-            publisher_remote = self.publisher_remote()
             manifest = self.manifests
             ai_inputs = [ROOT / "ai-platform/pyproject.toml", ROOT / "ai-platform/uv.lock",
                      *sorted((ROOT / "ai-platform/src/repair_worker").glob("*.py")), LOCAL / "demo_models.py"]
             python = ROOT / "ai-platform/.venv/bin/python"
             common = [python, "-B", "-m"]
-            self.start("investigation", common + ["repair_worker.investigation"], base_environment, ai_inputs)
-            coding_environment = {**base_environment}
-            self.start("coding", common + ["repair_worker.java_repair"], coding_environment,
-                       ai_inputs + [ROOT / "ai-platform/src/repair_worker/java_repair.py"])
+            if not self.pause_ai_workers:
+                self.start("investigation", common + ["repair_worker.investigation"], base_environment, ai_inputs)
+                self.start("coding", common + ["repair_worker.java_repair"], base_environment, ai_inputs)
             if base_environment["INCIDENT_KNOWLEDGE_PROVIDER"] in ("fake", "local"):
                 self.start("knowledge", common + ["repair_worker.knowledge", "worker"], base_environment, ai_inputs)
             validation_command = [python, "-B", ROOT / "infrastructure/validation/managed_worker.py", "--repo", ROOT, "--manifests", manifest,
@@ -1390,14 +1428,23 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                     *release_inputs])
             publisher_command = [ROOT / "ai-platform/.venv/bin/python", "-B", ROOT / "infrastructure/review/publisher.py", "--repo", ROOT,
                              "--manifests", manifest, "--repository", "bank-script-repair", "--port",
-                             self.ports["incident"], "--local-remote", publisher_remote, "--fake-pr-store",
-                             self.state / "fake-pulls.json"]
+                             self.ports["incident"], "--publication-mode", self.publication_mode]
+            if self.publication_mode == "GITHUB":
+                publisher_command += ["--github-repository", self.publication_repository, "--github-token-file", token_path]
+                # Include metadata for rotation without putting the token in the launch specification.
+                token_stat = token_path.stat()
+                publisher_inputs = [str(token_stat.st_ino), str(token_stat.st_mtime_ns)]
+                publisher_environment = {"C20_GITHUB_TOKEN_REVISION": ":".join(publisher_inputs)}
+            else:
+                publisher_command += ["--local-remote", self.publisher_remote(), "--fake-pr-store",
+                                      self.state / "fake-pulls.json"]
+                publisher_environment = {}
             self.start("publisher", publisher_command,
-                   {"INCIDENT_REVIEW_PUBLISHER_TOKEN": self.settings["REVIEW_PUBLISHER_TOKEN"]},
+                   {**publisher_environment, "INCIDENT_REVIEW_PUBLISHER_TOKEN": self.settings["REVIEW_PUBLISHER_TOKEN"]},
                        [ROOT / "infrastructure/review/publisher.py", ROOT / "infrastructure/review/review.py", *release_inputs])
         self.start("dashboard", [sys.executable, "-B", ROOT / "dashboard/gateway.py"],
                    self.dashboard_environment(), [ROOT / "dashboard/gateway.py", *sorted((ROOT / "dashboard/dist").rglob("*"))])
-        print(f"Execution mode: {self.execution_mode} (Git publication simulated)", flush=True)
+        print(f"Execution mode: {self.execution_mode} (Git publication {self.publication_mode})", flush=True)
 
     def preflight_mode(self):
         if self.execution_mode not in ("offline", "live"):
@@ -1407,7 +1454,8 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             budget = os.environ.get("LOCAL_AI_BUDGET_MICRO", "")
             if not budget:
                 budget = str(getattr(self, "settings", {}).get("live_ai_budget_micro", ""))
-            if not key or not key.isascii() or not key.isprintable() or any(char.isspace() for char in key):
+            if not self.pause_ai_workers and (
+                    not key or not key.isascii() or not key.isprintable() or any(char.isspace() for char in key)):
                 raise RuntimeError("--live-ai requires a privately supplied valid OPENAI_API_KEY")
             if not budget.isdecimal() or not 1 <= int(budget) <= LOCAL_AI_RESERVATION_CAP:
                 raise RuntimeError(f"--live-ai requires LOCAL_AI_BUDGET_MICRO from 1 to {LOCAL_AI_RESERVATION_CAP}")

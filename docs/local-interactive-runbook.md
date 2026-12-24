@@ -99,3 +99,46 @@ DEV_MANUAL_WORKFLOW=true ./run.sh up --live-ai --observability
 3. After confirming authorization and available budget, call `POST /internal/v1/investigation/admit/{diagnosis}` on local Incident Manager (`http://127.0.0.1:18183`) with the existing investigation operator credential. Wait for `GET /internal/v1/investigation/{job}/status` and inspect the accepted evidence and findings before proceeding.
 4. Admit one coding attempt via `POST /internal/v1/investigation/java-repair/admit/{investigation}`. Inspect `GET /internal/v1/investigation/java-repair/{job}/package-preview` for `READY` and check the result via the existing status endpoint. A blocked package consumes no coding dispatch.
 5. Submit the candidate through `POST /internal/v1/validation/{candidate}/submit` with `{"profile":"TRANSACTIONS"}`. Wait for the nine-stage report, then use the reviewer dashboard to inspect the diff and make an explicit decision. An approval can enqueue simulated publication and local indexing. Restore the synthetic bank layout to V1 when done.
+
+## Publish REP000000005 after authorization
+
+Use the existing `ngwi-live-c17` managed state and an explicitly authorized GitHub destination that contains the pinned commit in its main history. At the last read-only check, `REP000000005` was eligible for approval with all nine stages passed on `VAL000000005`. Its pinned source is `d0f0a8b3603dc676b71c9c03d54d12dfd33dcd27` and its candidate SHA-256 is `4bbf1093700b911f57bb9d77726e509ecb1068c5b0d32e294185b26dda49a005`.
+
+1. Check out the verified C20.1 code. In GitHub, create a fine-grained personal access token restricted to the authorized repository. Grant **Contents → Read and write** for Git branch creation and **Pull requests → Read and write**. Obtain any required organization token approval. [GitHub token setup](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
+2. From the repository root, create an owner-only token file in the existing ignored state. The prompt accepts the token without echoing it. This command refuses to overwrite a file.
+
+   ```sh
+   export DEV_PROJECT=ngwi-live-c17
+   export DEV_STATE_DIR="$PWD/.local/ngwi-live-c17"
+   export DEV_GITHUB_TOKEN_FILE="$DEV_STATE_DIR/github-publisher.token"
+   python3 - "$DEV_GITHUB_TOKEN_FILE" <<'PYTOKEN'
+   import getpass
+   import os
+   import sys
+
+   token = getpass.getpass("GitHub publisher token: ")
+   fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+   with os.fdopen(fd, "w", encoding="ascii") as credential:
+       credential.write(token + "\n")
+   PYTOKEN
+   ```
+
+3. Set the authorized destination and apply the managed configuration. If the authorized destination is the project repository, use `billalt/bank-script-repair` as shown. Keep manual admission and both paid polling workers paused. The existing managed AI mode, active script, budget configuration and database remain in use.
+
+   ```sh
+   export DEV_PUBLICATION_MODE=GITHUB
+   export DEV_GITHUB_REPOSITORY=billalt/bank-script-repair
+   export DEV_MANUAL_WORKFLOW=true
+   export DEV_PAUSE_AI_WORKERS=true
+   (
+     unset OPENAI_API_KEY LOCAL_AI_BUDGET_MICRO
+     ./run.sh up --observability
+   )
+   ./run.sh status
+   ```
+
+4. Sign in as **Reviewer** at [the managed dashboard](http://127.0.0.1:18184/#/incidents/INC000000004). Open **Repair**, then open `REP000000005` specifically. Check the validation run, candidate digest, exact diff, publication mode `GITHUB` and repository. Select **Approve**, then confirm the actual destination in the dialog. The approval queues publication.
+5. Reopen the candidate from its incident if it leaves the pending queue. Wait for **PUBLISHED** and use **Open GitHub pull request**. Verify that the PR compares `repair/2f83fb9e-15e3-4c6e-8fa6-4b311041db1d` against `repair-base/d0f0a8b3603dc676b71c9c03d54d12dfd33dcd27`. That base is for review of the exact validated patch. Bringing the change onto a newer main requires a separate integration and validation decision.
+6. If publication fails, inspect the candidate error and `./run.sh logs publisher`. After resolving a transient error, use **Retry GitHub publication** on the same candidate with the same destination. The publisher reconciles an existing matching branch and PR. A source conflict requires reviewing the remote refs before any further action.
+
+`DEV_PUBLICATION_MODE` defaults to `SIMULATED` on a managed start. Keep the same explicit mode and destination when restarting a pending GitHub publication. Older simulated approvals and their history stay in simulation.

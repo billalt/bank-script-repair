@@ -417,6 +417,8 @@ record CodingTaskPackage(UUID packageId, int schemaVersion, UUID incidentId, UUI
         }
         if (!tree.has("requirementResolutions")) tree.putNull("requirementResolutions");
         if (!tree.has("parserCompatibility")) tree.putNull("parserCompatibility");
+        if (tree.path("repairSpecification") instanceof tools.jackson.databind.node.ObjectNode specification
+                && !specification.has("negativeContracts")) specification.putNull("negativeContracts");
         return FailureEvent.JSON.treeToValue(tree, CodingTaskPackage.class);
     }
 

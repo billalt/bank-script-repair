@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -98,8 +99,10 @@ class GitHubPulls:
         finally:
             connection.close()
 
-    def open(self, branch, commit, marker, title, body):
-        query = urlencode({"state": "all", "head": self.repo.split("/")[0] + ":" + branch, "base": "main"})
+    def open(self, branch, commit, marker, title, body, *, base, revision):
+        if base != "repair-base/" + revision:
+            raise PublishError("SOURCE_CONFLICT")
+        query = urlencode({"state": "all", "head": self.repo.split("/")[0] + ":" + branch})
         existing = self.request("GET", "?" + query)
         if not isinstance(existing, list):
             raise PublishError("GITHUB_FAILED")
@@ -109,16 +112,20 @@ class GitHubPulls:
             pull = existing[0]
         else:
             # A lost POST response is reconciled using the same head and marker on the next attempt.
-            pull = self.request("POST", data={"title": title, "head": branch, "base": "main", "body": body,
+            pull = self.request("POST", data={"title": title, "head": branch, "base": base, "body": body,
                                               "maintainer_can_modify": False})
         try:
             url = pull["html_url"]
-            if (pull["head"]["sha"] != commit or marker not in (pull["body"] or "")
+            if (pull["head"]["sha"] != commit or pull["head"]["ref"] != branch
+                    or pull["base"]["ref"] != base or pull["base"]["sha"] != revision
+                    or any(pull[side]["repo"]["full_name"].casefold() != self.repo.casefold()
+                           for side in ("head", "base"))
+                    or marker not in (pull["body"] or "").splitlines()
                     or not re.fullmatch(r"https://github\.com/" + re.escape(self.repo) + r"/pull/[1-9][0-9]{0,11}",
                                         url, re.IGNORECASE)):
                 raise PublishError("SOURCE_CONFLICT")
             return url
-        except (KeyError, TypeError) as error:
+        except (AttributeError, KeyError, TypeError) as error:
             raise PublishError("GITHUB_FAILED") from error
 
 
@@ -130,6 +137,20 @@ def one_ref(path, remote, ref, env):
     if name != ref or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha):
         raise PublishError("GIT_FAILED")
     return sha
+
+
+def create_ref(checkout, remote, ref, commit, env):
+    prior = one_ref(checkout, remote, ref, env)
+    if prior == commit:
+        return
+    if prior is not None:
+        raise PublishError("SOURCE_CONFLICT")
+    try:
+        git(checkout, "push", f"--force-with-lease={ref}:", remote, f"{commit}:{ref}", env=env)
+    except PublishError:
+        observed = one_ref(checkout, remote, ref, env)
+        if observed != commit:
+            raise PublishError("SOURCE_CONFLICT" if observed else "GIT_FAILED") from None
 
 
 def approved(claim):
@@ -178,11 +199,17 @@ Reviewed by {a['reviewer']}.
 """
 
 
-def publish(claim, repo, manifests, repository, remote, pulls, verify, network_env=None):
+def publish(claim, repo, manifests, repository, remote, pulls, verify, network_env=None,
+            mode="SIMULATED", destination=None):
     job, branch = approved(claim)
     candidate = claim["candidate"]
     approval = claim["approval"]
+    if (approval.get("publicationMode", "SIMULATED") != mode or approval.get("publicationRepository") != destination
+            or mode not in ("SIMULATED", "GITHUB")):
+        raise PublishError("STALE")
     revision = candidate["source"]["commit"]
+    base = f"repair-base/{revision}" if mode == "GITHUB" else "main"
+    base_ref = "refs/heads/" + base
     branch_ref = "refs/heads/" + branch
     try:
         with tempfile.TemporaryDirectory(prefix="c13-") as directory:
@@ -198,10 +225,15 @@ def publish(claim, repo, manifests, repository, remote, pulls, verify, network_e
                 source_manifests = manifests
             verified = pinned_workspace(repo, source_manifests, repository, candidate, root / "base")
             apply_patch(root / "base", root / "patched", verified, candidate)
-            if one_ref(root, remote, "refs/heads/main", network_env) != revision:
-                raise PublishError("SOURCE_CONFLICT")
             git(root, "clone", "--no-local", "--no-checkout", "--", str(repo), "checkout")
             checkout = root / "checkout"
+            if mode == "GITHUB":
+                # Validate against the destination history before creating any review refs.
+                git(checkout, "fetch", "--no-tags", "--", remote, "refs/heads/main", env=network_env)
+                try:
+                    git(checkout, "merge-base", "--is-ancestor", revision, "FETCH_HEAD")
+                except PublishError:
+                    raise PublishError("SOURCE_CONFLICT") from None
             git(checkout, "checkout", "--detach", revision)
             git(checkout, "apply", "--index", "-", data=candidate["diff"].encode())
             names = set(git(checkout, "diff", "--cached", "--name-only", "-z").decode().strip("\0").split("\0"))
@@ -220,24 +252,21 @@ def publish(claim, repo, manifests, repository, remote, pulls, verify, network_e
             if prior is not None and prior != commit:
                 raise PublishError("SOURCE_CONFLICT")
             verify()
-            if one_ref(checkout, remote, "refs/heads/main", network_env) != revision:
+            if mode == "GITHUB":
+                create_ref(checkout, remote, base_ref, revision, network_env)
+            if one_ref(checkout, remote, base_ref, network_env) != revision:
                 raise PublishError("SOURCE_CONFLICT")
-            if prior is None:
-                # An empty expected value admits creation only. Existing branch tips are never overwritten.
-                try:
-                    git(checkout, "push", f"--force-with-lease={branch_ref}:", remote,
-                        f"{commit}:{branch_ref}", env=network_env)
-                except PublishError:
-                    observed = one_ref(checkout, remote, branch_ref, network_env)
-                    if observed != commit:
-                        raise PublishError("SOURCE_CONFLICT" if observed else "GIT_FAILED") from None
+            verify()
+            create_ref(checkout, remote, branch_ref, commit, network_env)
             try:
-                if one_ref(checkout, remote, "refs/heads/main", network_env) != revision:
+                if (one_ref(checkout, remote, base_ref, network_env) != revision
+                        or one_ref(checkout, remote, branch_ref, network_env) != commit):
                     raise PublishError("SOURCE_CONFLICT")
                 verify()
                 marker = f"<!-- c13-candidate:{job}/{approval['candidateHash']} -->"
+                target = {"base": base, "revision": revision} if mode == "GITHUB" else {}
                 url = pulls.open(branch, commit, marker, f"Bank script repair {job}",
-                                 pr_description(claim, commit, marker))
+                                 pr_description(claim, commit, marker), **target)
                 return commit, url
             except PublishError as error:
                 raise PublishError(str(error), commit) from error
@@ -250,7 +279,10 @@ def publish(claim, repo, manifests, repository, remote, pulls, verify, network_e
 
 
 def publish_one(api, config):
-    claim = api.call("publisher/claim", method="POST")
+    query = {"mode": config.get("mode", "SIMULATED")}
+    if config.get("destination"):
+        query["repository"] = config["destination"]
+    claim = api.call("publisher/claim?" + urlencode(query), method="POST")
     if claim is None:
         return None
     if not os.environ.get("C19_ENDPOINT"):
@@ -276,6 +308,21 @@ def publish_claim(api, config, claim):
     return api.call(path + "finish", method="POST", data={**lease, **result})
 
 
+def github_token(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError
+            token = stream.read(258).decode("ascii").removesuffix("\n")
+            if not re.fullmatch(r"[A-Za-z0-9_]{20,256}", token):
+                raise ValueError
+            return token
+    except (OSError, ValueError) as error:
+        raise ValueError("Use a private, owner-only GitHub token file with one token") from error
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=ROOT)
@@ -283,33 +330,38 @@ def main():
     parser.add_argument("--repository", default="bank-script-repair")
     parser.add_argument("--port", type=int, default=8083)
     parser.add_argument("--once", action="store_true")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--local-remote", type=Path)
-    mode.add_argument("--enable-github", metavar="OWNER/REPO")
+    parser.add_argument("--publication-mode", choices=("SIMULATED", "GITHUB"), default="SIMULATED")
+    parser.add_argument("--local-remote", type=Path)
+    parser.add_argument("--github-repository", metavar="OWNER/REPO")
+    parser.add_argument("--github-token-file", type=Path)
     parser.add_argument("--fake-pr-store", type=Path)
     args = parser.parse_args()
     api = Client(args.port, os.environ["INCIDENT_REVIEW_PUBLISHER_TOKEN"])
-    if args.enable_github:
-        if args.fake_pr_store or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.enable_github):
+    if args.publication_mode == "GITHUB":
+        if (args.fake_pr_store or args.local_remote or not args.github_token_file
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", args.github_repository or "")
+                or args.github_repository.endswith(("/.", "/..", ".git"))):
             parser.error("Configure one explicit GitHub repository")
-        token = os.environ["C13_GITHUB_TOKEN"]
-        if not re.fullmatch(r"[A-Za-z0-9_]{20,256}", token):
-            parser.error("Invalid publisher GitHub token")
-        remote = f"https://github.com/{args.enable_github}.git"
-        pulls = GitHubPulls(args.enable_github, token)
+        try:
+            token = github_token(args.github_token_file)
+        except ValueError as error:
+            parser.error(str(error))
+        remote = f"https://github.com/{args.github_repository}.git"
+        pulls = GitHubPulls(args.github_repository, token)
         value = base64.b64encode(("x-access-token:" + token).encode()).decode()
         net = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
                "GIT_CONFIG_VALUE_0": "Authorization: Basic " + value,
                "GIT_CONFIG_KEY_1": "http.followRedirects", "GIT_CONFIG_VALUE_1": "false"}
     else:
-        if args.fake_pr_store is None:
-            parser.error("Local mode requires --fake-pr-store")
+        if not args.fake_pr_store or not args.local_remote or args.github_repository or args.github_token_file:
+            parser.error("SIMULATED mode requires --local-remote and --fake-pr-store")
         remote = str(args.local_remote.resolve(strict=True))
         if git(Path(remote), "rev-parse", "--is-bare-repository").strip() != b"true":
             parser.error("Local mode requires a bare Git remote")
         pulls, net = LocalPulls(args.fake_pr_store), None
     config = {"repo": args.repo.resolve(strict=True), "manifests": args.manifests.resolve(strict=True),
-              "repository": args.repository, "remote": remote, "pulls": pulls, "network_env": net}
+              "repository": args.repository, "remote": remote, "pulls": pulls, "network_env": net,
+              "mode": args.publication_mode, "destination": args.github_repository}
     while True:
         result = publish_one(api, config)
         if result is not None:

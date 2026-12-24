@@ -100,6 +100,8 @@ class PatchReviewController {
         String reviewer = reviewer(request);
         var body = InvestigationController.body(request, ObjectNode.class);
         if (!body.has("comment")) body.putNull("comment");
+        if (!body.has("publicationMode")) body.putNull("publicationMode");
+        if (!body.has("publicationRepository")) body.putNull("publicationRepository");
         try {
             var approval = review.decide(job, reviewer, FailureEvent.JSON.treeToValue(body, PatchReview.Decide.class));
             review.observe("review.decision", job, "validation:" + job, approval.run(),
@@ -117,8 +119,11 @@ class PatchReviewController {
     }
 
     @PostMapping("/publisher/claim")
-    ResponseEntity<PatchReview.Publication> claim(HttpServletRequest request) {
+    ResponseEntity<PatchReview.Publication> claim(HttpServletRequest request,
+            @RequestParam(name = "mode", defaultValue = "SIMULATED") PatchReview.PublicationMode mode,
+            @RequestParam(name = "repository", required = false) String repository) {
         InvestigationController.authorize(request, publisher);
+        if (!review.acceptsPublisher(mode, repository)) return ResponseEntity.noContent().build();
         for (var job : review.publicationQueue()) {
             var claim = review.claim(job);
             if (claim != null) return InvestigationController.noStore(claim);

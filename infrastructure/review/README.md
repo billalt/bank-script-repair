@@ -24,7 +24,7 @@ For a dashboard client, authenticate each request with the viewer's bearer token
 - `GET /{job}` returns the review. Its `validation` object includes the run ID, state, attempt, completed stages, and final report. Poll this route during revalidation.
 - `GET /{job}/patch` downloads the exact patch with `X-Patch-SHA256` and `X-Source-Commit` headers.
 - `POST /{job}/revalidate` accepts `{"request":"<new UUID>","run":"<reviewed run UUID>","candidateHash":"<reviewed hash>"}`. Reuse both UUIDs for an identical retry.
-- `POST /{job}/decision` accepts `{"decision":"APPROVE","run":"<reviewed run UUID>","candidateHash":"<reviewed hash>","comment":"Optional"}`. Use `REJECT` for rejection. Omit an unused comment.
+- `POST /{job}/decision` accepts `{"decision":"APPROVE","run":"<reviewed run UUID>","candidateHash":"<reviewed hash>","comment":"Optional"}`. For a GitHub approval also send `"publicationMode":"GITHUB"` and `"publicationRepository":"OWNER/REPO"` matching the server's configuration. Use `REJECT` for rejection. Omit an unused comment.
 - `POST /{job}/revision` accepts a new `request` UUID, the original `candidateHash`, a `summary`, a unified `diff`, and `files` with `path`, `originalSha256`, and `candidateSha256` for each existing Java file. It creates a distinct candidate and queues fresh validation under the original profile. The original candidate and its decision stay intact.
 - `POST /{job}/publication/retry` requeues a failed publication after rechecking the approval and latest report. A conflict returns HTTP 409 and leaves the decision unchanged.
 
@@ -70,17 +70,22 @@ python3.12 -B infrastructure/review/publisher.py --once \
   --fake-pr-store /tmp/disposable-pulls.json
 ```
 
-Real publication requires explicit `--enable-github OWNER/REPO` and `C13_GITHUB_TOKEN` in the publisher environment only. The chosen repository must grant the token branch push and pull-request creation access. The publisher expects remote `main` to equal the pinned source commit. It creates `repair/<job UUID>` with one deterministic commit. The Git ref lease only permits creating an absent branch. An identical existing commit can be reused. If another commit occupies the branch or `main` moved, the publisher returns a conflict without rebasing. It reconciles a previously created PR by its branch, commit, and candidate marker. A lost GitHub response can be retried without creating a second PR.
+For managed configuration and reviewer instructions, see the [GitHub publication runbook](../../docs/local-interactive-runbook.md#publish-rep000000005-after-authorization). A standalone GitHub publisher uses the same repository in both the service and the approval. Set `INCIDENT_REVIEW_PUBLICATION_MODE=GITHUB` and `INCIDENT_REVIEW_PUBLICATION_REPOSITORY=OWNER/REPO` for Incident Manager, then run the publisher with its separate loopback credential.
 
-The only GitHub actions are pushing the dedicated branch and opening or looking up its PR. The API records the branch, known commit, PR URL, and failure category. A branch may already exist if a remote operation succeeded just before a worker or network failure. GitHub authorization and repository policies were not exercised by the offline demo. [GitHub pull-request API](https://docs.github.com/en/rest/pulls/pulls)
+```sh
+python3.12 -B infrastructure/review/publisher.py --once \
+  --manifests /path/to/source-manifests --publication-mode GITHUB \
+  --github-repository OWNER/REPO --github-token-file /path/to/private-token
+```
+
+GitHub main must contain the pinned source revision. The publisher creates the exact base `repair-base/<source revision>` and one deterministic commit at `repair/<job UUID>`. It refuses conflicting ref tips and reconciles a prior PR by its branch, exact head and base, and candidate marker. A lost HTTP response can be retried through the same approval and destination. GitHub repository policy or a denied token can still block publication. [GitHub pull-request API](https://docs.github.com/en/rest/pulls/pulls)
 
 ## Offline checks
 
-Run focused publisher tests and the managed demonstration. The managed demo uses a temporary PostgreSQL database on an existing local test container with pgvector available, the prebuilt C12 images, a temporary Git remote, and fake GitHub. It enables the extension in its temporary database before Flyway starts. It drops its own database and removes the temporary repository on exit.
+The focused tests use disposable bare Git repositories and mocked GitHub HTTP. The integration test runs the transaction workflow, independent validation and reviewer approval against an isolated managed PostgreSQL stack, advances a disposable main branch and checks recovery from a lost mocked GitHub response. The regular transaction test continues to exercise the simulated publisher.
 
 ```sh
-python3.12 -B -m unittest discover -s infrastructure/review/tests
-./mvnw -pl incident-manager -am -DskipTests package
-python3.12 -B infrastructure/review/tests/demo.py \
-  --postgres-container YOUR_LOCAL_TEST_POSTGRES --postgres-port 15434
+./run.sh publication test
+./run.sh publication integration-test
+./run.sh transactions test
 ```

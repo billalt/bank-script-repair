@@ -26,6 +26,17 @@ case "${1:-help}" in
     python3 -B infrastructure/local/test_parser_fixture.py
     exec uv run --project ai-platform --locked --no-dev python -B infrastructure/local/accounts_test.py
     ;;
+  publication)
+    case "${2:-}" in
+      test)
+        PYTHONPATH=infrastructure/local uv run --project ai-platform --locked --no-dev python -B -m unittest \
+          infrastructure.local.test_dev.LifecycleTest.test_paused_live_workers_keep_stored_budget_without_provider_credentials
+        exec uv run --project ai-platform --locked --no-dev python -B -m unittest discover -s infrastructure/review/tests -p 'test_*.py'
+        ;;
+      integration-test) exec uv run --project ai-platform --locked --no-dev --extra local-knowledge python -B infrastructure/local/transactions_test.py --mock-github ;;
+      *) echo "Usage: ./run.sh publication test|integration-test" >&2; exit 2 ;;
+    esac
+    ;;
   transactions)
     [ "${2:-}" = "test" ] || { echo "Usage: ./run.sh transactions test" >&2; exit 2; }
     exec uv run --project ai-platform --locked --no-dev --extra local-knowledge python -B infrastructure/local/transactions_test.py
@@ -99,7 +110,7 @@ case "${1:-help}" in
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up [--live-ai] [--observability]|down|restart|status|logs [service]|test|demo [--live-ai|--observability]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-id-or-uuid> [--markdown]|observability test|operational-ids test|reporting test|accounts test|transactions test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|replay-package|help"
+    echo "Usage: ./run.sh up [--live-ai] [--observability]|down|restart|status|logs [service]|test|demo [--live-ai|--observability]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-id-or-uuid> [--markdown]|observability test|operational-ids test|reporting test|accounts test|transactions test|publication test|integration-test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|replay-package|help"
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

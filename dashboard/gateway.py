@@ -175,7 +175,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/runtime" and self.command == "GET":
             if not self.session(): return self.output(401,b'{"error":"unauthorized"}')
             return self.output(200,json.dumps({"executionMode":os.environ.get("DASHBOARD_EXECUTION_MODE","unknown"),
-                                               "publication":"simulated"}).encode())
+                                               "publication":os.environ.get("DASHBOARD_PUBLICATION_MODE", "SIMULATED"),
+                                               "publicationRepository":os.environ.get("DASHBOARD_PUBLICATION_REPOSITORY") or None}).encode())
         if path == "/api/health" and self.command == "GET":
             if not self.session(): return self.output(401,b'{"error":"unauthorized"}')
             probes={"Dashboard gateway":{"status":"UP","kind":"process"}}

@@ -1,5 +1,12 @@
 # Project progress
 
+### C20.1 · Explicit GitHub repair publication · 2026-12-23
+
+- Added durable `SIMULATED` and `GITHUB` approval intent with repository scoping and a matching publisher claim. The managed dashboard confirms the destination before approval. The publisher uses a private token file and a dedicated review base at the exact pinned revision. The default remains simulation.
+- The offline GitHub integration passed all nine transaction validation stages, refused a missing or mismatched publication intent, blocked incompatible publisher claims and recovered a lost fake GitHub response with one PR. Disposable main stayed at its advanced commit. The run also verified local indexing, retrieval and observability. Focused Java, lifecycle, publisher, dashboard and gateway tests passed.
+- Existing coding package digests retain their historical serialization. Read-only review confirmed that `REP000000005` was awaiting approval with all nine stages passed on `VAL000000005`.
+- Deployed C20.1 to `ngwi-live-c17` on 2026-12-24 with `./run.sh up --observability`. Flyway V28 applied, all expected services reported ready, and the investigation and coding workers stayed stopped. Manual admission, the existing budget cap, V1, activation epoch 1, the candidate and validation records, and the three historical publications were preserved. The dashboard reported `SIMULATED`. Switching to `GITHUB` requires a repository-scoped token file. `./run.sh publication test` passed all 11 focused checks. No human decision, real repair PR, activation or paid AI call occurred. [Authorized publication steps](local-interactive-runbook.md#publish-rep000000005-after-authorization)
+
 ### C20 · Reviewed coding diagnostics · 2026-12-23
 
 - Transaction coding packages now bind four exact negative diagnostic contracts from the reviewed configuration to the verified package. The serialized task instructs the Coding Agent to preserve them over conflicting investigation suggestions. The existing independent validation profile, validator and edit authorization remain unchanged.

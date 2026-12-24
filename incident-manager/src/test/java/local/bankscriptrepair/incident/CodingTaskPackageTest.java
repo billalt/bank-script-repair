@@ -24,6 +24,17 @@ class CodingTaskPackageTest {
             "bank-scripts/mock-bank-v1/src/main/java/local/bankscriptrepair/mockbank/v1/Fixture.java",
             DIGEST, 200, false, true, "b".repeat(40));
 
+    @Test void archivedSpecificationWithoutNegativeContractsRetainsItsDigestInput() {
+        var specification = new CodingTaskPackage.Specification("GET_TRANSACTIONS", "SELECTOR_MISMATCH",
+                List.of(), List.of(), List.of(), List.of(), null);
+        var archived = new CodingTaskPackage(null, 3, null, null, null, null, null, 1,
+                null, null, "", "READY", List.of(), specification, List.of(), List.of(), List.of(),
+                List.of(), List.of(), false, null, List.of(), null, List.of(), null);
+        var json = FailureEvent.JSON.writeValueAsString(archived);
+        assertFalse(FailureEvent.JSON.readTree(json).path("repairSpecification").has("negativeContracts"));
+        assertEquals(json, FailureEvent.JSON.writeValueAsString(CodingTaskPackage.decode(json)));
+    }
+
     @Test void verifiedAdjacentFieldsSupplyBothDeclarations() throws Exception {
         var cite = citation(2, 3);
         var selection = select(cite, true, receipt("OK", DIGEST, "f1", 2, 3));

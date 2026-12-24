@@ -397,3 +397,7 @@ telemetry with the offline fixture workflow. The local guide lists endpoints,
 lifecycle commands, and measured container usage. [Local observability](docs/observability.md)
 
 Transaction coding requests carry the reviewed operation, failure reason and exact diagnostic selector for each transaction failure scenario. Verify the serialized request and independent validation together with `./run.sh transactions test`.
+
+### GitHub repair publication
+
+Managed stacks default to `SIMULATED` publication. Set `DEV_PUBLICATION_MODE=GITHUB`, `DEV_GITHUB_REPOSITORY=OWNER/REPO` and `DEV_GITHUB_TOKEN_FILE` when starting an authorized GitHub publisher. The reviewer must confirm the repository and exact validated candidate in the dashboard. The pull request uses a dedicated branch at the pinned revision. Run `./run.sh publication test` and `./run.sh publication integration-test` to verify the publisher offline. [Configuration and REP000000005 review steps](docs/local-interactive-runbook.md#publish-rep000000005-after-authorization)

@@ -39,6 +39,18 @@ class GatewayTest(unittest.TestCase):
         try:
             with self.opener.open(req,timeout=2) as r:return r.status,r.read(),r.headers
         except HTTPError as e:return e.code,e.read(),e.headers
+    def test_publication_configuration_exposes_only_public_settings(self):
+        self.assertEqual(401, self.request("/api/runtime")[0])
+        self.request("/api/login", "POST", {"username":"reviewer", "password":"review-secret-test"})
+        with patch.dict(os.environ, {"DASHBOARD_EXECUTION_MODE":"offline",
+                                     "DASHBOARD_PUBLICATION_MODE":"GITHUB",
+                                     "DASHBOARD_PUBLICATION_REPOSITORY":"test-owner/repairs",
+                                     "DEV_GITHUB_TOKEN_FILE":"/private/github-publisher.token"}):
+            status, body, _ = self.request("/api/runtime")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"executionMode":"offline", "publication":"GITHUB",
+                                           "publicationRepository":"test-owner/repairs"})
+
     def test_routes_are_explicit_and_patch_is_allowlisted(self):
         self.assertEqual(gateway.route("GET","/api/bank/layout"),(gateway.BANK,"/admin/layout",None,"operator"))
         self.assertEqual(gateway.route("PUT","/api/bank/layout"),(gateway.BANK,"/admin/layout",None,"operator"))

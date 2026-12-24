@@ -10,6 +10,7 @@ const oldHash='a'.repeat(64),newHash='b'.repeat(64);
 vi.mock('./api',()=>({
  api:async(path:string,init:any={})=>{
   if(path==='/api/session')return {authenticated:true,role:'reviewer',csrf:'csrf'};
+  if(path==='/api/runtime')return {executionMode:'offline',publication:'SIMULATED',publicationRepository:null};
   if(path==='/api/overview')return {total:0,complete:true,byStatus:{}};
   if(path.startsWith('/api/reports/incidents?'))return {items:[],total:0};
   if(path==='/api/reports/usage')return {dispatches:0,inputTokens:0,outputTokens:0,reservedMicrodollars:0};
@@ -36,6 +37,7 @@ describe('review conflict handling',()=>{
   fireEvent.click(await screen.findByRole('button',{name:'Repair review'}));
   fireEvent.click(await screen.findByRole('button',{name:/Synthetic selector repair/}));
   await screen.findByText(/Candidate patch/);
+  await waitFor(()=>expect(screen.getByRole('button',{name:'Approve'})).toBeEnabled());
   fireEvent.click(screen.getByRole('button',{name:'Approve'}));
   fireEvent.click(screen.getByRole('button',{name:'Confirm'}));
   await waitFor(()=>expect(screen.queryByText(/Confirm approve of this exact candidate/)).not.toBeInTheDocument());

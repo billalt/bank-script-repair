@@ -397,6 +397,26 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual("gpt-6.2-sol", environment["AI_JAVA_REPAIR_MODEL"])
             self.assertEqual("gpt-6.2-sol", environment["AI_LLM_MODEL"])
 
+    def test_paused_live_workers_keep_stored_budget_without_provider_credentials(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stack = Stack(Path(temp), "ngwi-dev-test", requested_mode="live")
+            stack.pause_ai_workers = True
+            stack.settings = {"live_ai_budget_micro": 1_120_000, dev.OPERATOR_TOKEN: "o" * 64,
+                              "INVESTIGATION_WORKER_TOKEN": "t" * 48}
+            stack.env = {"SNAPSHOT_DB_PASSWORD": "db", "SNAPSHOT_API_TOKEN": "snapshot"}
+            stack.ports = {"incident": 18083, "postgres": 15433, "kafka": 19092, "snapshot": 18082}
+            dev.save(stack.config, stack.settings)
+            with patch.dict("os.environ", {"DEV_MANUAL_WORKFLOW": "true"}, clear=True):
+                stack.preflight_mode()
+                incident = stack.incident_environment()
+                workers = stack.ai_worker_environment()
+            self.assertEqual("false", incident["INCIDENT_WORKFLOW_AUTOMATIC"])
+            self.assertEqual("1120000", incident["INCIDENT_AI_GLOBAL_DAILY_MICRODOLLARS"])
+            self.assertEqual(1_120_000, dev.read(stack.config)["live_ai_budget_micro"])
+            self.assertNotIn("OPENAI_API_KEY", workers)
+            self.assertNotIn("AI_INVESTIGATION_OPENAI_ENABLED", workers)
+            self.assertNotIn("AI_REPAIR_OPENAI_ENABLED", workers)
+
     def test_live_budget_configuration_survives_restart_from_managed_state(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)

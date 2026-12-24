@@ -7,7 +7,9 @@ import local.bankscriptrepair.observability.RepairTelemetry;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
@@ -19,19 +21,22 @@ import tools.jackson.databind.JsonNode;
 @Component
 @ConditionalOnProperty(name = "incident.review.enabled", havingValue = "true")
 class PatchReview {
+    enum PublicationMode { SIMULATED, GITHUB }
     enum Decision { APPROVE, REJECT }
     enum PublicationError { STALE, PATCH_INVALID, SOURCE_CONFLICT, GIT_FAILED, GITHUB_FAILED }
     record Repeat(UUID request, UUID run, String candidateHash) {}
     record Change(UUID request, String candidateHash, String summary, List<JavaRepairWorkspace.FileChange> files,
                   String diff) {}
-    record Decide(Decision decision, UUID run, String candidateHash, String comment) {}
+    record Decide(Decision decision, UUID run, String candidateHash, String comment,
+                  PublicationMode publicationMode, String publicationRepository) {}
     record Entry(UUID job, UUID incident, UUID run, String candidateHash, String summary,
                  String operationalId, String incidentOperationalId, String validationOperationalId) {}
     record Incident(UUID id, String bank, String version, long epoch, String state,
                     String operation, String pageRole, long failures, String operationalId) {}
     record Approval(Decision decision, String reviewer, String comment, OffsetDateTime decidedAt, String candidateHash,
                     String diffSha, String sourceCommit, long epoch, UUID run, PatchValidation.Report report,
-                    String publicationState, String branch, String commit, String prUrl, PublicationError error) {}
+                    String publicationState, String branch, String commit, String prUrl, PublicationError error,
+                    PublicationMode publicationMode, String publicationRepository) {}
     record Detail(JavaRepairWorkspace.Candidate candidate, String candidateHash, Incident incident, JsonNode findings,
                   List<InvestigationContract.Turn> investigationEvidence, List<InvestigationContract.Turn> repairEvidence,
                   PatchValidation.Status validation, List<PatchValidation.Status> previousValidations, Approval review,
@@ -46,11 +51,26 @@ class PatchReview {
 
     private final OperationalIds identifiers;
 
-    PatchReview(JdbcClient jdbc, InvestigationQueue repairs, PatchValidation validations, OperationalIds identifiers) {
+    private final PublicationMode publicationMode;
+    private final String publicationRepository;
+
+    PatchReview(JdbcClient jdbc, InvestigationQueue repairs, PatchValidation validations, OperationalIds identifiers,
+                @Value("${incident.review.publication-mode:SIMULATED}") PublicationMode publicationMode,
+                @Value("${incident.review.publication-repository:}") String publicationRepository) {
         this.jdbc = jdbc;
         this.repairs = repairs;
         this.validations = validations;
         this.identifiers = identifiers;
+        this.publicationMode = publicationMode;
+        if (publicationMode == PublicationMode.GITHUB) {
+            if (!publicationRepository.matches("[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
+                    || publicationRepository.endsWith("/.") || publicationRepository.endsWith("/..")
+                    || publicationRepository.endsWith(".git")) throw new IllegalArgumentException("Invalid publication repository");
+            this.publicationRepository = publicationRepository;
+        } else {
+            if (!publicationRepository.isEmpty()) throw new IllegalArgumentException("SIMULATED publication has no GitHub repository");
+            this.publicationRepository = null;
+        }
     }
 
     UUID candidateUuid(String reference) {
@@ -171,44 +191,62 @@ class PatchReview {
             throw RepairQueue.invalid();
         if (input.comment() != null) InvestigationContract.text(input.comment(), 500);
         validations.lock(job);
+        boolean approved = input.decision() == Decision.APPROVE;
+        var mode = input.publicationMode() == null ? PublicationMode.SIMULATED : input.publicationMode();
         var prior = approval(job);
         if (prior != null) {
             if (prior.decision() == input.decision() && prior.reviewer().equals(reviewer)
                     && prior.run().equals(input.run()) && prior.candidateHash().equals(input.candidateHash())
-                    && Objects.equals(prior.comment(), input.comment())) return prior;
+                    && Objects.equals(prior.comment(), input.comment())
+                    && (!approved || prior.publicationMode() == mode
+                        && Objects.equals(prior.publicationRepository(), input.publicationRepository()))) return prior;
             throw RepairQueue.conflict();
         }
+        if (approved && !acceptsPublisher(mode, input.publicationRepository())) throw RepairQueue.conflict();
         var candidate = requireCurrent(job, input.candidateHash());
         var validation = validations.status(job);
         if (!validation.run().equals(input.run()) || validation.report() == null
                 || !validation.candidateHash().equals(input.candidateHash())
                 || input.decision() == Decision.APPROVE && !validation.approvalEligible()) throw RepairQueue.conflict();
-        boolean approved = input.decision() == Decision.APPROVE;
         jdbc.sql("""
                 INSERT INTO patch_review(job_id,decision,reviewer,comment,candidate_hash,diff_sha,source_commit,
-                  activation_epoch,run_id,validation_report,publication_state,branch)
-                VALUES (:job,:decision,:reviewer,:comment,:hash,:diff,:commit,:epoch,:run,CAST(:report AS jsonb),:state,:branch)
+                  activation_epoch,run_id,validation_report,publication_state,branch,publication_mode,publication_repository)
+                VALUES (:job,:decision,:reviewer,:comment,:hash,:diff,:commit,:epoch,:run,CAST(:report AS jsonb),
+                    :state,:branch,:mode,:repository)
                 """).param("job", job).param("decision", input.decision().name()).param("reviewer", reviewer)
                 .param("comment", input.comment()).param("hash", input.candidateHash()).param("diff", candidate.diffSha256())
                 .param("commit", candidate.source().commit()).param("epoch", candidate.epoch()).param("run", validation.run())
                 .param("report", FailureEvent.JSON.writeValueAsString(validation.report()))
-                .param("state", approved ? "QUEUED" : null).param("branch", approved ? "repair/" + job : null).update();
+                .param("state", approved ? "QUEUED" : null).param("branch", approved ? "repair/" + job : null)
+                .param("mode", (approved ? mode : PublicationMode.SIMULATED).name())
+                .param("repository", approved ? publicationRepository : null).update();
         return approval(job);
+    }
+
+    boolean acceptsPublisher(PublicationMode mode, String repository) {
+        return mode == publicationMode && Objects.equals(publicationRepository, repository);
+    }
+
+    private boolean acceptsPublisher(Approval approval) {
+        return approval != null && acceptsPublisher(approval.publicationMode(), approval.publicationRepository());
     }
 
     List<UUID> publicationQueue() {
         return jdbc.sql("""
-                SELECT job_id FROM patch_review WHERE publication_state='QUEUED'
-                  OR (publication_state='RUNNING' AND publication_until<=clock_timestamp())
+                SELECT job_id FROM patch_review WHERE publication_mode=:mode
+                  AND publication_repository IS NOT DISTINCT FROM CAST(:repository AS varchar)
+                  AND (publication_state='QUEUED'
+                       OR (publication_state='RUNNING' AND publication_until<=clock_timestamp()))
                 ORDER BY decided_at,job_id LIMIT 16
-                """).query(UUID.class).list();
+                """).param("mode", publicationMode.name()).param("repository", publicationRepository)
+                .query(UUID.class).list();
     }
 
     @Transactional
     public Publication claim(UUID job) {
         validations.lock(job);
         var prior = approval(job);
-        if (prior == null || prior.decision() != Decision.APPROVE) return null;
+        if (!acceptsPublisher(prior) || prior.decision() != Decision.APPROVE) return null;
         var key = jdbc.sql("""
                 UPDATE patch_review SET publication_state='RUNNING', publication_key=gen_random_uuid(),
                     publication_until=clock_timestamp()+interval '5 minutes',error=NULL
@@ -230,19 +268,25 @@ class PatchReview {
     public void verifyPublication(UUID job, UUID key) {
         validations.lock(job);
         requireLease(job, key);
-        verifyApproval(job, approval(job));
+        var approval = approval(job);
+        if (!acceptsPublisher(approval)) throw RepairQueue.conflict();
+        verifyApproval(job, approval);
     }
 
     @Transactional
     public Approval finish(UUID job, Published result) {
         validations.lock(job);
         var prior = approval(job);
-        if (prior == null || result.key() == null) throw RepairQueue.conflict();
+        if (!acceptsPublisher(prior) || result.key() == null) throw RepairQueue.conflict();
         if (result.commit() != null && !result.commit().matches("[a-f0-9]{40}|[a-f0-9]{64}"))
             throw RepairQueue.invalid();
         if (result.error() == null) {
-            if (result.commit() == null || result.prUrl() == null || !result.prUrl().matches(
-                    "https://(?:github\\.com|example\\.invalid)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]{0,11}"))
+            String destination = prior.publicationMode() == PublicationMode.GITHUB
+                    ? "https://github.com/" + prior.publicationRepository()
+                    : "https://example.invalid/local/repairs";
+            if (result.commit() == null || result.prUrl() == null || !Pattern.compile(
+                    Pattern.quote(destination) + "/pull/[1-9][0-9]{0,11}", Pattern.CASE_INSENSITIVE)
+                    .matcher(result.prUrl()).matches())
                 throw RepairQueue.invalid();
         } else if (result.prUrl() != null) throw RepairQueue.invalid();
         boolean sameKey = jdbc.sql("SELECT publication_key=:key FROM patch_review WHERE job_id=:job")
@@ -276,7 +320,7 @@ class PatchReview {
     public Approval retry(UUID job) {
         validations.lock(job);
         var prior = approval(job);
-        if (prior == null || prior.decision() != Decision.APPROVE) throw RepairQueue.conflict();
+        if (!acceptsPublisher(prior) || prior.decision() != Decision.APPROVE) throw RepairQueue.conflict();
         verifyApproval(job, prior);
         jdbc.sql("""
                 UPDATE patch_review SET publication_state='QUEUED',publication_key=NULL,error=NULL
@@ -352,13 +396,14 @@ class PatchReview {
     private Approval approval(UUID job) {
         return jdbc.sql("""
                 SELECT decision,reviewer,comment,decided_at,candidate_hash,diff_sha,source_commit,activation_epoch,
-                    run_id,validation_report::text,publication_state,branch,commit_sha,pr_url,error
+                    run_id,validation_report::text,publication_state,branch,commit_sha,pr_url,error,publication_mode,publication_repository
                 FROM patch_review WHERE job_id=:job
                 """).param("job", job).query((r,i) -> new Approval(Decision.valueOf(r.getString(1)), r.getString(2),
                         r.getString(3), r.getObject(4, OffsetDateTime.class), r.getString(5), r.getString(6), r.getString(7),
                         r.getLong(8), r.getObject(9, UUID.class),
                         FailureEvent.JSON.readValue(r.getString(10), PatchValidation.Report.class), r.getString(11),
                         r.getString(12), r.getString(13), r.getString(14),
-                        r.getString(15) == null ? null : PublicationError.valueOf(r.getString(15)))).optional().orElse(null);
+                        r.getString(15) == null ? null : PublicationError.valueOf(r.getString(15)),
+                        PublicationMode.valueOf(r.getString(16)), r.getString(17))).optional().orElse(null);
     }
 }
