@@ -1,11 +1,17 @@
 # Project progress
 
+### C23 · Managed deployment verification · 2026-12-25
+
+- Deployed `6c29263b040e52f7ae49a77aa3d0c7241aea8c89` to `ngwi-live-c17` using `./run.sh up --observability` with manual admission and both AI polling workers paused. The managed validator and publisher restarted with new launch fingerprints and reported ready. The dashboard returned HTTP 200. Collector, gateway, incident, NGWI, Prometheus, snapshot and workflow scrape targets were all up.
+- The managed startup recreated the PostgreSQL container. Before-and-after read-only comparisons matched all 34 public tables across the incident and snapshot databases, as well as the credentials, artifact catalog, and pinned release evidence. The budget ledger and $1.12 cap, GitHub publication destination `billalt/bank-script-repair`, and V1 activation at epoch 1 were preserved. No AI polling worker started and no paid AI calls occurred.
+- `REP000000005` remains human-approved and GitHub-published. `VAL000000005` retains all nine passing stages. The 384-dimensional MiniLM entry remains eligible and tied to the same validation and candidate digest. PR #1 remains open at `def3def84a532b939bca55fac7a016633b9acc6e` on the original pinned base `d0f0a8b3603dc676b71c9c03d54d12dfd33dcd27`. [Open repair PR #1](https://github.com/billalt/bank-script-repair/pull/1)
+
 ### C23 · Final engineering and POC release review · 2026-12-25
 
 - Fixed a High-severity recovery defect in managed validation and publication. Transient Incident Manager failures no longer stop continuous polling or prematurely mark a verified approval stale. Fencing and lease recovery remain in effect, and authentication and contract failures still surface. No Critical defects were confirmed. The [final engineering review](final-engineering-review.md) records two Medium findings and one Low finding, the live repair evidence, and the limits of the local POC.
 - Reused the existing `run.sh` lifecycle and verification entry points. The validation suite passed 15 checks, the publication suite passed 13, and lifecycle and infrastructure passed 46. The full observable offline demo passed all 26 stages and recovered from an injected approval verification outage before creating a repair ref. Eight negative scenarios made zero model calls and reservations. The four positive fixture calls incurred zero paid inference and zero reserved microdollars. The guide and all 11 Mermaid diagrams were verified.
 - The offline Mock GitHub transaction regression passed all nine validation stages, reconciled a lost response to one simulated PR, verified local MiniLM retrieval provenance, and blocked an incompatible baseline before reservation. It used zero paid model or embedding calls.
-- Read-only checks confirmed the managed C21 deployment, both AI polling workers stopped, the original V1 activation at epoch 1, and preservation of the historical data and settings. `VAL000000005` passed all nine stages. `REP000000005` remains human-approved, GitHub-published and eligible in the 384-dimensional MiniLM index. [Open repair PR #1](https://github.com/billalt/bank-script-repair/pull/1)
+- Before deploying C23, read-only checks confirmed the managed C21 baseline, both AI polling workers stopped, the original V1 activation at epoch 1, and preservation of the historical data and settings. `VAL000000005` passed all nine stages. `REP000000005` was human-approved, GitHub-published and eligible in the 384-dimensional MiniLM index. [Open repair PR #1](https://github.com/billalt/bank-script-repair/pull/1)
 
 ### C22 · Architecture documentation and interview demo · 2026-12-24
 

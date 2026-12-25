@@ -55,7 +55,7 @@ The human-assisted successor `REP000000005` preserved the original diagnostic se
 | Recent C21 regressions reused | 47 focused Java checks, 22 dashboard checks, 10 gateway checks, 10 mock provider checks, 18 demo unit checks, three fixture-proof checks, nine-stage accounts validation, and PostgreSQL/Kafka coding transport and reporting. Their relevant logic was unchanged. |
 | Managed profile and GitHub | Read-only verification matched the C22 baseline across 12 durable tables, credentials, attestation catalog and activation settings. The dashboard returned HTTP 200 and seven Prometheus targets were up. Both AI polling workers were stopped. GitHub publication and MiniLM provenance remained intact. |
 
-C23 used only synthetic offline workloads for new verification. The existing managed profile stayed on its verified C21 deployment. The managed artifact remains V1 at epoch 1 and PR #1 remains open.
+C23 exercised the recovery fix with synthetic offline workloads before deployment. The verified commit `6c29263b040e52f7ae49a77aa3d0c7241aea8c89` was then deployed to `ngwi-live-c17` with both AI polling workers stopped. The validator and publisher restarted and reported ready. The dashboard returned HTTP 200 and all seven Prometheus targets were up. Read-only checks matched 34 database tables and the pinned release files before and after deployment. The managed artifact remains V1 at epoch 1, the historical MiniLM entry remains eligible, and PR #1 remains open. Zero paid AI calls occurred during deployment. [Deployment verification](progress.md#c23--managed-deployment-verification--2026-12-25)
 
 ## Production considerations and future work
 
