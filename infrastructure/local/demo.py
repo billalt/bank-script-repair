@@ -34,7 +34,7 @@ from investigation_comparison import usage_usd
 from publisher import LocalPulls, PublishError, git, publish_one
 from review import ApiError, Client
 from managed_transport import request as validation_request
-from worker import POMS, TREE, expected_snapshot
+from worker import reactor_poms, TREE, expected_snapshot
 from managed_worker import validate
 
 from demo_models import CompactRepairFixture, InvestigationFixture
@@ -183,13 +183,13 @@ class DemoStack(Stack):
         return {**super().incident_environment(), **self.workflow}
 
     def db(self, query, database="incidents"):
-        user = "ngwi_incident" if database == "incidents" else self.env["SNAPSHOT_DB_USER"]
+        user = self.incident_user if database == "incidents" else self.env["SNAPSHOT_DB_USER"]
         output = self.compose("exec", "-T", "postgres", "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
                               "-U", user, "-d", database, input=query.encode(), capture=True)
         return output
 
     def activate(self):
-        scripts = parse(self.url("ngwi") + "/api/v1/scripts")
+        scripts = parse(self.url("bcr") + "/api/v1/scripts")
         script, = [value for value in scripts if value["bankId"] == "mock-bank" and value["isDefault"]]
         require(script["artifactDigest"] == self.revision.name, "The installed artifact differs from the pinned build")
         self.activate_synthetic_script(script)
@@ -210,7 +210,7 @@ def layout(stack, version=None):
 
 
 def run_script(stack):
-    result = parse(stack.url("ngwi") + "/api/v1/runs", data={"bankId": "mock-bank"}, timeout=65)
+    result = parse(stack.url("bcr") + "/api/v1/runs", data={"bankId": "mock-bank"}, timeout=65)
     result["runId"] = str(uuid.UUID(result["runId"]))
     return result
 
@@ -441,7 +441,7 @@ def validation_images(stack):
     # The Java runner uses the verified base image built by the existing local stack.
     build = read(stack.cache_path)
     key = build["groups"]["worker-context"]["output"][:24]
-    base = f"ngwi-local-worker-base:{stack.project}-{key}"
+    base = f"bcr-local-worker-base:{stack.project}-{key}"
     bank_tag = "c12-demo-bank:local"
     java_tag = "c12-demo-java:local"
     revision = stack.configured["source"]
@@ -457,7 +457,7 @@ def validation_images(stack):
             target.write_bytes((ROOT / file).read_bytes())
         stack.docker("build", "-f", ROOT / "infrastructure/validation/MockBank.Dockerfile",
                      "-t", bank_tag, context, timeout=300)
-    java = git(ROOT, "archive", revision, "--", *POMS, *TREE, "infrastructure/validation/Java.Dockerfile")
+    java = git(ROOT, "archive", revision, "--", *reactor_poms(ROOT, revision), *TREE, "infrastructure/validation/Java.Dockerfile")
     stack.docker("build", "-f", "infrastructure/validation/Java.Dockerfile", "--build-arg", f"WORKER_IMAGE={base}",
                  "-t", java_tag, "-", input=java, timeout=400)
     return bank_tag, java_tag
@@ -626,7 +626,7 @@ def workflow(stack, report, live, cleanup):
                 and detail["candidate"]["diffSha256"] == patch["diffSha256"],
                 "Revalidation did not preserve the prior report and exact patch")
     with report.stage("synthetic human approval") as info:
-        require(stack.isolated and stack.project.startswith("ngwi-test-") and detail["incident"]["id"] == incident,
+        require(stack.isolated and stack.project.startswith("bcr-test-") and detail["incident"]["id"] == incident,
                 "Automatic demo approval is restricted to its own isolated incident")
         approval = reviewer.call(candidate + "/decision", method="POST", data={
             "candidateHash": detail["candidateHash"], "run": latest["run"], "decision": "APPROVE",
@@ -689,7 +689,7 @@ def workflow(stack, report, live, cleanup):
             require(set(published_files) == {file["path"] for file in patch["files"]} and all(
                 hashlib.sha256(git(remote, "show", f"{commit}:{file['path']}")).hexdigest() == file["candidateSha256"]
                 for file in patch["files"]), "The published commit did not contain the exact approved files")
-            require(installed in parse(stack.url("ngwi") + "/api/v1/scripts"),
+            require(installed in parse(stack.url("bcr") + "/api/v1/scripts"),
                     "The active script changed unexpectedly")
             require(git(ROOT, "rev-parse", "main").decode().strip() == stack.configured["source"]
                     and not git(ROOT, "status", "--porcelain", "--untracked-files=all", "--", *SOURCE_INPUTS),
@@ -1006,7 +1006,7 @@ def main():
     if args.observability and args.live_ai:
         parser.error("The observability demo uses offline fixtures only")
     signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
-    project = "ngwi-test-" + secrets.token_hex(5)
+    project = "bcr-test-" + secrets.token_hex(5)
     state = ROOT / ".local" / project
     state.mkdir(mode=0o700, parents=True)
     report = Report(state / "demo-report.json", project, args.live_ai)

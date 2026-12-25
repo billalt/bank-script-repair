@@ -137,7 +137,7 @@ def baseline_ready(stack, endpoint, run):
 
 
 def main():
-    project = "ngwi-test-" + secrets.token_hex(5)
+    project = "bcr-test-" + secrets.token_hex(5)
     state = ROOT / ".local" / project
     state.mkdir(mode=0o700, parents=True)
     with (state.parent / "dev.lock").open("a") as lock:

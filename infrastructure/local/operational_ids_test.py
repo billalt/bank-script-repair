@@ -105,7 +105,7 @@ def run(stack):
 
 
 def main():
-    project = "ngwi-test-" + secrets.token_hex(5)
+    project = "bcr-test-" + secrets.token_hex(5)
     state = ROOT / ".local" / project
     state.parent.mkdir(mode=0o700, exist_ok=True)
     stack = Stack(state, project, isolated=True)

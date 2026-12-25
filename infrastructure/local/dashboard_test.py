@@ -85,7 +85,7 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(self.request("/api/review")[0],503) # authenticated reviewer reached the explicit backend route
         self.assertEqual(self.request("/api/review/123e4567-e89b-12d3-a456-426614174000/source?path=Example.java")[0],503)
         self.assertEqual(self.backend_calls[-1][3],"text/plain")
-        self.assertEqual(self.request("/api/runs","POST",{})[0],401) # reviewer cannot operate NGWI
+        self.assertEqual(self.request("/api/runs","POST",{})[0],401) # reviewer cannot operate BCR
         self.assertEqual(self.request("/api/bank/layout")[0],401) # reviewer cannot change the synthetic bank
         self.assertEqual(self.request("/api/review/123e4567-e89b-12d3-a456-426614174000/decision","POST",{})[0],403)
         h={"Origin":self.base,"Sec-Fetch-Site":"same-origin","X-CSRF-Token":csrf,"Content-Type":"application/json"}
@@ -104,13 +104,13 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(request(operator,"/api/review"),401)
         self.assertEqual(request(reviewer,"/api/login","POST",{"username":"reviewer","password":"review-secret-test"}),200)
         self.assertEqual(request(reviewer,"/api/runs","POST",{}),401)
-    def test_ngwi_run_uses_bounded_long_timeout_without_browser_credentials(self):
+    def test_bcr_run_uses_bounded_long_timeout_without_browser_credentials(self):
         _,body,_=self.request("/api/login","POST",{"username":"operator","password":"op-secret-test"})
         csrf=json.loads(body)["csrf"]
         headers={"Origin":self.base,"Sec-Fetch-Site":"same-origin","X-CSRF-Token":csrf,"Content-Type":"application/json"}
         self.assertEqual(self.request("/api/runs","POST",{"bankId":"synthetic","scriptVersion":"v1"},headers)[0],503)
         call=self.backend_calls[-1]
-        self.assertIsNone(call[2]) # NGWI does not use a bearer token; dashboard operator auth stays at the gateway.
+        self.assertIsNone(call[2]) # BCR does not use a bearer token; dashboard operator auth stays at the gateway.
         self.assertEqual(call[4],60)
     def test_investigation_retry_is_an_operator_only_backend_action(self):
         _,body,_=self.request("/api/login","POST",{"username":"operator","password":"op-secret-test"})

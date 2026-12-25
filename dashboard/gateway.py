@@ -17,7 +17,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 INCIDENT = os.environ.get("DASHBOARD_INCIDENT_URL", "http://127.0.0.1:18083").rstrip("/")
-NGWI = os.environ.get("DASHBOARD_NGWI_URL", "http://127.0.0.1:18080").rstrip("/")
+BCR = os.environ.get("DASHBOARD_BCR_URL", os.environ.get("DASHBOARD_NGWI_URL", "http://127.0.0.1:18080")).rstrip("/")
 SNAPSHOT = os.environ.get("DASHBOARD_SNAPSHOT_URL", "http://127.0.0.1:18082").rstrip("/")
 BANK = os.environ.get("DASHBOARD_BANK_URL", "http://127.0.0.1:18081").rstrip("/")
 BANK_CA = os.environ.get("DASHBOARD_BANK_CA")
@@ -83,8 +83,8 @@ def request_backend(method, base, path, token, body, accept, ca, timeout, trace_
 
 def route(method, path, query=""):
     """Fixed route map; no caller-controlled upstream URL or arbitrary proxy."""
-    if method == "GET" and path == "/api/scripts": return NGWI, "/api/v1/scripts", None, "operator"
-    if method == "POST" and path == "/api/runs": return NGWI, "/api/v1/runs", None, "operator"
+    if method == "GET" and path == "/api/scripts": return BCR, "/api/v1/scripts", None, "operator"
+    if method == "POST" and path == "/api/runs": return BCR, "/api/v1/runs", None, "operator"
     if method == "GET" and path == "/api/bank/layout": return BANK, "/admin/layout", None, "operator"
     if method == "PUT" and path == "/api/bank/layout": return BANK, "/admin/layout", None, "operator"
     fixed = {
@@ -180,7 +180,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health" and self.command == "GET":
             if not self.session(): return self.output(401,b'{"error":"unauthorized"}')
             probes={"Dashboard gateway":{"status":"UP","kind":"process"}}
-            for name,base in (("NGWI Simulator",NGWI),("Incident Manager",INCIDENT)):
+            for name,base in (("Bank Connectivity Runtime",BCR),("Incident Manager",INCIDENT)):
                 status,payload,_content=backend("GET",base,"/actuator/health",None)
                 try:ready=status==200 and json.loads(payload)["status"]=="UP"
                 except (ValueError,KeyError,TypeError):ready=False

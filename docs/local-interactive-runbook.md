@@ -2,7 +2,7 @@
 
 This runbook operates the normal owner-managed stack. It does not run the automated demo, change a bank layout, run a script, or approve a candidate during startup.
 
-Platform restarts reuse the currently active, digest-verified `mock-bank/v1` artifact and its existing source attestation. A rebuild may store an additional immutable candidate, but it does not change the NGWI catalog selection or activation epoch. To intentionally activate a candidate, inspect its complete artifact digest and run `./run.sh script activate --revision <full-sha256-digest>` as an explicit separate operation. If the ledger, artifact integrity, or source attestation cannot be verified, startup and activation stop without weakening the integrity checks.
+Platform restarts reuse the currently active, digest-verified `mock-bank/v1` artifact and its existing source attestation. A rebuild may store an additional immutable candidate, but it does not change the BCR catalog selection or activation epoch. To intentionally activate a candidate, inspect its complete artifact digest and run `./run.sh script activate --revision <full-sha256-digest>` as an explicit separate operation. If the ledger, artifact integrity, or source attestation cannot be verified, startup and activation stop without weakening the integrity checks.
 
 ## Start, sign in, and inspect
 
@@ -106,7 +106,7 @@ profile keeps JSON workflow events in its private `telemetry` directory.
 
 ## Transaction-page repair
 
-Run `./run.sh transactions test` with the cached MiniLM revision at `.local/embedding-models/8b3219a92973c328a8e22fadcfa821b5dc75636a` or set `INCIDENT_EMBEDDING_DIR` to the prepared revision directory. The command owns a disposable stack, starts C19, uses deterministic LLM responses, and saves `transactions-report.json` and `observability-report.json` under its `.local/ngwi-test-*` directory.
+Run `./run.sh transactions test` with the cached MiniLM revision at `.local/embedding-models/8b3219a92973c328a8e22fadcfa821b5dc75636a` or set `INCIDENT_EMBEDDING_DIR` to the prepared revision directory. The command owns a disposable stack, starts C19, uses deterministic LLM responses, and saves `transactions-report.json` and `observability-report.json` under its `.local/bcr-test-*` directory.
 
 For a separately authorized live-model run, select the existing managed state and its current budget. Supply the provider key privately and start the verified C20 checkout with the existing mode and observability flags.
 

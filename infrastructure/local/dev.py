@@ -36,8 +36,8 @@ from artifact import atomic, digest, existing_release_source, provision_release,
 ROOT = Path.cwd()
 LOCAL = ROOT / "infrastructure/local"
 BANK = ROOT / "mock-bank"
-WORKER = ROOT / "infrastructure/ngwi-worker"
-CONTEXT = ROOT / "ngwi-worker/target/docker"
+WORKER = ROOT / "infrastructure/bank-connectivity-worker"
+CONTEXT = ROOT / "bank-connectivity-worker/target/docker"
 BUNDLE = ROOT / "bank-scripts/mock-bank-v1/target/artifact-bundle"
 API = "bank-scripts/bank-script-api"
 SCRIPT_MODULE = "bank-scripts/mock-bank-v1"
@@ -46,14 +46,14 @@ SCRIPT_MODULE = "bank-scripts/mock-bank-v1"
 BUILD_GROUPS = {
     "snapshot-service": ("snapshot-service", "hintsdk", API, "infrastructure/observability/java"),
     "incident-manager": ("incident-manager", "hintsdk", API, "infrastructure/observability/java"),
-    "ngwi-simulator": ("ngwi-simulator", "ngwi-worker", "hintsdk", API, "infrastructure/observability/java"),
-    "worker-context": ("ngwi-worker", "hintsdk", API),
+    "bank-connectivity-runtime": ("bank-connectivity-runtime", "bank-connectivity-worker", "hintsdk", API, "infrastructure/observability/java"),
+    "worker-context": ("bank-connectivity-worker", "hintsdk", API),
     "bank-script": (SCRIPT_MODULE, "hintsdk", API),
 }
 BUILD_PROFILES = {"worker-context": "docker-worker", "bank-script": "artifact-bundle"}
-APPS = ("snapshot-service", "ngwi-simulator", "incident-manager")
+APPS = ("snapshot-service", "bank-connectivity-runtime", "incident-manager")
 SERVICES = ("redis", "postgres", "minio", "kafka")
-HOST_SERVICES = ("bank", "snapshot", "ngwi", "incident", "investigation", "coding", "knowledge", "validation", "publisher", "dashboard")
+HOST_SERVICES = ("bank", "snapshot", "bcr", "incident", "investigation", "coding", "knowledge", "validation", "publisher", "dashboard")
 DATA_MOUNTS = {
     "redis": ("redis-sampling", "/data"),
     "postgres": ("snapshot-postgres", "/var/lib/postgresql/data"),
@@ -65,7 +65,8 @@ PUBLISHED_PORTS = {"redis": {6379: "redis"}, "postgres": {5432: "postgres"},
                    "minio": {9000: "minio", 9001: "console"}, "kafka": {9092: "kafka"}}
 PORTS = {
     "bank": (18081, ("DEV_BANK_PORT",)), "snapshot": (18082, ("DEV_SNAPSHOT_PORT",)),
-    "ngwi": (18080, ("DEV_NGWI_PORT",)), "redis": (16380, ("DEV_REDIS_PORT", "NGWI_REDIS_PORT")),
+    "bcr": (18080, ("DEV_BCR_PORT", "DEV_NGWI_PORT")),
+    "redis": (16380, ("DEV_REDIS_PORT", "BCR_REDIS_PORT", "NGWI_REDIS_PORT")),
     "postgres": (15433, ("SNAPSHOT_DB_PORT",)), "minio": (29000, ("SNAPSHOT_MINIO_PORT",)),
     "console": (29001, ("SNAPSHOT_MINIO_CONSOLE_PORT",)),
     "kafka": (19092, ("SNAPSHOT_KAFKA_PORT",)),
@@ -74,12 +75,15 @@ PORTS = {
 }
 SECRETS = ("SNAPSHOT_DB_USER", "SNAPSHOT_DB_PASSWORD", "SNAPSHOT_MINIO_ROOT_USER",
            "SNAPSHOT_MINIO_ROOT_PASSWORD", "SNAPSHOT_S3_ACCESS_KEY", "SNAPSHOT_S3_SECRET_KEY",
-           "SNAPSHOT_API_TOKEN", "NGWI_EVIDENCE_ALIAS_KEY", "MOCK_BANK_SESSION_SECRET",
+           "SNAPSHOT_API_TOKEN", "BCR_EVIDENCE_ALIAS_KEY", "MOCK_BANK_SESSION_SECRET",
            "DASHBOARD_OPERATOR_PASSWORD", "DASHBOARD_REVIEWER_PASSWORD", "DASHBOARD_REVIEWER_TOKEN",
            "INVESTIGATION_WORKER_TOKEN", "INVESTIGATION_OPERATOR_TOKEN", "VALIDATION_WORKER_TOKEN",
            "REVIEW_PUBLISHER_TOKEN")
 OPERATOR_TOKEN = "INCIDENT_INVESTIGATION_OPERATOR_TOKEN"
-LABEL = "local.ngwi.owner"
+LABEL = "local.bcr.owner"
+LEGACY_LABEL = "local.ngwi.owner"
+LEGACY_RUNTIME = "ngwi"
+LEGACY_ALIAS_KEY = "NGWI_EVIDENCE_ALIAS_KEY"
 # Reviewed synthetic Mock Bank selector literals. V2 retains different IDs for
 # all login controls; only these identifiers may survive DOM sanitization as
 # executable-selector evidence.
@@ -89,7 +93,7 @@ NORMALIZATION_SELECTORS = (
     "transaction-amount,transaction-type,transaction-currency,account-item,account-type,number,"
     "account-number,balance,account-balance,account-currency,transactions-link"
 )
-BUCKET = "ngwi-snapshots"
+BUCKET = "bcr-snapshots"
 KAFKA_TOPICS = ("ngwi.snapshot.observed.v1", "ngwi.snapshot.observed.dlq.v1",
                 "ngwi.snapshot.stored.v1", "ngwi.snapshot.failure-stored.v1",
                 "ngwi.incident.diagnosis-requested.v1", "ngwi.incident.failure.dlq.v1", "ngwi.snapshot.observed.v2",
@@ -223,7 +227,7 @@ def build_keys():
 
 
 def context_digest(directory):
-    jars = [directory / "ngwi-worker.jar", *sorted((directory / "lib").glob("*.jar"))]
+    jars = [directory / "bank-connectivity-worker.jar", *sorted((directory / "lib").glob("*.jar"))]
     paths = [directory / "Dockerfile", *jars]
     if (directory.is_symlink() or (directory / "lib").is_symlink() or len(jars) < 2
             or any(path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o004 == 0 for path in paths)
@@ -368,6 +372,31 @@ class Stack:
     def docker(self, *args, **kwargs):
         return self.cmd(["docker", *args], **kwargs)
 
+    @property
+    def legacy_profile(self):
+        return LEGACY_RUNTIME in getattr(self, "settings", {}).get("ports", {})
+
+    @property
+    def owner_label(self):
+        return LEGACY_LABEL if self.legacy_profile else LABEL
+
+    @property
+    def incident_user(self):
+        return "ngwi_incident" if self.legacy_profile else "bcr_incident"
+
+    @property
+    def bucket(self):
+        return "ngwi-snapshots" if self.legacy_profile else BUCKET
+
+    def service_slot(self, name):
+        return LEGACY_RUNTIME if name == "bcr" and self.legacy_profile else name
+
+    def profile_secret(self, key):
+        return LEGACY_ALIAS_KEY if key == "BCR_EVIDENCE_ALIAS_KEY" and self.legacy_profile else key
+
+    def profile_port(self, name):
+        return self.service_slot(name)
+
     def resources(self):
         selector = f"label=com.docker.compose.project={self.project}"
         for kind, listing, expected in (
@@ -379,7 +408,7 @@ class Stack:
             for item in set(found + expected):
                 location = ".Config.Labels" if kind == "container" else ".Labels"
                 owner = self.docker(kind, "inspect", "--format",
-                                    "{{index " + location + ' "' + LABEL + '"}}', item,
+                                    "{{index " + location + ' "' + self.owner_label + '"}}', item,
                                     capture=True, private=True, check=item in found)
                 if owner is not None:
                     yield owner
@@ -388,26 +417,26 @@ class Stack:
         for owner in self.resources():
             if owner != self.settings["owner"]:
                 raise RuntimeError("Compose project contains resources with uncertain ownership")
-        owner = self.docker("network", "inspect", "--format", '{{index .Labels "' + LABEL + '"}}',
+        owner = self.docker("network", "inspect", "--format", '{{index .Labels "' + self.owner_label + '"}}',
                             self.network, capture=True, check=False, private=True)
         if owner is not None and owner != self.settings["owner"]:
             raise RuntimeError("Worker network is already owned by another environment")
         return owner
 
-    def remove_idle_worker_network(self, name, owner):
+    def remove_idle_worker_network(self, name, owner, label=None):
         result = self.docker("network", "inspect", name, capture=True, check=False, private=True)
         if result is None:
             return False
         network, = json.loads(result)
         identifier = network.get("Id", "")
         if (network.get("Name") != name or network.get("Driver") != "bridge"
-                or (network.get("Labels") or {}).get(LABEL) != owner
+                or (network.get("Labels") or {}).get(label or self.owner_label) != owner
                 or network.get("Containers") or not re.fullmatch(r"[a-f0-9]{64}", identifier)):
             return False
         self.docker("network", "rm", identifier, private=True)
         return True
 
-    def remove_idle_test_project_network(self, name, owner):
+    def remove_idle_test_project_network(self, name, owner, label=None):
         result = self.docker("network", "inspect", name, capture=True, check=False, private=True)
         if result is None:
             return False
@@ -417,7 +446,7 @@ class Stack:
         if (network.get("Name") != name or network.get("Driver") != "bridge"
                 or labels.get("com.docker.compose.project") != name.removesuffix("_default")
                 or labels.get("com.docker.compose.network") != "default"
-                or labels.get(LABEL) != owner or network.get("Containers")
+                or labels.get(label or self.owner_label) != owner or network.get("Containers")
                 or not re.fullmatch(r"[a-f0-9]{64}", identifier)):
             return False
         self.docker("network", "rm", identifier, private=True)
@@ -425,10 +454,11 @@ class Stack:
 
     def reclaim_test_networks(self):
         reclaimed = 0
-        for state in sorted(self.state.parent.glob("ngwi-test-*")):
+        states = (*self.state.parent.glob("bcr-test-*"), *self.state.parent.glob("ngwi-test-*"))
+        for state in sorted(states):
             config = state / "environment.json"
             if (state == self.state or state.is_symlink()
-                    or not re.fullmatch(r"ngwi-test-[a-z0-9][a-z0-9-]{0,28}", state.name)
+                    or not re.fullmatch(r"(?:bcr|ngwi)-test-[a-z0-9][a-z0-9-]{0,28}", state.name)
                     or config.is_symlink() or not config.is_file()):
                 continue
             try:
@@ -443,13 +473,14 @@ class Stack:
             # each owner endpoint read-only and preserve any state with a
             # responding managed process.
             candidate = Stack(state, state.name, isolated=True)
+            candidate.settings = settings
             if any(candidate.owner(service) is not None for service in HOST_SERVICES):
                 continue
             running = self.docker("ps", "-q", "--filter", f"label=com.docker.compose.project={state.name}", capture=True)
             if not running:
-                if self.remove_idle_worker_network(state.name + "-worker", owner):
+                if self.remove_idle_worker_network(state.name + "-worker", owner, candidate.owner_label):
                     reclaimed += 1
-                if self.remove_idle_test_project_network(state.name + "_default", owner):
+                if self.remove_idle_test_project_network(state.name + "_default", owner, candidate.owner_label):
                     reclaimed += 1
         return reclaimed
 
@@ -474,16 +505,18 @@ class Stack:
                 save(self.config, self.settings)
             changed = False
             for key in SECRETS:
+                key = self.profile_secret(key)
                 if key not in self.settings:
                     self.settings[key] = secrets.token_urlsafe(24)
                     changed = True
             if changed:
                 save(self.config, self.settings)
-            if not all(re.fullmatch(r"[A-Za-z0-9_-]{6,128}", self.settings.get(key, "")) for key in SECRETS):
+            if not all(re.fullmatch(r"[A-Za-z0-9_-]{6,128}", self.settings.get(self.profile_secret(key), ""))
+                       for key in SECRETS):
                 raise RuntimeError("Persisted credentials are incomplete or invalid")
             if not re.fullmatch(r"[A-Za-z0-9_-]{64,128}", self.settings.get(OPERATOR_TOKEN, "")):
                 raise RuntimeError("Persisted reporting operator credential is invalid")
-            missing = [name for name in PORTS if name not in self.settings["ports"]]
+            missing = [name for name in PORTS if self.profile_port(name) not in self.settings["ports"]]
             if create and missing:
                 self.ownership()
                 for name in missing:
@@ -498,7 +531,7 @@ class Stack:
             if create and not self.isolated:
                 for name, (_, overrides) in PORTS.items():
                     for override in overrides:
-                        if override in os.environ and int(os.environ[override]) != self.settings["ports"][name]:
+                        if override in os.environ and int(os.environ[override]) != self.settings["ports"][self.profile_port(name)]:
                             raise RuntimeError(f"{override} differs from the persisted port")
         elif create:
             if list(self.resources()):
@@ -535,22 +568,23 @@ class Stack:
                 self.settings[key] = secrets.token_hex(32)
             self.settings[OPERATOR_TOKEN] = secrets.token_hex(32)
             for key in ("SNAPSHOT_DB_USER", "SNAPSHOT_MINIO_ROOT_USER", "SNAPSHOT_S3_ACCESS_KEY"):
-                self.settings[key] = "ngwi" + secrets.token_hex(8)
+                self.settings[key] = "bcr" + secrets.token_hex(8)
             save(self.config, self.settings)
         else:
             return False
-        self.ports = {**{name: default for name, (default, _) in PORTS.items()}, **self.settings["ports"]}
-        self.env = {key: self.settings[key] for key in SECRETS}
+        self.ports = {name: self.settings["ports"].get(self.profile_port(name), default)
+                      for name, (default, _) in PORTS.items()}
+        self.env = {key: self.settings[self.profile_secret(key)] for key in SECRETS}
         self.env[OPERATOR_TOKEN] = self.settings[OPERATOR_TOKEN]
         cluster_id = base64.urlsafe_b64encode(bytes.fromhex(self.settings["owner"])).decode().rstrip("=")
         self.env.update(SNAPSHOT_KAFKA_CLUSTER_ID=cluster_id, SNAPSHOT_KAFKA_PORT=str(self.ports["kafka"]),
-                        NGWI_REDIS_PORT=str(self.ports["redis"]), SNAPSHOT_DB_PORT=str(self.ports["postgres"]),
+                        BCR_REDIS_PORT=str(self.ports["redis"]), SNAPSHOT_DB_PORT=str(self.ports["postgres"]),
                         SNAPSHOT_MINIO_PORT=str(self.ports["minio"]),
                         SNAPSHOT_MINIO_CONSOLE_PORT=str(self.ports["console"]),
                         SNAPSHOT_DB_URL=f'jdbc:postgresql://127.0.0.1:{self.ports["postgres"]}/snapshots',
-                        SNAPSHOT_S3_ENDPOINT=self.url("minio"), SNAPSHOT_S3_BUCKET=BUCKET)
+                        SNAPSHOT_S3_ENDPOINT=self.url("minio"), SNAPSHOT_S3_BUCKET=self.bucket)
         self.ownership()
-        labels = {"labels": {LABEL: self.settings["owner"]}}
+        labels = {"labels": {self.owner_label: self.settings["owner"]}}
         compose_network = {**labels}
         if self.settings.get("compose_subnet"):
             compose_network["ipam"] = {"config": [{"subnet": self.settings["compose_subnet"]}]}
@@ -598,7 +632,7 @@ class Stack:
                 stage = Path(tmp) / "tls"
                 stage.mkdir()
                 self.cmd(["openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-sha256",
-                          "-days", "3650", "-subj", "/CN=NGWI local development CA",
+                          "-days", "3650", "-subj", "/CN=BCR local development CA",
                           "-addext", "basicConstraints=critical,CA:TRUE",
                           "-addext", "keyUsage=critical,keyCertSign,cRLSign",
                           "-keyout", stage / "ca.key", "-out", stage / "ca.crt"])
@@ -649,7 +683,7 @@ class Stack:
         # Compose can reconcile service definitions. Keep data volume changes
         # outside that operation, including changes to the mount destination.
         desired = json.loads(self.compose("config", "--format", "json", capture=True))
-        volumes = {name: {"name": f"{self.project}_{name}", "labels": {LABEL: self.settings["owner"]}}
+        volumes = {name: {"name": f"{self.project}_{name}", "labels": {self.owner_label: self.settings["owner"]}}
                    for name in VOLUMES}
         if desired.get("volumes") != volumes:
             raise RuntimeError("Compose data volume definitions differ from the managed volumes")
@@ -688,7 +722,7 @@ class Stack:
         wait_for("MinIO", lambda: http(self.url("minio") + "/minio/health/ready") == b"", 45)
         self.compose_credentials()
         if self.ownership() is None:
-            arguments = ["network", "create", "--label", f'{LABEL}={self.settings["owner"]}']
+            arguments = ["network", "create", "--label", f'{self.owner_label}={self.settings["owner"]}']
             if self.settings.get("worker_subnet"):
                 arguments.extend(("--subnet", self.settings["worker_subnet"]))
             arguments.append(self.network)
@@ -819,7 +853,7 @@ class Stack:
         if mode == "live" and os.environ.get("AI_INVESTIGATION_MODEL", "gpt-6.2-sol") not in ("gpt-6.2-sol", "gpt-5.4-mini"):
             raise RuntimeError("Configured live investigation model is not approved")
         return {
-            "INCIDENT_DB_USER": "ngwi_incident", "INCIDENT_DB_PASSWORD": password,
+            "INCIDENT_DB_USER": self.incident_user, "INCIDENT_DB_PASSWORD": password,
             "INCIDENT_DB_URL": f'jdbc:postgresql://127.0.0.1:{self.ports["postgres"]}/incidents',
             "INCIDENT_KAFKA_BOOTSTRAP": f'127.0.0.1:{self.ports["kafka"]}', "INCIDENT_KAFKA_ENABLED": "true",
             "FAILURE_SOURCE_MANIFESTS": str(configured_manifest),
@@ -907,14 +941,14 @@ class Stack:
     def prepare_incident_database(self):
         password = self.incident_environment()["INCIDENT_DB_PASSWORD"]
         # Send the derived local credential over stdin and preserve any existing database.
-        sql = f"""SELECT format('CREATE ROLE ngwi_incident LOGIN PASSWORD %L', '{password}')
-WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname='ngwi_incident')
+        sql = f"""SELECT format('CREATE ROLE {self.incident_user} LOGIN PASSWORD %L', '{password}')
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{self.incident_user}')
 \\gexec
-SELECT 'CREATE DATABASE incidents OWNER ngwi_incident'
+SELECT 'CREATE DATABASE incidents OWNER {self.incident_user}'
 WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname='incidents')
 \\gexec
 SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r.oid
-    WHERE d.datname='incidents' AND r.rolname='ngwi_incident' AND r.rolcanlogin
+    WHERE d.datname='incidents' AND r.rolname='{self.incident_user}' AND r.rolcanlogin
       AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls))
     THEN 'ready' ELSE 'invalid' END;
 """
@@ -929,10 +963,10 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
 
     def prepare_minio(self):
         policy = {"Version": "2012-10-17", "Statement": [
-            {"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket"], "Resource": [f"arn:aws:s3:::{BUCKET}"]},
-            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": [f"arn:aws:s3:::{BUCKET}/*"]},
+            {"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket"], "Resource": [f"arn:aws:s3:::{self.bucket}"]},
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": [f"arn:aws:s3:::{self.bucket}/*"]},
         ]}
-        tag = "ngwi-local-minio-client:" + digest(LOCAL / "minio-client.Dockerfile")[:20]
+        tag = "bcr-local-minio-client:" + digest(LOCAL / "minio-client.Dockerfile")[:20]
         if self.image(tag) is None:
             self.docker("build", "--platform", "linux/arm64", "-t", tag, "-f",
                         LOCAL / "minio-client.Dockerfile", LOCAL, timeout=300)
@@ -953,10 +987,10 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
 
         def inspect_resources():
             output = client([
-                f"mc --json anonymous get admin/{BUCKET} || :",
-                f"mc --json admin policy info admin {BUCKET} || :",
+                f"mc --json anonymous get admin/{self.bucket} || :",
+                f"mc --json admin policy info admin {self.bucket} || :",
                 f"mc --json admin user info admin {user} || :",
-                f"if mc ls service/{BUCKET} >/dev/null 2>&1; then",
+                f"if mc ls service/{self.bucket} >/dev/null 2>&1; then",
                 r"""  printf '%s\n' '{"service_access":true}'""",
                 "else",
                 r"""  printf '%s\n' '{"service_access":false}'""",
@@ -977,22 +1011,22 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             if stored_policy is not None and canonical_policy(stored_policy["policyInfo"]["Policy"]) != canonical_policy(policy):
                 raise RuntimeError("Existing MinIO service policy differs from the restricted policy")
             if account is not None and (account.get("accessKey") != user or account.get("userStatus") != "enabled"
-                    or account.get("policyName", "") not in ("", BUCKET) or account.get("memberOf")):
+                    or account.get("policyName", "") not in ("", self.bucket) or account.get("memberOf")):
                 raise RuntimeError("Existing MinIO service account has unexpected settings")
-            if bucket is not None and stored_policy is not None and account and account.get("policyName") == BUCKET:
+            if bucket is not None and stored_policy is not None and account and account.get("policyName") == self.bucket:
                 if not access:
                     raise RuntimeError("Persisted MinIO service credentials cannot access the bucket")
                 return []
             commands = []
             if bucket is None:
-                commands.append(f"mc mb admin/{BUCKET}")
+                commands.append(f"mc mb admin/{self.bucket}")
             if stored_policy is None:
                 commands.extend([f"printf '%s' '{json.dumps(policy)}' > /tmp/policy.json",
-                                 f"mc admin policy create admin {BUCKET} /tmp/policy.json"])
+                                 f"mc admin policy create admin {self.bucket} /tmp/policy.json"])
             if account is None:
                 commands.append(f"mc admin user add admin {user} {secret}")
             if account is None or not account.get("policyName"):
-                commands.append(f"mc admin policy attach admin {BUCKET} --user {user}")
+                commands.append(f"mc admin policy attach admin {self.bucket} --user {user}")
             return commands
 
         try:
@@ -1093,7 +1127,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         # BuildKit can export different image IDs for the same context. Keep
         # the tags aligned with the project-scoped cache that pins those IDs.
         context_key = groups["worker-context"]["output"][:24]
-        base = f"ngwi-local-worker-base:{self.project}-{context_key}"
+        base = f"bcr-local-worker-base:{self.project}-{context_key}"
         base_id = self.image(base)
         if rebuild or not base_id or base_id != cache.get("base_image"):
             print("Building ARM64 worker image", flush=True)
@@ -1102,7 +1136,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         if base_id is None:
             raise RuntimeError("Worker base image is missing or has an unexpected platform")
         tls_key = fingerprint([LOCAL / "worker-tls.Dockerfile", self.ca], base_id)
-        tls = f"ngwi-local-worker-tls:{self.project}-{tls_key[:24]}"
+        tls = f"bcr-local-worker-tls:{self.project}-{tls_key[:24]}"
         image = self.image(tls)
         if rebuild or not image or image != cache.get("tls_image"):
             print("Building TLS worker image", flush=True)
@@ -1133,7 +1167,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             previous = Path.cwd()
             try:
                 os.chdir(self.state)
-                endpoint.connect(name + ".sock")
+                endpoint.connect(self.service_slot(name) + ".sock")
             finally:
                 os.chdir(previous)
             endpoint.sendall((request + "\n").encode())
@@ -1146,7 +1180,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             return None
 
     def service_locked(self, name):
-        with (self.state / (name + ".lock")).open("a") as lock:
+        with (self.state / (self.service_slot(name) + ".lock")).open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return False
@@ -1166,7 +1200,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             if name in self.ports:
                 self.check_port(name)
             return
-        spec = self.state / (name + ".launch")
+        spec = self.state / (self.service_slot(name) + ".launch")
         if not spec.exists():
             raise RuntimeError(f"Cannot verify ownership of {name}")
         identity = read(spec)["identity"]
@@ -1212,7 +1246,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         return {
             "DASHBOARD_PORT": str(self.ports["dashboard"]),
             "DASHBOARD_INCIDENT_URL": self.url("incident"),
-            "DASHBOARD_NGWI_URL": self.url("ngwi"),
+            "DASHBOARD_BCR_URL": self.url("bcr"),
             "DASHBOARD_SNAPSHOT_URL": self.url("snapshot"),
             "DASHBOARD_BANK_URL": self.url("bank"),
             "DASHBOARD_BANK_CA": str(self.ca),
@@ -1236,7 +1270,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         if self.observability_ports and name in ("bank", "dashboard"):
             environment["PYTHONPATH"] = os.pathsep.join((str(ROOT / "ai-platform/src"), str(observability.FILES)))
             inputs = [*inputs, observability.FILES / "bank_asgi.py", ROOT / "ai-platform/src/repair_worker/telemetry.py"]
-        spec_path = self.state / (name + ".launch")
+        spec_path = self.state / (self.service_slot(name) + ".launch")
         spec = {"command": [str(arg) for arg in command], "cwd": str(cwd), "environment": environment}
         spec["fingerprint"] = fingerprint(inputs, json.dumps(spec, sort_keys=True))
         if self.service_locked(name):
@@ -1253,13 +1287,13 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
             self.check_port(name)
         spec["identity"] = secrets.token_hex(24)
         save(spec_path, spec)
-        log = self.state / (name + ".log")
+        log = self.state / (self.service_slot(name) + ".log")
         host_env = {key: value for key, value in os.environ.items()
                     if key in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL")}
         host_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        with log.open("ab") as output, (self.state / (name + ".lock")).open("a") as lock:
+        with log.open("ab") as output, (self.state / (self.service_slot(name) + ".lock")).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            process = subprocess.Popen([sys.executable, "-B", LOCAL / "owner.py", name, str(lock.fileno())],
+            process = subprocess.Popen([sys.executable, "-B", LOCAL / "owner.py", self.service_slot(name), str(lock.fileno())],
                                        cwd=self.state, start_new_session=True, stdin=subprocess.DEVNULL,
                                        stdout=output, stderr=output, pass_fds=(lock.fileno(),), env=host_env)
         try:
@@ -1273,53 +1307,53 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
 
     def simulator_config(self):
         values = {
-            "server.port": self.ports["ngwi"],
-            "ngwi.catalog-path": self.catalog,
-            "ngwi.artifact-root": self.artifacts,
-            "ngwi.runtime.docker-executable": shutil.which("docker"),
-            "ngwi.runtime.docker-socket": self.socket,
-            "ngwi.runtime.seccomp-profile": WORKER / "seccomp.json",
-            "ngwi.runtime.network": self.network,
-            "ngwi.runtime.image-id": self.image_id,
-            "ngwi.runtime.journal-directory": self.state / "journal",
-            "ngwi.banks.mock-bank.base-uri": f'https://host.docker.internal:{self.ports["bank"]}',
-            "ngwi.banks.mock-bank.username": "${NGWI_BANK_USERNAME}",
-            "ngwi.banks.mock-bank.password": "${NGWI_BANK_PASSWORD}",
-            "ngwi.banks.mock-bank.launch-timeout": "15s",
-            "ngwi.banks.mock-bank.navigation-timeout": "15s",
-            "ngwi.banks.mock-bank.selector-timeout": "5s",
-            "ngwi.runtime.evidence.enabled": "true",
-            "ngwi.runtime.evidence.alias-key": "${NGWI_EVIDENCE_ALIAS_KEY}",
-            "ngwi.runtime.evidence.trusted-selectors": self.trusted_selectors,
-            "ngwi.runtime.evidence.sampler": "redis",
-            "ngwi.runtime.evidence.redis.host": "127.0.0.1",
-            "ngwi.runtime.evidence.redis.port": self.ports["redis"],
-            "ngwi.runtime.evidence.redis.command-timeout": "150ms",
-            "ngwi.runtime.evidence.redis.namespace": self.project,
-            "ngwi.runtime.evidence.delivery": "kafka",
-            "ngwi.runtime.evidence.storage.directory": self.state / "spool",
-            "ngwi.runtime.evidence.storage.endpoint": self.url("snapshot") + "/internal/v1/snapshots",
-            "ngwi.runtime.evidence.storage.token": "${SNAPSHOT_API_TOKEN}",
+            "server.port": self.ports["bcr"],
+            "bcr.catalog-path": self.catalog,
+            "bcr.artifact-root": self.artifacts,
+            "bcr.runtime.docker-executable": shutil.which("docker"),
+            "bcr.runtime.docker-socket": self.socket,
+            "bcr.runtime.seccomp-profile": WORKER / "seccomp.json",
+            "bcr.runtime.network": self.network,
+            "bcr.runtime.image-id": self.image_id,
+            "bcr.runtime.journal-directory": self.state / "journal",
+            "bcr.banks.mock-bank.base-uri": f'https://host.docker.internal:{self.ports["bank"]}',
+            "bcr.banks.mock-bank.username": "${BCR_BANK_USERNAME}",
+            "bcr.banks.mock-bank.password": "${BCR_BANK_PASSWORD}",
+            "bcr.banks.mock-bank.launch-timeout": "15s",
+            "bcr.banks.mock-bank.navigation-timeout": "15s",
+            "bcr.banks.mock-bank.selector-timeout": "5s",
+            "bcr.runtime.evidence.enabled": "true",
+            "bcr.runtime.evidence.alias-key": "${BCR_EVIDENCE_ALIAS_KEY}",
+            "bcr.runtime.evidence.trusted-selectors": self.trusted_selectors,
+            "bcr.runtime.evidence.sampler": "redis",
+            "bcr.runtime.evidence.redis.host": "127.0.0.1",
+            "bcr.runtime.evidence.redis.port": self.ports["redis"],
+            "bcr.runtime.evidence.redis.command-timeout": "150ms",
+            "bcr.runtime.evidence.redis.namespace": self.project,
+            "bcr.runtime.evidence.delivery": "kafka",
+            "bcr.runtime.evidence.storage.directory": self.state / "spool",
+            "bcr.runtime.evidence.storage.endpoint": self.url("snapshot") + "/internal/v1/snapshots",
+            "bcr.runtime.evidence.storage.token": "${SNAPSHOT_API_TOKEN}",
         }
         if not self.classified_smoke:
             values.update({
-                "ngwi.runtime.evidence.kafka.bootstrap-servers": f'127.0.0.1:{self.ports["kafka"]}',
-                "ngwi.runtime.evidence.kafka.receipt-group": self.project,
+                "bcr.runtime.evidence.kafka.bootstrap-servers": f'127.0.0.1:{self.ports["kafka"]}',
+                "bcr.runtime.evidence.kafka.receipt-group": self.project,
             })
         if self.classified_smoke:
             values.update({
-                "ngwi.runtime.evidence.delivery": "kafka",
-                "ngwi.runtime.evidence.failure-classification": "true",
-                "ngwi.runtime.evidence.kafka.bootstrap-servers": f'127.0.0.1:{self.ports["kafka"]}',
-                "ngwi.runtime.evidence.kafka.receipt-group": self.project,
+                "bcr.runtime.evidence.delivery": "kafka",
+                "bcr.runtime.evidence.failure-classification": "true",
+                "bcr.runtime.evidence.kafka.bootstrap-servers": f'127.0.0.1:{self.ports["kafka"]}',
+                "bcr.runtime.evidence.kafka.receipt-group": self.project,
             })
         if not self.isolated:
-            values["ngwi.runtime.evidence.failure-classification"] = "true"
+            values["bcr.runtime.evidence.failure-classification"] = "true"
         # The sampler uses bounded Redis commands. Prime Lettuce's lazy connection
         # during service startup for both managed and disposable stacks so the
         # first eligible successful run does not lose its evidence reservation.
-        values["ngwi.runtime.evidence.redis.warmup"] = "true"
-        path = self.state / "ngwi.properties"
+        values["bcr.runtime.evidence.redis.warmup"] = "true"
+        path = self.state / "bcr.properties"
         data = "".join(f"{key}={value}\n" for key, value in values.items()).encode()
         if not path.exists() or path.read_bytes() != data:
             atomic(path, data)
@@ -1398,14 +1432,14 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                                 f'--server.port={self.ports["snapshot"]}'],
                    snapshot_env, [self.app_jars["snapshot-service"], *policy_inputs, *release_inputs])
         config = self.simulator_config()
-        self.start("ngwi", ["java", "-jar", self.app_jars["ngwi-simulator"],
+        self.start("bcr", ["java", "-jar", self.app_jars["bank-connectivity-runtime"],
                             f"--spring.config.additional-location={config.as_uri()}"],
-                   {"NGWI_BANK_USERNAME": "demo_user", "NGWI_BANK_PASSWORD": "demo_password",
-                    "NGWI_EVIDENCE_ALIAS_KEY": self.env["NGWI_EVIDENCE_ALIAS_KEY"],
+                   {"BCR_BANK_USERNAME": "demo_user", "BCR_BANK_PASSWORD": "demo_password",
+                    "BCR_EVIDENCE_ALIAS_KEY": self.env["BCR_EVIDENCE_ALIAS_KEY"],
                     "SNAPSHOT_API_TOKEN": self.env["SNAPSHOT_API_TOKEN"],
-                    "NGWI_EVIDENCE_RUN_TIMELINE": "true",
+                    "BCR_EVIDENCE_RUN_TIMELINE": "true",
                     **self.classification_environment()},
-                   [self.app_jars["ngwi-simulator"], config, WORKER / "seccomp.json", *release_inputs])
+                   [self.app_jars["bank-connectivity-runtime"], config, WORKER / "seccomp.json", *release_inputs])
         incident_environment = self.incident_environment()
         proof_inputs = []
         for profile, setting, proof_name in (
@@ -1594,11 +1628,11 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         from pathlib import Path as _Path
         sys.path.insert(0, str(ROOT / "infrastructure/validation"))
         try:
-            from worker import POMS, TREE
+            from worker import reactor_poms, TREE
         finally:
             sys.path.pop(0)
         groups = read(self.cache_path)["groups"]
-        base = f"ngwi-local-worker-base:{self.project}-{groups['worker-context']['output'][:24]}"
+        base = f"bcr-local-worker-base:{self.project}-{groups['worker-context']['output'][:24]}"
         bank_tag, java_tag = f"c12-bank:{self.project}", f"c12-java:{self.project}"
         archive = subprocess.run(["git", "-C", str(ROOT), "archive", self.source_commit, "--",
                                   "mock-bank/app", "mock-bank/pyproject.toml", "mock-bank/uv.lock"],
@@ -1612,7 +1646,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                 target.write_bytes((ROOT / relative).read_bytes())
             self.docker("build", "-f", ROOT / "infrastructure/validation/MockBank.Dockerfile", "-t", bank_tag,
                         context, timeout=300)
-        archive = subprocess.run(["git", "-C", str(ROOT), "archive", self.source_commit, "--", *POMS, *TREE,
+        archive = subprocess.run(["git", "-C", str(ROOT), "archive", self.source_commit, "--", *reactor_poms(ROOT, self.source_commit), *TREE,
                                   "infrastructure/validation/Java.Dockerfile"],
                                  capture_output=True, timeout=30, check=True).stdout
         self.docker("build", "-f", "infrastructure/validation/Java.Dockerfile", "--build-arg", f"WORKER_IMAGE={base}",
@@ -1656,7 +1690,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         for name in HOST_SERVICES:
             owned = self.service_locked(name)
             try:
-                ready = owned and self.owner(name) == read(self.state / (name + ".launch"))["identity"] and self.ready(name)
+                ready = owned and self.owner(name) == read(self.state / (self.service_slot(name) + ".launch"))["identity"] and self.ready(name)
             except (OSError, HTTPError):
                 ready = False
             location = self.url(name) if name in self.ports else "managed process"
@@ -1677,7 +1711,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                 print(output)
             return
         for name in ((service,) if service else ("setup", *HOST_SERVICES)):
-            path = self.state / (name + ".log")
+            path = self.state / (self.service_slot(name) + ".log")
             if path.exists():
                 with path.open("rb") as stream:
                     stream.seek(max(0, path.stat().st_size - 65536))
@@ -1685,9 +1719,10 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                     output = stream.read().decode(errors="replace")
                     if self.config.exists():
                         settings = read(self.config)
-                        for key in (*SECRETS, OPERATOR_TOKEN):
-                            output = output.replace(settings[key], "[redacted]")
-                        launch = self.state / (name + ".launch")
+                        for key in (*SECRETS, LEGACY_ALIAS_KEY, OPERATOR_TOKEN):
+                            if settings.get(key):
+                                output = output.replace(settings[key], "[redacted]")
+                        launch = self.state / (self.service_slot(name) + ".launch")
                         if launch.is_file():
                             for secret in read(launch).get("environment", {}).values():
                                 if isinstance(secret, str) and len(secret) >= 12:
@@ -1709,7 +1744,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
         self.cmd(activation + ["confirm", bank, version, change, revision, artifact], env=env, timeout=30)
 
     def smoke_kafka(self, run=None):
-        scripts = json.loads(http(self.url("ngwi") + "/api/v1/scripts"))
+        scripts = json.loads(http(self.url("bcr") + "/api/v1/scripts"))
         installed = next(script for script in scripts if script["bankId"] == "mock-bank" and script["isDefault"])
         self.activate_synthetic_script(installed)
         bank, version = installed["bankId"], installed["scriptVersion"]
@@ -1768,7 +1803,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                 AND i.fingerprint_version={policy} AND i.failure_count=1
                 AND j.notified_at IS NOT NULL AND j.state='COMPLETED'
                 AND j.result->>'finding'='{expected_finding}' AND j.result->>'ruleVersion'='3'"""
-            return self.compose("exec", "-T", "postgres", "psql", "-XAt", "-U", "ngwi_incident", "-d", "incidents",
+            return self.compose("exec", "-T", "postgres", "psql", "-XAt", "-U", self.incident_user, "-d", "incidents",
                                 "-c", sql, capture=True) == str(expected_incidents)
 
         wait_for("read-only incident diagnosis", incident_published, 45)
@@ -1798,7 +1833,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                     AND j.preparation_status='INELIGIBLE')
                 FROM incident_evidence e JOIN incident i USING (incident_id) JOIN diagnosis_job j USING (incident_id)
                 WHERE e.run_id IN ('{runs[0]}','{runs[1]}','{runs[2]}') AND i.fingerprint_version=3"""
-            return self.compose("exec", "-T", "postgres", "psql", "-XAt", "-U", "ngwi_incident", "-d", "incidents",
+            return self.compose("exec", "-T", "postgres", "psql", "-XAt", "-U", self.incident_user, "-d", "incidents",
                                 "-c", sql, capture=True) == "3|2|3|1|1"
 
         wait_for("classified worker grouping and unrelated failure isolation", delivered, 50)
@@ -1902,10 +1937,10 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
 
         def run():
             try:
-                return json.loads(http(self.url("ngwi") + "/api/v1/runs", {"bankId": "mock-bank"}, timeout=65),
+                return json.loads(http(self.url("bcr") + "/api/v1/runs", {"bankId": "mock-bank"}, timeout=65),
                                   parse_float=Decimal)
             except HTTPError as error:
-                raise RuntimeError(f"NGWI smoke request returned HTTP {error.code}. See {self.state / 'ngwi.log'}") from error
+                raise RuntimeError(f"BCR smoke request returned HTTP {error.code}. See {self.state / 'bcr.log'}") from error
 
         def evidence(run_id, selector):
             for number in range(16):
@@ -1987,7 +2022,7 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
 def main():
     parser = argparse.ArgumentParser(prog="./dev.sh")
     parser.add_argument("command", choices=("up", "down", "restart", "status", "logs", "test", "activate"))
-    parser.add_argument("service", choices=("setup", *SERVICES, *HOST_SERVICES, *observability.SERVICES), nargs="?")
+    parser.add_argument("service", choices=("setup", *SERVICES, *HOST_SERVICES, *observability.SERVICES, LEGACY_RUNTIME), nargs="?")
     parser.add_argument("--rebuild", action="store_true")
     parser.add_argument("--live-ai", action="store_true", help="Explicitly enable bounded OpenAI worker execution")
     parser.add_argument("--observability", action="store_true", help="Start the local observability stack")
@@ -2003,10 +2038,13 @@ def main():
     local_state = (ROOT / ".local").resolve()
     if (base == ROOT or ROOT in base.parents) and local_state not in base.parents:
         parser.error("DEV_STATE_DIR inside the checkout must be under the ignored .local directory")
-    project = os.environ.get("DEV_PROJECT", "ngwi-dev")
+    project = os.environ.get("DEV_PROJECT")
+    if project is None:
+        config = base / "environment.json"
+        project = "ngwi-dev" if config.is_file() and read(config).get("project") == "ngwi-dev" else "bcr-dev"
     testing = args.command == "test"
     if testing:
-        project = "ngwi-test-" + secrets.token_hex(5)
+        project = "bcr-test-" + secrets.token_hex(5)
         base = base.parent / project
     stack = Stack(base, project, testing, "live" if args.live_ai else None)
     stack.enable_observability = args.observability
@@ -2032,7 +2070,7 @@ def main():
                 finally:
                     stack.down()
             elif args.command == "logs":
-                stack.logs(args.service)
+                stack.logs("bcr" if args.service == LEGACY_RUNTIME else args.service)
             elif args.command == "restart":
                 stack.down()
                 stack.up()

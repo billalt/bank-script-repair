@@ -40,7 +40,7 @@ On 2026-12-22, a `docker stats --no-stream` sample of the running `ngwi-live-c17
 - Infrastructure metrics cover scrape availability, worker owner sockets, TCP reachability, HTTP outcomes and latency, connection pool utilization, and the local failure consumer's maximum lag. Socket ownership and TCP reachability are labeled as such.
 - Missing samples remain absent. UUIDs, operational IDs, and trace IDs are excluded from metric labels.
 
-Run `./run.sh observability test` for the allowlisted export and outage recovery check. Run `./run.sh demo --observability` to exercise the full deterministic workflow and verify the six dashboards, Kafka links, Java and Python HTTP correlation, metric labels, budget, sanitized logs, and collector recovery. The isolated report contains representative trace IDs and is saved under `.local/ngwi-test-*/observability-report.json`.
+Run `./run.sh observability test` for the allowlisted export and outage recovery check. Run `./run.sh demo --observability` to exercise the full deterministic workflow and verify the six dashboards, Kafka links, Java and Python HTTP correlation, metric labels, budget, sanitized logs, and collector recovery. The isolated report contains representative trace IDs and is saved under `.local/bcr-test-*/observability-report.json`.
 
 ## Optional Datadog export
 

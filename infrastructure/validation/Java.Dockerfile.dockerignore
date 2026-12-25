@@ -4,8 +4,8 @@
 !bank-scripts/mock-bank-v1/pom.xml
 !hintsdk/pom.xml
 !incident-manager/pom.xml
-!ngwi-simulator/pom.xml
-!ngwi-worker/pom.xml
+!bank-connectivity-runtime/pom.xml
+!bank-connectivity-worker/pom.xml
 !snapshot-service/pom.xml
 !bank-scripts/bank-script-api/src/main/**
 !bank-scripts/mock-bank-v1/src/**

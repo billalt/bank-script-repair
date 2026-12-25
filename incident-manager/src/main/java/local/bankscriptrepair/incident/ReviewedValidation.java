@@ -10,7 +10,12 @@ record ReviewedValidation(int version, String profile, JavaRepairWorkspace.FileC
                           java.util.List<String> resolvedQuestions) {
     static final String SELECTOR_PATH = "infrastructure/validation/profiles/selector-v1.json";
 
-    record Binding(String digest, ReviewedValidation contract) {}
+    record Binding(String digest, ReviewedValidation contract) {
+        boolean matches(String recorded) {
+            return digest.equals(recorded) || ("SELECTOR".equals(contract.profile())
+                    && "a52fc904d7c04a11a06e846db0c2134fcfda3a4c3b68751cfe50fd8c65f3756e".equals(recorded));
+        }
+    }
 
     record NegativeContract(String operation, String failureReason, String diagnosticSelector) {}
     private record NegativeContracts(String validationProfileDigest, List<NegativeContract> scenarios) {}

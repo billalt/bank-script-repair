@@ -39,7 +39,7 @@ case "${1:-help}" in
     ;;
   classification)
     case "${2:-}" in
-      test) exec ./mvnw -B -pl incident-manager,ngwi-simulator -am \
+      test) exec ./mvnw -B -pl incident-manager,bank-connectivity-runtime -am \
         -Dtest=FailureTriageTest,FailureContextDeliveryTest,ReleaseEvidenceTest \
         -Dsurefire.failIfNoSpecifiedTests=false test ;;
       integration-test) exec ./run.sh demo --observability ;;

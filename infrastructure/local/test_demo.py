@@ -336,7 +336,7 @@ class DemoTest(unittest.TestCase):
               patch.object(demo.signal, "signal"),
               patch("sys.argv", ["demo"])):
             self.assertEqual(1, demo.main())
-            path, = Path(directory).glob(".local/ngwi-test-*/demo-report.json")
+            path, = Path(directory).glob(".local/bcr-test-*/demo-report.json")
             report = json.loads(path.read_text())
 
         self.assertEqual(["v2", "down"], calls)

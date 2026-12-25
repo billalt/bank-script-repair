@@ -4,14 +4,14 @@ Reserved for cross-module tests using the mock bank and synthetic bank scripts. 
 
 ## Component 8 workload
 
-`SnapshotKafkaLoad` runs the real NGWI dispatcher, sampling reservations, Redis receipt consumer, and optional disk spool with synthetic projections. Start Kafka, Redis, PostgreSQL, MinIO, and Kafka-enabled Snapshot Service first. Give the benchmark its own bucket, consumer groups, and Redis namespace. Use 3 or 48 observed partitions and configure the driver for that actual partition count. Use separate spools and phase names between runs. A second process can replay an existing spool using its original phase name and a rate and duration of zero.
+`SnapshotKafkaLoad` runs the real BCR dispatcher, sampling reservations, Redis receipt consumer, and optional disk spool with synthetic projections. Start Kafka, Redis, PostgreSQL, MinIO, and Kafka-enabled Snapshot Service first. Give the benchmark its own bucket, consumer groups, and Redis namespace. Use 3 or 48 observed partitions and configure the driver for that actual partition count. Use separate spools and phase names between runs. A second process can replay an existing spool using its original phase name and a rate and duration of zero.
 
 ```sh
-./mvnw -pl ngwi-simulator -am -DskipTests package
+./mvnw -pl bank-connectivity-runtime -am -DskipTests package
 driver_dir=$(mktemp -d)
-unzip -q ngwi-simulator/target/ngwi-simulator-0.1.0-SNAPSHOT.jar -d "$driver_dir"
-driver_cp="ngwi-simulator/target/test-classes:$driver_dir/BOOT-INF/classes:$driver_dir/BOOT-INF/lib/*"
-java -cp "$driver_cp" local.bankscriptrepair.ngwi.supervision.SnapshotKafkaLoad \
+unzip -q bank-connectivity-runtime/target/bank-connectivity-runtime-0.1.0-SNAPSHOT.jar -d "$driver_dir"
+driver_cp="bank-connectivity-runtime/target/test-classes:$driver_dir/BOOT-INF/classes:$driver_dir/BOOT-INF/lib/*"
+java -cp "$driver_cp" local.bankscriptrepair.bcr.supervision.SnapshotKafkaLoad \
   drive 127.0.0.1:19092 16380 bench-normal 17.5 30 3 false "$driver_dir/spool" 2
 ```
 

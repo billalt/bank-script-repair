@@ -13,7 +13,7 @@ def main():
         raise SystemExit("Usage: investigation_retry_test.py [--budget-only|--transport-only]")
     budget_only = sys.argv[1:] == ["--budget-only"]
     transport_only = sys.argv[1:] == ["--transport-only"]
-    project = "ngwi-test-" + secrets.token_hex(5)
+    project = "bcr-test-" + secrets.token_hex(5)
     state = ROOT / ".local" / project
     state.parent.mkdir(mode=0o700, exist_ok=True)
     stack = Stack(state, project, isolated=True)
@@ -35,7 +35,7 @@ def main():
             # The integration class requires this fixed database name; it lives only in
             # the uniquely named disposable test project's PostgreSQL volume.
             create_test_db = (
-                "CREATE DATABASE incident_gate2_it OWNER ngwi_incident;\n"
+                f"CREATE DATABASE incident_gate2_it OWNER {stack.incident_user};\n"
             )
             stack.compose(
                 "exec", "-T", "postgres", "sh", "-ec",

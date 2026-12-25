@@ -330,7 +330,7 @@ async def run(real, model, quality=False):
             raise BudgetError("OPENAI_API_KEY is unavailable")
         if os.environ.get("OPENAI_EVAL_PRIVACY_VERIFIED") != "true" or not os.environ.get("OPENAI_PROJECT_ID"):
             raise BudgetError("Evaluation project privacy and retention have not been verified")
-        directory = Path(tempfile.gettempdir()) / f"ngwi-component11-gate3-{os.getuid()}"
+        directory = Path(tempfile.gettempdir()) / f"bcr-component11-gate3-{os.getuid()}"
         directory.mkdir(mode=0o700, exist_ok=True)
         if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
             raise BudgetError("Evaluation ledger directory is not private")

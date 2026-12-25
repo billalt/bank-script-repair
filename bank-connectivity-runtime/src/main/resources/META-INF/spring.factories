@@ -1,0 +1,1 @@
+org.springframework.boot.EnvironmentPostProcessor=local.bankscriptrepair.bcr.LegacyRuntimeProperties

@@ -1,6 +1,6 @@
 # Bank Script Repair
 
-A local proof of concept for investigating bank-script failures and proposing Java repairs using synthetic banking data. A sandboxed Java worker executes the active script. Verified runtime evidence and pinned source guide two Python agents. An independent validator checks the candidate, and an authorized reviewer decides whether to publish it.
+A local proof of concept for investigating bank-script failures and proposing Java repairs using synthetic banking data. The Bank Connectivity Runtime (BCR) executes the active script in a sandboxed Bank Connectivity Worker. Verified runtime evidence and pinned source guide two Python agents. An independent validator checks the candidate, and an authorized reviewer decides whether to publish it.
 
 ## Run the POC
 
@@ -21,7 +21,7 @@ Start with the disposable demo on a fresh checkout. It provisions its own synthe
 | `./run.sh report <incident-id> --markdown` | Export a persisted incident report |
 | `./run.sh logs incident` / `./run.sh down` | Inspect logs or stop the managed stack |
 
-The automated demo requires local `main` and a clean bank-script, SDK, and Maven input tree. It writes reports under the ignored `.local/ngwi-test-*/` directory. Positive cases use fixture responses, approve only disposable candidates, and publish to a local Git remote. Negative controls check that unsupported failures consume no model budget.
+The automated demo requires local `main` and a clean bank-script, SDK, and Maven input tree. It writes reports under the ignored `.local/bcr-test-*/` directory. Positive cases use fixture responses, approve only disposable candidates, and publish to a local Git remote. Negative controls check that unsupported failures consume no model budget.
 
 ## How it fits together
 

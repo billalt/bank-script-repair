@@ -19,7 +19,7 @@ Startup prints its URL, `http://127.0.0.1:<DEV_DASHBOARD_PORT>` (default port 18
 - **Incidents** — compact paginated list with direct incident links and a full-width detail view. Tabs separate Summary, Investigation, Evidence, Historical Knowledge, Repair, Validation, and Timeline. Findings distinguish supported facts from hypotheses, with raw JSON available only in a collapsed debug view. Repeated historical candidates are grouped while preserving which agent retrieved each result; cosine similarity is a retrieval score, not confidence.
 - **Investigation retry** — an operator can retry the latest eligible terminal investigation attempt, including retry successors and context-limit blocks. Historical `WORKER_LIMIT` is offered only below ten settled turns. Every attempt remains visible and the new attempt uses the same evidence/source pin through Incident Manager's authenticated, idempotent, activation-checked queue API.
 - **Repair review** — C13 review queue and exact candidate diff in unified or side-by-side view with Java syntax colors, pinned source and candidate digests, C16 evidence context and advisory historical knowledge, validation history, patch download, revalidation, approval/rejection, publication retry, and bounded manual source revisions. Backend authorization and eligibility remain authoritative.
-- **Banks & scripts** — registered NGWI artifacts and an explicitly confirmed run request. The request is synchronous; no progress percentage is invented, and ambiguous failures are not retried.
+- **Banks & scripts** — registered BCR artifacts and an explicitly confirmed run request. The request is synchronous; no progress percentage is invented, and ambiguous failures are not retried.
 - **Reports & AI usage** — recorded dispatches/tokens and distinct reserved, estimated, and actual cost fields. Unknown values remain unavailable.
 - **Evidence** — requires an incident and a persisted evidence reference before reading snapshot metadata or sanitized HTML. HTML is rendered as inert escaped text.
 - **System health** — actual application readiness probes where exposed; unsupported infrastructure/worker health remains `UNKNOWN`.
@@ -40,8 +40,8 @@ export OPENAI_API_KEY
 export AI_INVESTIGATION_MODEL=gpt-6.2-sol AI_JAVA_REPAIR_MODEL=gpt-6.2-sol
 export LOCAL_AI_BUDGET_MICRO=1120000
 export DEV_PROJECT=ngwi-live-c17 DEV_STATE_DIR="$PWD/.local/ngwi-live-c17"
-export DEV_BANK_PORT=18181 DEV_SNAPSHOT_PORT=18182 DEV_NGWI_PORT=18180
-export DEV_REDIS_PORT=16381 NGWI_REDIS_PORT=16381 SNAPSHOT_DB_PORT=15434
+export DEV_BANK_PORT=18181 DEV_SNAPSHOT_PORT=18182 DEV_BCR_PORT=18180
+export DEV_REDIS_PORT=16381 BCR_REDIS_PORT=16381 SNAPSHOT_DB_PORT=15434
 export SNAPSHOT_MINIO_PORT=29002 SNAPSHOT_MINIO_CONSOLE_PORT=29003 SNAPSHOT_KAFKA_PORT=19093
 export DEV_INCIDENT_PORT=18183 DEV_DASHBOARD_PORT=18184
 export INCIDENT_EMBEDDING_DIR="$PWD/.local/embedding-models/8b3219a92973c328a8e22fadcfa821b5dc75636a"
@@ -63,4 +63,4 @@ npm run build
 npx playwright install chromium   # one-time browser setup
 ```
 
-The full Playwright test is driven by `./run.sh demo`, which starts actual managed services and supplies the run-scoped test identifiers privately. Browser reports and screenshots are written under ignored `.local/ngwi-test-*/dashboard/` directories. The reviewed C17 polish captures are in `.local/c17-final-screenshots/` (overview in dark and light themes, banks/scripts, incident tabs, findings/history, evidence, repair diff, validation, timeline, usage, health, and publication report). For normal interactive operation and the V1-to-V2 workflow, see the [interactive runbook](../docs/local-interactive-runbook.md).
+The full Playwright test is driven by `./run.sh demo`, which starts actual managed services and supplies the run-scoped test identifiers privately. Browser reports and screenshots are written under ignored `.local/bcr-test-*/dashboard/` directories. The reviewed C17 polish captures are in `.local/c17-final-screenshots/` (overview in dark and light themes, banks/scripts, incident tabs, findings/history, evidence, repair diff, validation, timeline, usage, health, and publication report). For normal interactive operation and the V1-to-V2 workflow, see the [interactive runbook](../docs/local-interactive-runbook.md).

@@ -39,7 +39,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "up{job=~\"workflow|ngwi|snapshot|incident|collector|prometheus\"}"
+          "expr": "up{job=~\"workflow|bcr|ngwi|snapshot|incident|collector|prometheus\"}"
         }
       ]
     },

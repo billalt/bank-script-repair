@@ -1,4 +1,4 @@
-ARG WORKER_IMAGE=ngwi-worker:base
+ARG WORKER_IMAGE=bank-connectivity-worker:base
 FROM ${WORKER_IMAGE}
 USER root
 ENV JAVA_HOME=/opt/jdk21 PATH=/opt/jdk21/bin:$PATH

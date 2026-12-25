@@ -9,9 +9,9 @@ Bank Script Repair is a local proof of concept. Java owns execution, verified ev
 ```mermaid
 flowchart LR
     UI["React dashboard"] --> GW["Loopback gateway"]
-    GW --> N["NGWI simulator"]
+    GW --> N["Bank Connectivity Runtime"]
     GW --> I["Incident Manager"]
-    N --> W["Java worker in Docker"]
+    N --> W["Bank Connectivity Worker in Docker"]
     W --> B["Synthetic Mock Bank"]
     W --> N
     N --> K["Kafka"]
@@ -30,22 +30,22 @@ flowchart LR
 
 | Component | Responsibility and main code |
 | --- | --- |
-| NGWI, Java 21 and Spring Boot | Selects the active artifact, pins each run, and supervises a bounded Docker worker. The worker loads the script and drives Chromium using Playwright. [Simulator](../ngwi-simulator/) · [Worker](../ngwi-worker/) |
+| Bank Connectivity Runtime (BCR), Java 21 and Spring Boot | Selects the active artifact, pins each run, and supervises a bounded Docker worker. The worker loads the script and drives Chromium using Playwright. [Runtime](../bank-connectivity-runtime/) · [Worker](../bank-connectivity-worker/) |
 | Mock Bank, FastAPI and Python 3.12 | Serves synthetic account and transaction fixtures and switchable layouts. [Mock Bank](../mock-bank/) |
 | HintSDK and Snapshot Service | Project sanitized captures and typed runtime signals. Snapshot Service verifies and stores HTML and metadata, and publishes storage receipts. [HintSDK](../hintsdk/) · [Snapshot Service](../snapshot-service/) |
 | Incident Manager, Java 21 and Spring Boot | Owns activation, intake, diagnosis, claims, evidence pins, budget, validation and review authorization. Reports are read-only projections of durable records. [Incident Manager](../incident-manager/) |
 | Python 3.12 and LangGraph | Executes the bounded investigation and coding graphs. Separate workers run validation, publication and MiniLM reconciliation. [AI platform](../ai-platform/) · [Validation](../infrastructure/validation/) · [Publisher](../infrastructure/review/) |
 | React and local gateway | Provides operator and reviewer views, scoped requests, status and provenance. [Dashboard](../dashboard/) |
 
-Maven Wrapper builds Java modules, uv manages Python environments, and Docker Compose runs the loopback dependencies. PostgreSQL provides transactional workflow state. MinIO separates HTML object storage from metadata. Kafka decouples banking execution from evidence processing. Redis provides distributed success-sampling coordination. The deployment reuses the existing activation ledger rather than selecting a newly built bundle automatically. [Detailed design](architecture.md#ngwi-run-flow)
+Maven Wrapper builds Java modules, uv manages Python environments, and Docker Compose runs the loopback dependencies. PostgreSQL provides transactional workflow state. MinIO separates HTML object storage from metadata. Kafka decouples banking execution from evidence processing. Redis provides distributed success-sampling coordination. The deployment reuses the existing activation ledger rather than selecting a newly built bundle automatically. [Detailed design](architecture.md#bcr-run-flow)
 
 ## Bank execution and evidence collection
 
 ```mermaid
 sequenceDiagram
     participant O as Operator
-    participant N as NGWI
-    participant W as Isolated Java worker
+    participant N as Bank Connectivity Runtime
+    participant W as Bank Connectivity Worker
     participant B as Mock Bank
     participant K as Kafka
     participant S as Snapshot Service
@@ -60,7 +60,7 @@ sequenceDiagram
     S->>K: Publish stored receipt and failure metadata
 ```
 
-A run pins its bank, version, artifact revision and digest. The worker uses a private framed exchange with the simulator. HintSDK sanitizes before the data leaves the worker. Success captures are sampled when enabled. Failures bypass success sampling and have priority in the bounded spool. A browser start, timeout or cleanup problem can appear on a run result or timeline without creating a repair incident. [Execution limits](architecture.md#docker-supervision-and-resource-limits) · [Evidence projection](architecture.md#hintsdk-html-evidence)
+A run pins its bank, version, artifact revision and digest. The worker uses a private framed exchange with the runtime. HintSDK sanitizes before the data leaves the worker. Success captures are sampled when enabled. Failures bypass success sampling and have priority in the bounded spool. A browser start, timeout or cleanup problem can appear on a run result or timeline without creating a repair incident. [Execution limits](architecture.md#docker-supervision-and-resource-limits) · [Evidence projection](architecture.md#hintsdk-html-evidence)
 
 ## Incident detection and classification
 
@@ -105,9 +105,9 @@ Snapshot Service also stores run manifests and a storage outbox. Incident Manage
 
 | Topic or family | Producer → consumer | Contract |
 | --- | --- | --- |
-| `ngwi.snapshot.observed.v1`, `ngwi.snapshot.observed.v2` | NGWI → Snapshot Service | One logical sanitized observation using the applicable version. The classified envelope carries reviewed failure context when available. |
-| `ngwi.run-evidence.observed.v1` / `ngwi.run-evidence.stored.v1` | NGWI → Snapshot Service / Snapshot Service outbox → topic | Bounded run timeline, then durable receipt. Incident tooling reads the verified manifest through the Snapshot API. |
-| `ngwi.snapshot.stored.v1` | Snapshot Service outbox → NGWI | A matching successful-storage receipt can complete the Redis sampling reservation. |
+| `ngwi.snapshot.observed.v1`, `ngwi.snapshot.observed.v2` | BCR → Snapshot Service | One logical sanitized observation using the applicable version. The classified envelope carries reviewed failure context when available. |
+| `ngwi.run-evidence.observed.v1` / `ngwi.run-evidence.stored.v1` | BCR → Snapshot Service / Snapshot Service outbox → topic | Bounded run timeline, then durable receipt. Incident tooling reads the verified manifest through the Snapshot API. |
+| `ngwi.snapshot.stored.v1` | Snapshot Service outbox → BCR | A matching successful-storage receipt can complete the Redis sampling reservation. |
 | `ngwi.snapshot.failure-stored.v1` / `.v2` / `.v3` | Snapshot Service outbox → Incident Manager | Metadata-only failures. Managed classified intake uses v3. The earlier versions support compatible deployments and retained history. |
 | `ngwi.incident.diagnosis-requested.v1` | Incident Manager outbox → Incident Manager diagnosis consumer | Notification for an already committed diagnosis job. Database work survives a missed notification. |
 | `ngwi.snapshot.observed.dlq.v1`, `ngwi.incident.failure.dlq.v1` | Matching consumer → operator recovery | Bounded rejection references. Redrive requires the exact retained source record. |

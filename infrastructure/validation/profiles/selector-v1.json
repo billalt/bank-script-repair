@@ -12,7 +12,7 @@
     "/bank/app/validation_layout.py": "e1695da447c2894b5a5300a1b1ed04f44e622d7debeb9f250f0d0b55944a3b7a",
     "/bank/app/main.py": "5c7295a2f48cab85711ebb0de25edc8c6f9a0ca9cfae0c58cd7a686ec27d8abd"
   },
-  "validatorDigest": "dab66d4e42676fe7b122952bf6f2045b027732d6c777ef4abf51b44ad9c1c09a",
+  "validatorDigest": "5a2d45e9530d978865b1c7400601788b9addf044d7cb8c798e02f6d73393f49d",
   "resolvedQuestions": [
     "The capture does not establish that the failing run used the v2 fixture or that the remaining V1 selectors work with the captured layout."
   ]

@@ -146,7 +146,7 @@ class LifecycleTest(unittest.TestCase):
     def test_platform_selects_active_ledger_artifact_not_new_build_candidate(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
-            stack = Stack(state, "ngwi-dev-test")
+            stack = Stack(state, "bcr-dev-test")
             _, active, active_digest = self._managed_artifact_fixture(state)
             (state / "catalog.json").write_text(json.dumps({"banks": [{"bankId": "mock-bank", "defaultVersion": "v1",
                 "scripts": [{"scriptVersion": "v1", "artifactRevision": "b" * 64, "artifactDigest": "b" * 64,
@@ -162,7 +162,7 @@ class LifecycleTest(unittest.TestCase):
     def test_managed_selection_fails_closed_for_digest_mismatch_tampering_or_missing_attestation(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
-            stack = Stack(state, "ngwi-dev-test")
+            stack = Stack(state, "bcr-dev-test")
             _, active, active_digest = self._managed_artifact_fixture(state)
             original_catalog = stack.catalog.read_bytes()
             stack.incident_db = Mock(return_value=f"ACTIVE|1||{active_digest}|{'f' * 64}")
@@ -186,7 +186,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_managed_startup_rejects_partial_activation_before_starting_services(self):
         with tempfile.TemporaryDirectory() as temp:
-            stack = Stack(Path(temp), "ngwi-dev-test")
+            stack = Stack(Path(temp), "bcr-dev-test")
             for name in ("prerequisites", "setup", "preflight_mode", "certificates", "infrastructure", "build",
                          "dashboard_build", "prepare_managed_release"):
                 setattr(stack, name, Mock())
@@ -202,7 +202,7 @@ class LifecycleTest(unittest.TestCase):
     def test_explicit_script_activation_is_separate_from_startup(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
-            stack = Stack(state, "ngwi-dev-test")
+            stack = Stack(state, "bcr-dev-test")
             _, active, active_digest = self._managed_artifact_fixture(state)
             candidate_bundle = state / "candidate"
             (candidate_bundle / "lib").mkdir(parents=True)
@@ -230,7 +230,7 @@ class LifecycleTest(unittest.TestCase):
     def test_explicit_activation_rejects_candidate_without_existing_source_attestation(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
-            stack = Stack(state, "ngwi-dev-test")
+            stack = Stack(state, "bcr-dev-test")
             _, _, _ = self._managed_artifact_fixture(state)
             candidate_bundle = state / "candidate"
             (candidate_bundle / "lib").mkdir(parents=True)
@@ -264,7 +264,7 @@ class LifecycleTest(unittest.TestCase):
             model.mkdir()
             (model / "config.json").write_text("{}")
             (model / "model.safetensors").write_bytes(b"fixture")
-            stack = Stack(Path(temp) / "state", "ngwi-test", requested_mode="live")
+            stack = Stack(Path(temp) / "state", "bcr-test", requested_mode="live")
             stack.settings = {"INVESTIGATION_WORKER_TOKEN": "t" * 48}
             stack.ports = {"incident": 18083}
             values = {"OPENAI_API_KEY": "sk-test-not-real", "INCIDENT_EMBEDDING_DIR": str(model)}
@@ -285,7 +285,7 @@ class LifecycleTest(unittest.TestCase):
             model.mkdir()
             (model / "config.json").write_text("{}")
             (model / "model.safetensors").write_bytes(b"fixture")
-            stack = Stack(state, "ngwi-test", requested_mode="live")
+            stack = Stack(state, "bcr-test", requested_mode="live")
             stack.settings = {"INVESTIGATION_WORKER_TOKEN": "t" * 48}
             stack.ports = {"incident": 18083}
             dev.save(stack.config, {"embedding_model_dir": ""})
@@ -299,7 +299,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_offline_workers_keep_fake_embeddings_even_with_local_path_configured(self):
         with tempfile.TemporaryDirectory() as temp:
-            stack = Stack(Path(temp), "ngwi-test")
+            stack = Stack(Path(temp), "bcr-test")
             stack.settings = {"INVESTIGATION_WORKER_TOKEN": "t" * 48}
             stack.ports = {"incident": 18083}
             with patch.dict("os.environ", {"INCIDENT_EMBEDDING_DIR": "/unused/model"}, clear=True):
@@ -332,7 +332,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_normal_managed_runtime_uses_kafka_ordered_evidence_and_worker_features(self):
         with tempfile.TemporaryDirectory() as temp:
-            stack = Stack(Path(temp), "ngwi-dev-test")
+            stack = Stack(Path(temp), "bcr-dev-test")
             stack.ports = {name: default for name, (default, _) in dev.PORTS.items()}
             stack.socket = "/fixture/docker.sock"
             stack.image_id = "sha256:" + "a" * 64
@@ -342,25 +342,47 @@ class LifecycleTest(unittest.TestCase):
             stack.revision = Path(temp) / ("a" * 64)
             stack.manifests = Path(temp) / "release"
             stack.simulator_config()
-            config = (Path(temp) / "ngwi.properties").read_text()
-            self.assertIn("ngwi.runtime.evidence.delivery=kafka", config)
-            self.assertIn("ngwi.runtime.evidence.kafka.bootstrap-servers=", config)
-            self.assertIn("ngwi.runtime.evidence.redis.warmup=true", config)
+            config = (Path(temp) / "bcr.properties").read_text()
+            self.assertIn("bcr.runtime.evidence.delivery=kafka", config)
+            self.assertIn("bcr.runtime.evidence.kafka.bootstrap-servers=", config)
+            self.assertIn("bcr.runtime.evidence.redis.warmup=true", config)
             env = stack.incident_environment()
             for feature in ("INCIDENT_INVESTIGATION_ENABLED", "INCIDENT_JAVA_REPAIR_ENABLED",
                             "INCIDENT_VALIDATION_ENABLED", "INCIDENT_REVIEW_ENABLED", "INCIDENT_KNOWLEDGE_ENABLED",
                             "INCIDENT_WORKFLOW_AUTOMATIC"):
                 self.assertEqual("true", env[feature])
 
+    def test_existing_runtime_slot_and_credentials_are_reused_without_rewriting_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stack = Stack(Path(temp), "ngwi-existing")
+            ports = {name: default for name, (default, _) in dev.PORTS.items()}
+            ports[dev.LEGACY_RUNTIME] = ports.pop("bcr") + 100
+            settings = {key: "fixture-value" for key in (*dev.SECRETS, dev.OPERATOR_TOKEN)}
+            settings[dev.LEGACY_ALIAS_KEY] = settings.pop("BCR_EVIDENCE_ALIAS_KEY")
+            settings[dev.OPERATOR_TOKEN] = "o" * 64
+            settings.update(project=stack.project, checkout=str(dev.ROOT), ports=ports, owner="a" * 32)
+            dev.save(stack.config, settings)
+            before = stack.config.read_bytes()
+            stack.ownership = Mock()
+
+            self.assertTrue(stack.setup())
+            self.assertEqual(before, stack.config.read_bytes())
+            self.assertEqual(18180, stack.ports["bcr"])
+            self.assertEqual(dev.LEGACY_RUNTIME, stack.service_slot("bcr"))
+            self.assertEqual(dev.LEGACY_LABEL, stack.owner_label)
+            self.assertEqual("ngwi_incident", stack.incident_user)
+            self.assertEqual("ngwi-snapshots", stack.env["SNAPSHOT_S3_BUCKET"])
+            self.assertEqual(settings[dev.LEGACY_ALIAS_KEY], stack.env["BCR_EVIDENCE_ALIAS_KEY"])
+
     def test_isolated_runtime_warms_redis_before_bounded_evidence_reservations(self):
         with tempfile.TemporaryDirectory() as temp:
-            stack = Stack(Path(temp), "ngwi-test-smoke", isolated=True)
+            stack = Stack(Path(temp), "bcr-test-smoke", isolated=True)
             stack.ports = {name: default for name, (default, _) in dev.PORTS.items()}
             stack.socket = "/fixture/docker.sock"
             stack.image_id = "sha256:" + "a" * 64
             stack.simulator_config()
-            config = (Path(temp) / "ngwi.properties").read_text()
-            self.assertIn("ngwi.runtime.evidence.redis.warmup=true", config)
+            config = (Path(temp) / "bcr.properties").read_text()
+            self.assertIn("bcr.runtime.evidence.redis.warmup=true", config)
 
     def test_managed_repair_inventory_includes_the_related_login_integration_test(self):
         path = "bank-scripts/mock-bank-v1/src/test/java/local/bankscriptrepair/mockbank/v1/MockBankV1LoginIT.java"
@@ -369,7 +391,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_live_mode_budget_preflight_is_bounded_without_provider_calls(self):
         with tempfile.TemporaryDirectory() as temp:
-            stack = Stack(Path(temp), "ngwi-dev-test", requested_mode="live")
+            stack = Stack(Path(temp), "bcr-dev-test", requested_mode="live")
             with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test-not-real", "LOCAL_AI_BUDGET_MICRO": "56000",
                                            "AI_INVESTIGATION_MODEL": "gpt-6.2-sol", "AI_JAVA_REPAIR_MODEL": "gpt-6.2-sol"}, clear=True):
                 stack.preflight_mode()
@@ -382,7 +404,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_live_budget_is_persisted_and_applied_to_both_agents_and_shared_ledger(self):
         with tempfile.TemporaryDirectory() as temp:
-            stack = Stack(Path(temp), "ngwi-dev-test", requested_mode="live")
+            stack = Stack(Path(temp), "bcr-dev-test", requested_mode="live")
             stack.settings = {"live_ai_budget_micro": 1_120_000, dev.OPERATOR_TOKEN: "o" * 64}
             stack.execution_mode = "live"
             stack.env = {"SNAPSHOT_DB_PASSWORD": "db", "SNAPSHOT_API_TOKEN": "snapshot"}
@@ -399,7 +421,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_paused_live_workers_keep_stored_budget_without_provider_credentials(self):
         with tempfile.TemporaryDirectory() as temp:
-            stack = Stack(Path(temp), "ngwi-dev-test", requested_mode="live")
+            stack = Stack(Path(temp), "bcr-dev-test", requested_mode="live")
             stack.pause_ai_workers = True
             stack.settings = {"live_ai_budget_micro": 1_120_000, dev.OPERATOR_TOKEN: "o" * 64,
                               "INVESTIGATION_WORKER_TOKEN": "t" * 48}
@@ -420,7 +442,7 @@ class LifecycleTest(unittest.TestCase):
     def test_live_budget_configuration_survives_restart_from_managed_state(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
-            stack = Stack(state, "ngwi-dev-test", requested_mode="live")
+            stack = Stack(state, "bcr-dev-test", requested_mode="live")
             stack.settings = {}
             dev.save(stack.config, stack.settings)
             with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test-not-real",
@@ -433,7 +455,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_upgrades_existing_local_state_with_private_operator_token(self):
         with tempfile.TemporaryDirectory() as temp:
-            state=Path(temp); stack=Stack(state,"ngwi-dev-test")
+            state=Path(temp); stack=Stack(state,"bcr-dev-test")
             settings={"project":stack.project,"checkout":str(dev.ROOT),"owner":"a"*32,
                       "ports":{name:defaults[0] for name,defaults in dev.PORTS.items()}}
             settings.update({key:"x"*64 for key in dev.SECRETS})
@@ -448,7 +470,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_incident_reporting_uses_managed_operator_credential(self):
         with tempfile.TemporaryDirectory() as temp:
-            stack = Stack(Path(temp), "ngwi-dev-test")
+            stack = Stack(Path(temp), "bcr-dev-test")
             stack.settings = {dev.OPERATOR_TOKEN: "o" * 64}
             stack.env = {"SNAPSHOT_DB_PASSWORD": "db", "SNAPSHOT_API_TOKEN": "snapshot"}
             stack.ports = {"postgres": 15433, "kafka": 19092, "snapshot": 18082}
@@ -460,7 +482,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_does_not_signal_unowned_listener(self):
         with tempfile.TemporaryDirectory() as temp, socket.socket() as listener:
-            stack = Stack(Path(temp), "ngwi-dev-test")
+            stack = Stack(Path(temp), "bcr-dev-test")
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             stack.ports = {"bank": listener.getsockname()[1]}
@@ -474,7 +496,7 @@ class ComposeTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.stack = Stack(Path(temp.name), "ngwi-dev-test")
+        self.stack = Stack(Path(temp.name), "bcr-dev-test")
         self.stack.settings = {"owner": "test-owner"}
         self.stack.env = {key: "fixture" for key in dev.SECRETS}
         self.stack.ports = {name: defaults[0] for name, defaults in dev.PORTS.items()}
@@ -559,10 +581,10 @@ class BuildTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.stack = Stack(self.root / "state", "ngwi-dev-test")
+        self.stack = Stack(self.root / "state", "bcr-dev-test")
         self.stack.ca.parent.mkdir()
         self.stack.ca.write_text("public CA")
-        worker = self.root / "infrastructure/ngwi-worker"
+        worker = self.root / "infrastructure/bank-connectivity-worker"
         worker.mkdir(parents=True)
         (worker / "Dockerfile").write_text("FROM worker")
         local = Path(dev.__file__).parent
@@ -573,7 +595,7 @@ class BuildTest(unittest.TestCase):
             directory = self.root / module
             (directory / "src/main").mkdir(parents=True)
             (directory / "pom.xml").write_text(module)
-        self.context = self.root / "ngwi-worker/target/docker"
+        self.context = self.root / "bank-connectivity-worker/target/docker"
         self.bundle = self.root / "bank-scripts/mock-bank-v1/target/artifact-bundle"
         patcher = patch.multiple(dev, ROOT=self.root, WORKER=worker, CONTEXT=self.context, BUNDLE=self.bundle, LOCAL=local)
         patcher.start()
@@ -596,7 +618,7 @@ class BuildTest(unittest.TestCase):
         if any("docker-worker" in arg for arg in args):
             (self.context / "lib").mkdir(parents=True, exist_ok=True, mode=0o755)
             (self.context / "Dockerfile").write_text("FROM worker")
-            (self.context / "ngwi-worker.jar").write_text("worker")
+            (self.context / "bank-connectivity-worker.jar").write_text("worker")
             (self.context / "lib/dependency.jar").write_text("dependency")
         if any("artifact-bundle" in arg for arg in args):
             self.bundle.mkdir(parents=True, exist_ok=True)
@@ -631,7 +653,7 @@ class BuildTest(unittest.TestCase):
         self.stack.docker = docker
         self.stack.build(False)
         managed_image = self.stack.image_id
-        smoke = Stack(self.root / "smoke", "ngwi-test-aaaaaaaaaa", isolated=True)
+        smoke = Stack(self.root / "smoke", "bcr-test-aaaaaaaaaa", isolated=True)
         smoke.ca.parent.mkdir()
         smoke.ca.write_text("a different public CA")
         smoke.image = images.get
@@ -649,8 +671,8 @@ class BuildTest(unittest.TestCase):
         cases = {
             "snapshot-service": {"snapshot-service"},
             "incident-manager": {"incident-manager"},
-            "ngwi-simulator": {"ngwi-simulator"},
-            "ngwi-worker": {"ngwi-simulator", "worker-context"},
+            "bank-connectivity-runtime": {"bank-connectivity-runtime"},
+            "bank-connectivity-worker": {"bank-connectivity-runtime", "worker-context"},
             dev.SCRIPT_MODULE: {"bank-script"},
             "hintsdk": set(dev.BUILD_GROUPS),
             dev.API: set(dev.BUILD_GROUPS),
@@ -668,7 +690,7 @@ class BuildTest(unittest.TestCase):
         (self.stack.state / "build/docker/lib/dependency.jar").write_text("corrupted")
         self.stack.cmd.reset_mock()
         self.stack.build(False)
-        self.assertEqual(["snapshot-service,ngwi-worker"], self.projects())
+        self.assertEqual(["snapshot-service,bank-connectivity-worker"], self.projects())
         self.assertTrue(self.stack.app_jars["snapshot-service"].is_file())
 
     def test_republishes_changed_script_using_only_artifact_group(self):
@@ -686,7 +708,7 @@ class MinioTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.stack = Stack(Path(temp.name), "ngwi-dev-test")
+        self.stack = Stack(Path(temp.name), "bcr-dev-test")
         self.stack.env = dict(zip(("SNAPSHOT_MINIO_ROOT_USER", "SNAPSHOT_MINIO_ROOT_PASSWORD",
                                    "SNAPSHOT_S3_ACCESS_KEY", "SNAPSHOT_S3_SECRET_KEY"),
                                   ("fake-root", "fake-password", "fake-service", "fake-key")))
@@ -729,10 +751,10 @@ class MinioTest(unittest.TestCase):
 
 
 class RestartTest(unittest.TestCase):
-    def test_catalog_updates_keep_ngwi_running_and_only_changed_app_restarts(self):
+    def test_catalog_updates_keep_bcr_running_and_only_changed_app_restarts(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
-            stack = Stack(state, "ngwi-dev-test")
+            stack = Stack(state, "bcr-dev-test")
             stack.isolated = True
             stack.ports = {name: default for name, (default, _) in dev.PORTS.items()}
             stack.env = {key: "fixture" for key in dev.SECRETS}
@@ -786,7 +808,7 @@ class RestartTest(unittest.TestCase):
                 stack.stop_service.assert_called_once_with("snapshot")
                 self.assertNotEqual(original["snapshot"], active["snapshot"])
                 self.assertEqual(original["bank"], active["bank"])
-                self.assertEqual(original["ngwi"], active["ngwi"])
+                self.assertEqual(original["bcr"], active["bcr"])
 
 
 class SmokeNetworkTest(unittest.TestCase):
@@ -799,9 +821,9 @@ class SmokeNetworkTest(unittest.TestCase):
     def test_reclaims_only_owned_idle_worker_bridges_by_id(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            stack = Stack(root / "ngwi-test-aaaaaaaaaa", "ngwi-test-aaaaaaaaaa", isolated=True)
+            stack = Stack(root / "bcr-test-aaaaaaaaaa", "bcr-test-aaaaaaaaaa", isolated=True)
             owner = "b" * 32
-            projects = ["ngwi-dev", *(f"ngwi-test-{number:010x}" for number in range(1, 6))]
+            projects = ["bcr-dev", *(f"bcr-test-{number:010x}" for number in range(1, 6))]
             for project in projects:
                 state = root / project
                 state.mkdir(mode=0o700)
@@ -827,8 +849,8 @@ class SmokeNetworkTest(unittest.TestCase):
     def test_reclaims_only_verified_idle_test_compose_networks(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            project = "ngwi-test-gate2-a1b2c3"
-            stack = Stack(root / "ngwi-current", "ngwi-current", isolated=True)
+            project = "bcr-test-gate2-a1b2c3"
+            stack = Stack(root / "bcr-current", "bcr-current", isolated=True)
             state = root / project
             state.mkdir(mode=0o700)
             owner = "b" * 32
@@ -852,8 +874,8 @@ class SmokeNetworkTest(unittest.TestCase):
     def test_stale_owner_socket_path_does_not_block_verified_idle_network_cleanup(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            project = "ngwi-test-aaaaaaaaaa"
-            stack = Stack(root / "ngwi-current", "ngwi-current", isolated=True)
+            project = "bcr-test-aaaaaaaaaa"
+            stack = Stack(root / "bcr-current", "bcr-current", isolated=True)
             state = root / project
             state.mkdir(mode=0o700)
             owner = "b" * 32
@@ -880,8 +902,8 @@ class SmokeNetworkTest(unittest.TestCase):
     def test_live_owner_socket_preserves_test_network(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            project = "ngwi-test-aaaaaaaaaa"
-            stack = Stack(root / "ngwi-current", "ngwi-current", isolated=True)
+            project = "bcr-test-aaaaaaaaaa"
+            stack = Stack(root / "bcr-current", "bcr-current", isolated=True)
             state = root / project
             state.mkdir(mode=0o700)
             owner = "b" * 32
@@ -893,7 +915,7 @@ class SmokeNetworkTest(unittest.TestCase):
 
     def test_isolated_shutdown_releases_bridges_without_removing_volumes(self):
         with tempfile.TemporaryDirectory() as temp:
-            stack = Stack(Path(temp), "ngwi-test-aaaaaaaaaa", isolated=True)
+            stack = Stack(Path(temp), "bcr-test-aaaaaaaaaa", isolated=True)
             stack.setup = Mock(return_value=True)
             stack.stop_service = Mock()
             stack.compose = Mock()

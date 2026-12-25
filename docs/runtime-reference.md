@@ -94,7 +94,7 @@ The Java CLI returns exit code 0 and writes one complete snapshot as JSON to std
 
 ### Supported Java API
 
-Use `MockBankV1Script` through the `BankScript` interface. NGWI uses this same execution contract.
+Use `MockBankV1Script` through the `BankScript` interface. BCR uses this same execution contract.
 
 ```java
 BankSnapshot run(BankScriptConfig config) throws BankScriptException;
@@ -152,32 +152,32 @@ Component 3 validation passed with **110 Java unit tests, 63 Java integration te
 ### Standalone CLI limitations
 
 - Playwright startup and synchronous cleanup can outlast the standalone timeouts. An abrupt driver pipe failure can write a raw trace to stderr.
-- The standalone CLI uses Playwright's default Chromium sandbox setting. NGWI enables and tests Chromium's renderer sandbox in its Docker worker.
+- The standalone CLI uses Playwright's default Chromium sandbox setting. BCR enables and tests Chromium's renderer sandbox in its Docker worker.
 - The navigation guard protects top-level navigation on the script's login, accounts, and transaction pages. Subresources and separate popups are outside its scope. Use the standalone script with a trusted, dedicated Mock Bank instance.
 
-## Component 4 · NGWI Simulator
+## Component 4 · Bank Connectivity Runtime
 
-`ngwi-simulator` owns the REST API, script catalog, admission, and Docker lifecycle. `ngwi-worker` verifies and loads the selected artifact and executes it using the shared `bank-script-api`. Each admitted run gets its own non-root container with private PID and IPC namespaces and sandboxed Chromium. The simulator supplies credentials through the private worker exchange and returns a snapshot or structured failure after cleanup handling.
+`bank-connectivity-runtime` owns the REST API, script catalog, admission, and Docker lifecycle. `bank-connectivity-worker` verifies and loads the selected artifact and executes it using the shared `bank-script-api`. Each admitted run gets its own non-root container with private PID and IPC namespaces and sandboxed Chromium. The simulator supplies credentials through the private worker exchange and returns a snapshot or structured failure after cleanup handling.
 
-### Start NGWI locally
+### Start BCR locally
 
 For an initialized managed profile with an authorized activation, run these commands from the checkout. The procedure uses Docker Desktop on ARM64, JDK 21, Python 3.12 with uv, Node.js with npm, and OpenSSL 3. Start with the [isolated demo](../README.md#run-the-poc) for a fresh checkout.
 
 ```sh
 ./run.sh up
 ./run.sh status
-./run.sh logs ngwi
+./run.sh logs bcr
 ./run.sh test
 ./run.sh down
 ```
 
-`up` starts Redis, PostgreSQL, MinIO, and Kafka, provisions private storage, and starts the managed applications. Managed NGWI uses Redis success sampling and asynchronous Kafka evidence delivery. Snapshot Service handles Kafka intake and the storage outbox. `up --rebuild` forces the Java and worker image builds. `restart` stops and starts owned services. Use `./run.sh logs <service>` to inspect a particular service, or `./run.sh logs setup` for orchestration diagnostics.
+`up` starts Redis, PostgreSQL, MinIO, and Kafka, provisions private storage, and starts the managed applications. Managed BCR uses Redis success sampling and asynchronous Kafka evidence delivery. Snapshot Service handles Kafka intake and the storage outbox. `up --rebuild` forces the Java and worker image builds. `restart` stops and starts owned services. Use `./run.sh logs <service>` to inspect a particular service, or `./run.sh logs setup` for orchestration diagnostics.
 
 Use the current profile settings when starting `ngwi-live-c17`, including its paused AI pollers and explicit GitHub destination. [Managed runbook](local-interactive-runbook.md#start-sign-in-and-inspect) · [Command reference](run-sh-reference.md)
 
 The cache tracks the service JARs, worker image and script bundle separately. The managed catalog follows the current Activation Ledger entry. An updated platform build can retain a new bundle as an immutable candidate while continuing to run the already authorized bundle. Cache hits check the corresponding files and image pins. Worker images are tagged per Compose project. MinIO startup checks existing resources before initializing missing ones.
 
-The default Compose project is `ngwi-dev` and private state lives under `.local/dev`. Default loopback ports are 18080 for NGWI, 18081 for HTTPS Mock Bank, 18082 for Snapshot Service, 16380 for Redis, 15433 for PostgreSQL, 29000/29001 for MinIO S3/console, 19092 for Kafka, and 18083 for Incident Manager. Set `DEV_NGWI_PORT`, `DEV_BANK_PORT`, `DEV_SNAPSHOT_PORT`, `DEV_REDIS_PORT`, `SNAPSHOT_DB_PORT`, `SNAPSHOT_MINIO_PORT`, `SNAPSHOT_MINIO_CONSOLE_PORT`, `SNAPSHOT_KAFKA_PORT`, or `DEV_INCIDENT_PORT` before first startup. The selected ports are persisted. To use a separate stack, choose both a unique `DEV_PROJECT` and an ignored state directory with `DEV_STATE_DIR`. Keep ports distinct. Compose recreates owned service containers when their configuration changes. Before recreation, the orchestrator checks ownership, persisted credentials, named volume mappings, and loopback bindings. It stops if those checks fail. Keep the state directory with its Docker volumes. If a step fails, inspect `./dev.sh logs setup` and the named service log, then rerun `./dev.sh up`. If a host service survives loss of its ownership helper, the orchestrator refuses to stop it or reuse its occupied port.
+The default Compose project is `bcr-dev` and private state lives under `.local/dev`. Default loopback ports are 18080 for BCR, 18081 for HTTPS Mock Bank, 18082 for Snapshot Service, 16380 for Redis, 15433 for PostgreSQL, 29000/29001 for MinIO S3/console, 19092 for Kafka, and 18083 for Incident Manager. Set `DEV_BCR_PORT`, `DEV_BANK_PORT`, `DEV_SNAPSHOT_PORT`, `DEV_REDIS_PORT`, `SNAPSHOT_DB_PORT`, `SNAPSHOT_MINIO_PORT`, `SNAPSHOT_MINIO_CONSOLE_PORT`, `SNAPSHOT_KAFKA_PORT`, or `DEV_INCIDENT_PORT` before first startup. The selected ports are persisted. To use a separate stack, choose both a unique `DEV_PROJECT` and an ignored state directory with `DEV_STATE_DIR`. Keep ports distinct. Compose recreates owned service containers when their configuration changes. Before recreation, the orchestrator checks ownership, persisted credentials, named volume mappings, and loopback bindings. It stops if those checks fail. Keep the state directory with its Docker volumes. If a step fails, inspect `./dev.sh logs setup` and the named service log, then rerun `./dev.sh up`. If a host service survives loss of its ownership helper, the orchestrator refuses to stop it or reuse its occupied port.
 
 The public development CA is at `.local/dev/tls/ca.crt`. Private keys and credentials stay in the private state directory. The worker image includes only the public CA. For direct Mock Bank requests use `curl --cacert .local/dev/tls/ca.crt https://127.0.0.1:18081/admin/layout`. The orchestrator does not install Keychain trust.
 
@@ -200,11 +200,11 @@ Omit `scriptVersion` to use the catalog default. Runs are synchronous and HTTP `
 
 ### Limits and validation
 
-- Admission defaults to two concurrent runs. Excess requests get HTTP `503` immediately. Each worker defaults to 1536 MiB of memory with no extra swap, two CPUs, 256 PIDs, and 128 MiB of shared memory. The default execution deadline is 45 seconds and the bounded cleanup budget is eight seconds. The [worker guide](../infrastructure/ngwi-worker/README.md#configure-the-simulator-http-api) lists the overrides.
+- Admission defaults to two concurrent runs. Excess requests get HTTP `503` immediately. Each worker defaults to 1536 MiB of memory with no extra swap, two CPUs, 256 PIDs, and 128 MiB of shared memory. The default execution deadline is 45 seconds and the bounded cleanup budget is eight seconds. The [worker guide](../infrastructure/bank-connectivity-worker/README.md#configure-the-simulator-http-api) lists the overrides.
 - The API is local-only and assumes trusted local users, scripts, and a managed Docker engine. An unresolved container record holds an admission slot until ownership and cleanup can be verified. Docker daemon restart and host power-loss recovery remain unverified.
-- Component 4 passed **515 tests** with no failures or skips. See the [Docker acceptance setup](../infrastructure/ngwi-worker/README.md#docker-acceptance-tests) and [Component 4 checkpoint](progress.md#completed-checkpoint--step-412).
+- Component 4 passed **515 tests** with no failures or skips. See the [Docker acceptance setup](../infrastructure/bank-connectivity-worker/README.md#docker-acceptance-tests) and [Component 4 checkpoint](progress.md#completed-checkpoint--step-412).
 
-To repeat the full regression, configure `MOCK_BANK_IT_BASE_URL` for a dedicated local HTTP Mock Bank and the `NGWI_DOCKER_IT_*` settings for a separate HTTPS instance. Both profiles switch layouts.
+To repeat the full regression, configure `MOCK_BANK_IT_BASE_URL` for a dedicated local HTTP Mock Bank and the `BCR_DOCKER_IT_*` settings for a separate HTTPS instance. Both profiles switch layouts.
 
 ```sh
 ./mvnw -Pmock-bank-it,docker-it clean verify
@@ -215,17 +215,17 @@ To repeat the full regression, configure `MOCK_BANK_IT_BASE_URL` for a dedicated
 
 HintSDK captures HTML evidence at login, accounts, and transaction operation hooks before the relevant page closes. It captures the login form before navigation to accounts. An isolated Playwright selector strips text, values, URLs, and active content in Chromium. It preserves reviewed selector literals and uses keyed aliases for other eligible tokens. Java validates the sanitized structure and computes its SHA-256 hash.
 
-Standalone evidence is opt-in. The managed launcher already configures it for matching worker and simulator builds. For a standalone configuration, use the matching pinned artifacts and put the following settings in private runtime configuration. Supply `NGWI_EVIDENCE_ALIAS_KEY` separately as a stable, private 32-byte hex key.
+Standalone evidence is opt-in. The managed launcher already configures it for matching worker and runtime builds. For a standalone configuration, use the matching pinned artifacts and put the following settings in private runtime configuration. Supply `BCR_EVIDENCE_ALIAS_KEY` separately as a stable, private 32-byte hex key.
 
 ```properties
-ngwi.runtime.evidence.enabled=true
-ngwi.runtime.evidence.alias-key=${NGWI_EVIDENCE_ALIAS_KEY}
-ngwi.runtime.evidence.trusted-selectors=loginForm,sign-in-form,accountsList,transactionsTable
-ngwi.runtime.evidence.capture-timeout=100ms
-ngwi.runtime.evidence.success-interval=1h
+bcr.runtime.evidence.enabled=true
+bcr.runtime.evidence.alias-key=${BCR_EVIDENCE_ALIAS_KEY}
+bcr.runtime.evidence.trusted-selectors=loginForm,sign-in-form,accountsList,transactionsTable
+bcr.runtime.evidence.capture-timeout=100ms
+bcr.runtime.evidence.success-interval=1h
 ```
 
-Success sampling is independent per bank, script version, artifact digest, and operation. Failures bypass sampling and take priority within the run budget. The worker returns sanitized projections through authenticated IPC. NGWI validates them, verifies container cleanup, and puts accepted snapshots in a bounded in-memory handoff for `RunSupervisor.drainSnapshots()`. REST responses retain their banking payloads.
+Success sampling is independent per bank, script version, artifact digest, and operation. Failures bypass sampling and take priority within the run budget. The worker returns sanitized projections through authenticated IPC. BCR validates them, verifies container cleanup, and puts accepted snapshots in a bounded in-memory handoff for `RunSupervisor.drainSnapshots()`. REST responses retain their banking payloads.
 
 Capture is best effort. A stalled Playwright driver can consume time the scrape needs, and a crash before result delivery can lose evidence. In-memory sampling and undrained evidence reset on simulator restart. A full handoff can drop a batch. See the [HintSDK architecture](architecture.md#hintsdk-html-evidence).
 
@@ -233,19 +233,19 @@ The final regression passed **532 tests** with no failures or skips, including n
 
 ## Component 6 · Redis distributed snapshot sampling
 
-The standalone in-memory sampler is the default. The managed stack enables Redis sampling. To share success sampling across standalone simulator instances, enable [HintSDK evidence](#component-5--hintsdk), start the local Redis service, and add these settings to the ignored `.local/ngwi.properties` file.
+The standalone in-memory sampler is the default. The managed stack enables Redis sampling. To share success sampling across standalone runtime instances, enable [HintSDK evidence](#component-5--hintsdk), start the local Redis service, and add these settings to the ignored `.local/ngwi.properties` file.
 
 ```sh
 docker compose -f infrastructure/compose.yaml up -d --wait redis
 ```
 
 ```properties
-ngwi.runtime.evidence.sampler=redis
-ngwi.runtime.evidence.redis.host=127.0.0.1
-ngwi.runtime.evidence.redis.port=6380
-ngwi.runtime.evidence.redis.namespace=local
-ngwi.runtime.evidence.redis.connect-timeout=100ms
-ngwi.runtime.evidence.redis.command-timeout=75ms
+bcr.runtime.evidence.sampler=redis
+bcr.runtime.evidence.redis.host=127.0.0.1
+bcr.runtime.evidence.redis.port=6380
+bcr.runtime.evidence.redis.namespace=local
+bcr.runtime.evidence.redis.connect-timeout=100ms
+bcr.runtime.evidence.redis.command-timeout=75ms
 ```
 
 Simulators coordinate when they use the same Redis instance and namespace. Only the simulator connects to Redis. The one-hour default cooldown starts at handoff acceptance in memory mode and at verified storage acknowledgment in storage mode. Redis outages can suppress new success captures. Failure capture remains eligible, and Redis waits share a 150 ms cap within the run deadline.
@@ -256,9 +256,9 @@ The final regression passed **549 tests** with zero failures or skips, including
 
 ## Component 7 · Snapshot storage
 
-The private snapshot service stores sanitized HTML by content hash in MinIO and observation metadata in PostgreSQL. NGWI can publish through an opt-in, bounded local spool without adding storage I/O to the banking request. The default delivery mode remains in memory. See the [storage setup and simulator configuration](../snapshot-service/README.md).
+The private snapshot service stores sanitized HTML by content hash in MinIO and observation metadata in PostgreSQL. BCR can publish through an opt-in, bounded local spool without adding storage I/O to the banking request. The default delivery mode remains in memory. See the [storage setup and simulator configuration](../snapshot-service/README.md).
 
-Component 7 is complete. [`./dev.sh up`](#start-ngwi-locally) prepares the managed local stack, and `./dev.sh test` exercises it in a separate Compose project. The final Step 7.5 gate passed **20 focused automation tests**, **573 full-regression tests** with zero failures or skips, and the live smoke test. Manual verification confirmed artifact hot reload without an NGWI restart, worker image reuse after a smoke run, and preservation of existing evidence through a controlled restart. See the [completed checkpoint](progress.md#completed-checkpoint--step-75).
+Component 7 is complete. [`./dev.sh up`](#start-bcr-locally) prepares the managed local stack, and `./dev.sh test` exercises it in a separate Compose project. The final Step 7.5 gate passed **20 focused automation tests**, **573 full-regression tests** with zero failures or skips, and the live smoke test. Manual verification confirmed artifact hot reload without an BCR restart, worker image reuse after a smoke run, and preservation of existing evidence through a controlled restart. See the [completed checkpoint](progress.md#completed-checkpoint--step-75).
 
 The developer workflow targets ARM64 Docker Desktop. Each project builds its initial worker images and then reuses verified image IDs while inputs remain unchanged. Keep the private state directory with its named volumes. Smoke tests remove their bridges but retain state and named volumes for inspection. The pinned MinIO Community image is for isolated synthetic testing. Persistence was verified through a controlled restart. Physical power-loss recovery and Redis failover remain unverified.
 

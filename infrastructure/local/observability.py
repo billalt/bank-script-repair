@@ -35,7 +35,7 @@ def scrape_config(stack):
     jobs = ["global:", "  scrape_interval: 5s", "  scrape_timeout: 4s", "scrape_configs:"]
     targets = [("collector", "collector:9464", "/metrics"), ("prometheus", "127.0.0.1:9090", "/metrics")]
     targets += [(service, f"host.docker.internal:{stack.ports[service]}", "/internal/v1/telemetry/live")
-                for service in ("ngwi", "snapshot", "incident")]
+                for service in ("bcr", "snapshot", "incident")]
     targets += [(name, f"host.docker.internal:{stack.ports[service]}", "/internal/v1/telemetry/metrics")
                 for name,service in (("workflow","incident"),("gateway","dashboard"))]
     for service, address, path in targets:
@@ -67,12 +67,16 @@ def start(stack, enable=False):
         file.chmod(0o600)
     config_path = stack.state / "c19-prometheus.yaml"
     content = scrape_config(stack)
-    if not config_path.exists() or config_path.read_text() != content:
+    previous = config_path.read_text() if config_path.exists() else None
+    if previous != content:
         config_path.write_text(content)
         # Prometheus runs unprivileged. This manifest contains only local addresses.
         config_path.chmod(0o644)
     (stack.state / "telemetry").mkdir(mode=0o700, exist_ok=True)
     compose(stack, config, "up", "-d", "--pull", "never", timeout=60)
+    if previous is not None and previous != content:
+        # The mounted scrape file changed while the existing container kept its configuration.
+        compose(stack, config, "kill", "-s", "HUP", "prometheus", timeout=15)
     deadline = monotonic() + 12
     while True:
         try:

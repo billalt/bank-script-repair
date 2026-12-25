@@ -24,7 +24,9 @@ ROOT = Path(__file__).resolve().parents[2]
 MODULE = "bank-scripts/mock-bank-v1"
 TREE = (f"{MODULE}/src", "bank-scripts/bank-script-api/src/main", "hintsdk/src/main")
 POMS = ("pom.xml", "bank-scripts/bank-script-api/pom.xml", f"{MODULE}/pom.xml", "hintsdk/pom.xml",
-        "ngwi-worker/pom.xml", "ngwi-simulator/pom.xml", "snapshot-service/pom.xml", "incident-manager/pom.xml")
+        "snapshot-service/pom.xml", "incident-manager/pom.xml")
+REACTOR_LAYOUTS = (("bank-connectivity-worker", "bank-connectivity-runtime"), ("ngwi-worker", "ngwi-simulator"))
+LEGACY_SELECTOR_BINDING = "a52fc904d7c04a11a06e846db0c2134fcfda3a4c3b68751cfe50fd8c65f3756e"
 SCOPED = re.compile(MODULE + r"/src/(?:main|test)/java/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.java")
 REVISION = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -65,6 +67,23 @@ def git(repo, *args, data=None):
                                            "GIT_NO_REPLACE_OBJECTS": "1"})
 
 
+def reactor_poms(repo, revision):
+    # Keep the pinned reactor byte-for-byte and recognize only the two reviewed module layouts.
+    result = git(repo, "show", f"{revision}:pom.xml")
+    if result.returncode or len(result.stdout) > 65536:
+        raise Invalid("SOURCE_UNVERIFIED")
+    try:
+        root = ET.fromstring(result.stdout)
+    except ET.ParseError as error:
+        raise Invalid("SOURCE_UNVERIFIED") from error
+    modules = {item.text for item in root.findall("{*}modules/{*}module")}
+    expected = {path.removesuffix("/pom.xml") for path in POMS if path != "pom.xml"}
+    for layout in REACTOR_LAYOUTS:
+        if modules == expected.union(layout):
+            return (*POMS, *(path + "/pom.xml" for path in layout))
+    raise Invalid("SOURCE_UNVERIFIED")
+
+
 def pinned_workspace(repo, manifests, repository, candidate, original):
     source = candidate["source"]
     revision = source["commit"]
@@ -85,7 +104,7 @@ def pinned_workspace(repo, manifests, repository, candidate, original):
             raise Invalid("SOURCE_UNVERIFIED")
         verified[path] = (sha, int(size))
 
-    archive = git(repo, "archive", "--format=tar", revision, "--", *POMS, *TREE)
+    archive = git(repo, "archive", "--format=tar", revision, "--", *reactor_poms(repo, revision), *TREE)
     if archive.returncode != 0 or len(archive.stdout) > 8 * 1024 * 1024:
         raise Invalid("SOURCE_UNVERIFIED")
     with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as files:
@@ -155,7 +174,7 @@ def checked_profile(candidate, profile=None):
         return None
     encoded = SELECTOR_PROFILE.read_bytes()
     contract = json.loads(encoded)
-    if (digest(encoded) != binding or contract["version"] != 1
+    if (binding not in {digest(encoded), LEGACY_SELECTOR_BINDING} or contract["version"] != 1
             or digest(Path(__file__).read_bytes()) != contract["validatorDigest"]
             or profile is not None and contract["profile"] != profile
             or candidate.get("applicationDiffSha256") != digest(

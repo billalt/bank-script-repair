@@ -49,23 +49,23 @@ export SNAPSHOT_STORAGE_IT=true
 
 ## Simulator delivery
 
-Enable snapshot evidence in the simulator as usual, then add these settings to the ignored local NGWI configuration. Supply the same token to both services from private configuration and use the same trusted selector list. The storage endpoint must use a literal loopback address. Use a dedicated spool path on a local POSIX filesystem that supports atomic rename and directory sync.
+Enable snapshot evidence in the simulator as usual, then add these settings to the ignored local BCR configuration. Supply the same token to both services from private configuration and use the same trusted selector list. The storage endpoint must use a literal loopback address. Use a dedicated spool path on a local POSIX filesystem that supports atomic rename and directory sync.
 
 ```properties
-ngwi.runtime.evidence.delivery=storage
-ngwi.runtime.evidence.storage.directory=.local/ngwi-snapshot-spool
-ngwi.runtime.evidence.storage.endpoint=http://127.0.0.1:8082/internal/v1/snapshots
-ngwi.runtime.evidence.storage.token=${SNAPSHOT_API_TOKEN}
-ngwi.runtime.evidence.storage.max-bytes=268435456
-ngwi.runtime.evidence.storage.retention=24h
-ngwi.runtime.evidence.storage.queue-capacity=16
-ngwi.runtime.evidence.storage.senders=2
-ngwi.runtime.evidence.storage.request-timeout=12s
+bcr.runtime.evidence.delivery=storage
+bcr.runtime.evidence.storage.directory=.local/ngwi-snapshot-spool
+bcr.runtime.evidence.storage.endpoint=http://127.0.0.1:8082/internal/v1/snapshots
+bcr.runtime.evidence.storage.token=${SNAPSHOT_API_TOKEN}
+bcr.runtime.evidence.storage.max-bytes=268435456
+bcr.runtime.evidence.storage.retention=24h
+bcr.runtime.evidence.storage.queue-capacity=16
+bcr.runtime.evidence.storage.senders=2
+bcr.runtime.evidence.storage.request-timeout=12s
 ```
 
 With no delivery mode configured, the in-process handoff remains the default. In storage mode the simulator replays published entries with their original IDs. Timeouts and retryable responses use exponential backoff with jitter. Permanent responses move files to the `.rejected` suffix until the same retention limit. Queue pressure and expired unsent files can drop evidence. Banking outcomes remain independent of storage. A storage acknowledgment starts the success cooldown only while the original reservation is still live.
 
-To include the worker-to-storage case in the simulator's [Docker acceptance tests](../infrastructure/ngwi-worker/README.md#docker-acceptance-tests), supply `NGWI_STORAGE_IT_ENDPOINT`, `SNAPSHOT_API_TOKEN`, and the running Redis port in `NGWI_STORAGE_IT_REDIS_PORT` (defaults to 6380). Use an isolated storage database and bucket for acceptance runs.
+To include the worker-to-storage case in the simulator's [Docker acceptance tests](../infrastructure/bank-connectivity-worker/README.md#docker-acceptance-tests), supply `BCR_STORAGE_IT_ENDPOINT`, `SNAPSHOT_API_TOKEN`, and the running Redis port in `BCR_STORAGE_IT_REDIS_PORT` (defaults to 6380). Use an isolated storage database and bucket for acceptance runs.
 
 ## Kafka intake and outbox
 
@@ -78,15 +78,15 @@ Deduplicate output by `eventId`. If acknowledgment is uncertain or the publisher
 Configure a shared Redis receipt group for replicas that use the same sampling namespace and cooldown. Give each simulator process a separate private spool directory. Use a local POSIX filesystem with atomic rename and directory sync.
 
 ```properties
-ngwi.runtime.evidence.enabled=true
-ngwi.runtime.evidence.sampler=redis
-ngwi.runtime.evidence.delivery=kafka
-ngwi.runtime.evidence.kafka.bootstrap-servers=127.0.0.1:19092
-ngwi.runtime.evidence.kafka.receipt-group=ngwi-snapshot-receipts-local
-ngwi.runtime.evidence.kafka.spool.directory=.local/ngwi-kafka-spool
-ngwi.runtime.evidence.kafka.spool.max-bytes=268435456
-ngwi.runtime.evidence.kafka.spool.max-files=4096
-ngwi.runtime.evidence.kafka.spool.retention=24h
+bcr.runtime.evidence.enabled=true
+bcr.runtime.evidence.sampler=redis
+bcr.runtime.evidence.delivery=kafka
+bcr.runtime.evidence.kafka.bootstrap-servers=127.0.0.1:19092
+bcr.runtime.evidence.kafka.receipt-group=ngwi-snapshot-receipts-local
+bcr.runtime.evidence.kafka.spool.directory=.local/ngwi-kafka-spool
+bcr.runtime.evidence.kafka.spool.max-bytes=268435456
+bcr.runtime.evidence.kafka.spool.max-files=4096
+bcr.runtime.evidence.kafka.spool.retention=24h
 ```
 
 Omit the spool settings for memory-only Kafka delivery. Persist the spool directory across restarts if you need recovery. It prioritizes failures on replay and can discard pending successes to admit failures under pressure. An interrupted process can lose records that have yet to reach Kafka or a synced spool file. Kafka acknowledgment removes the spool file. A matching durable-storage receipt starts the cooldown only while its original Redis reservation still owns the lease.
@@ -110,7 +110,7 @@ SNAPSHOT_KAFKA_IT=true SNAPSHOT_STORAGE_IT=true ./mvnw -pl snapshot-service -am 
   -Dit.test=SnapshotKafkaIT,SnapshotStorageIT -Dfailsafe.failIfNoSpecifiedTests=false
 ```
 
-The [Docker acceptance suite](../infrastructure/ngwi-worker/README.md#docker-acceptance-tests) also covers the simulator spool and Redis cooldown through a running Kafka-enabled Snapshot Service. Supply `NGWI_STORAGE_IT_ENDPOINT` and `SNAPSHOT_API_TOKEN` for that service and pass `-Dngwi.kafka.worker.it.bootstrap` for its Kafka broker and `-Dngwi.redis.it.port` for the isolated test Redis. Give the synthetic receipt tests (`ngwi.kafka.it.bootstrap`) a separate broker so the service's real receipts cannot satisfy them.
+The [Docker acceptance suite](../infrastructure/bank-connectivity-worker/README.md#docker-acceptance-tests) also covers the simulator spool and Redis cooldown through a running Kafka-enabled Snapshot Service. Supply `BCR_STORAGE_IT_ENDPOINT` and `SNAPSHOT_API_TOKEN` for that service and pass `-Dbcr.kafka.worker.it.bootstrap` for its Kafka broker and `-Dbcr.redis.it.port` for the isolated test Redis. Give the synthetic receipt tests (`bcr.kafka.it.bootstrap`) a separate broker so the service's real receipts cannot satisfy them.
 
 ## Production operations
 
@@ -125,11 +125,11 @@ spring.kafka.properties[ssl.truststore.type]=PKCS12
 spring.kafka.properties[ssl.truststore.password]=${SNAPSHOT_KAFKA_TRUSTSTORE_PASSWORD}
 ```
 
-For NGWI, set the corresponding keys in `ngwi.runtime.evidence.kafka.security-properties` using brackets around each Kafka key, such as `ngwi.runtime.evidence.kafka.security-properties[security.protocol]=SASL_SSL`. Give redrive its own private properties file. Mount trust material and inject credentials into the host service process from secret storage. Keep these out of command-line arguments, worker containers, snapshot files, and source control. The local Kafka and Redis Compose services use loopback plaintext. Deploy the standalone Redis sampler over a trusted private connection. Redis TLS and AUTH are outside the sampler's current configuration.
+For BCR, set the corresponding keys in `bcr.runtime.evidence.kafka.security-properties` using brackets around each Kafka key, such as `bcr.runtime.evidence.kafka.security-properties[security.protocol]=SASL_SSL`. Give redrive its own private properties file. Mount trust material and inject credentials into the host service process from secret storage. Keep these out of command-line arguments, worker containers, snapshot files, and source control. The local Kafka and Redis Compose services use loopback plaintext. Deploy the standalone Redis sampler over a trusted private connection. Redis TLS and AUTH are outside the sampler's current configuration.
 
 Give application identities the following Kafka permissions. Grant topic `Describe` as needed by the broker and grant cluster `IdempotentWrite` for the idempotent producer identities when required by its ACL policy. Provisioning and retention changes belong to the broker administrator. [Kafka authorization reference](https://kafka.apache.org/42/security/authorization-and-acls/)
 
-- **NGWI** writes the observed topic and reads the stored topic with its receipt group.
+- **BCR** writes the observed topic and reads the stored topic with its receipt group.
 - **Snapshot Service** reads the observed topic with its ingestion group and writes the stored, failure-stored, and DLQ topics.
 - **Redrive operator** reads the DLQ and observed topics and writes the observed topic. Redrive uses direct assignment, so it requires no application consumer-group permission.
 - **Monitoring** reads topic metadata, end offsets, and the two groups' committed offsets using a separate read-only principal. Restrict access to original observation payloads and to source coordinates on the DLQ.
@@ -143,9 +143,9 @@ WHERE sent_at IS NULL
 GROUP BY topic;
 ```
 
-NGWI registers `ngwi.snapshot.kafka.queue.depth`, `ngwi.snapshot.kafka.dropped`, and `ngwi.snapshot.kafka.unconfirmed`. The latter counts send attempts whose acknowledgment was uncertain. A later replay can still succeed. To collect these through Actuator, explicitly enable `management.endpoint.metrics.access=read-only` and include `metrics` in `management.endpoints.web.exposure.include` on a private, access-controlled interface. The default exposure is health only. Alert on sustained queue saturation, increasing drop counts, and spool occupancy approaching either limit. Keep separate gauges for the file count and the byte count.
+BCR registers `ngwi.snapshot.kafka.queue.depth`, `ngwi.snapshot.kafka.dropped`, and `ngwi.snapshot.kafka.unconfirmed`. The latter counts send attempts whose acknowledgment was uncertain. A later replay can still succeed. To collect these through Actuator, explicitly enable `management.endpoint.metrics.access=read-only` and include `metrics` in `management.endpoints.web.exposure.include` on a private, access-controlled interface. The default exposure is health only. Alert on sustained queue saturation, increasing drop counts, and spool occupancy approaching either limit. Keep separate gauges for the file count and the byte count.
 
-The Kafka ingestion listener processes one record per poll and advances its offset after the storage transaction or DLQ acknowledgment. A retryable failure backs off for two to four seconds before redelivery. NGWI uses a bounded sender pool and a 64-record default queue. The outbox claims one row at a time with a 30-second lease, waits at most 11 seconds for publication acknowledgment after the send call, and delays a failed claim for five seconds. These limits bound individual attempts. Kafka and PostgreSQL can still retain an accumulating backlog when downstream capacity stays below the incoming rate.
+The Kafka ingestion listener processes one record per poll and advances its offset after the storage transaction or DLQ acknowledgment. A retryable failure backs off for two to four seconds before redelivery. BCR uses a bounded sender pool and a 64-record default queue. The outbox claims one row at a time with a 30-second lease, waits at most 11 seconds for publication acknowledgment after the send call, and delays a failed claim for five seconds. These limits bound individual attempts. Kafka and PostgreSQL can still retain an accumulating backlog when downstream capacity stays below the incoming rate.
 
 The measured [Gate 4 results](../docs/architecture.md#gate-4-measurements) separate throughput testing from the TLS and ACL functional checks. Choose Kafka retention from expected lag and traffic skew, and compare the oldest outstanding record with the replay window.
 

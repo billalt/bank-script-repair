@@ -1,6 +1,6 @@
 # Mock bank
 
-Mock Bank is a FastAPI service managed with uv. It requires Python 3.12 and serves a test login page and a health endpoint on localhost port 8081. Port 8080 is reserved for the future NGWI Simulator.
+Mock Bank is a FastAPI service managed with uv. It requires Python 3.12 and serves a test login page and a health endpoint on localhost port 8081. The managed Bank Connectivity Runtime uses its own loopback port.
 
 ## Start the service
 
@@ -50,7 +50,7 @@ Both methods return a JSON object containing the active `version`. Subsequent pa
 
 - The active layout is shared by every session in a worker. Run layout-switching scenarios sequentially, or start a separate Mock Bank process on a different loopback port for each concurrent scenario.
 - The service uses one synthetic demo user and fixed account and transaction fixtures. The displayed balances and transactions are read-only.
-- The Java NGWI Simulator is a Maven scaffold. The Python tests verify the HTTP and selector contracts. Java scraper integration and end-to-end verification are pending.
+- The Python tests verify the HTTP and selector contracts. The root offline demo exercises the Java runtime and the full evidence and repair workflow.
 
 ## Layout V1 to V2 selectors
 

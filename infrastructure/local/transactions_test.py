@@ -45,8 +45,8 @@ class TransactionsStack(DemoStack):
         if name == "incident" and self.github_repository:
             environment = {**environment, "INCIDENT_REVIEW_PUBLICATION_MODE": "GITHUB",
                            "INCIDENT_REVIEW_PUBLICATION_REPOSITORY": self.github_repository}
-        if name == "ngwi":
-            environment = {**environment, "NGWI_RUNTIME_EVIDENCE_SUCCESS_INTERVAL": "1s"}
+        if name == "bcr":
+            environment = {**environment, "BCR_RUNTIME_EVIDENCE_SUCCESS_INTERVAL": "1s"}
         super().start(name, command, environment, inputs, cwd)
 
 
@@ -158,7 +158,7 @@ async def prepare(stack, embedding, diagnosis, prior=None):
 
 
 def approve_and_publish(stack, incident, candidate, status):
-    require(stack.isolated and stack.project.startswith("ngwi-test-"), "Synthetic approval requires an isolated stack")
+    require(stack.isolated and stack.project.startswith("bcr-test-"), "Synthetic approval requires an isolated stack")
     port = stack.ports["incident"]
     reviewer = Client(port, stack.workflow["INCIDENT_REVIEW_REVIEWERS"].split(":", 1)[1])
     detail = reviewer.call(candidate)
@@ -290,7 +290,7 @@ async def verify(stack, info):
                 and stack.db(f"SELECT count(*) FROM investigation_turn WHERE job_id='{uuid.UUID(unsupported)}'") == "0",
                 "The mismatched capture pair did not fail closed before reservation")
         info["incompatibleBaseline"] = blocked["reason"]
-        require(installed in parse(stack.url("ngwi") + "/api/v1/scripts"), "The repair unexpectedly changed activation")
+        require(installed in parse(stack.url("bcr") + "/api/v1/scripts"), "The repair unexpectedly changed activation")
         info["observability"] = observability_verify.verify_demo(
             stack, incident, run, stack.state / "observability-report.json")
         ports = stack.observability_ports
@@ -315,7 +315,7 @@ def main():
     args = parser.parse_args()
     os.environ["INCIDENT_EMBEDDING_DIR"] = str(resolve_embedding_model_dir(
         os.environ.get("INCIDENT_EMBEDDING_DIR") or ROOT / ".local" / "embedding-models" / REVISION))
-    project = "ngwi-test-" + secrets.token_hex(5)
+    project = "bcr-test-" + secrets.token_hex(5)
     state = ROOT / ".local" / project
     state.mkdir(mode=0o700, parents=True)
     info = {"status": "FAIL", "mode": "offline", "paidLlmCalls": 0, "paidEmbeddingCalls": 0}

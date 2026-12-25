@@ -4,7 +4,7 @@ C12 accepts a persisted C11.3 candidate through Incident Manager. Configure the 
 
 The operator posts `{"profile":"SELECTOR"}`, `{"profile":"MULTI_FILE"}`, `{"profile":"PAGINATION"}`, or `{"profile":"ACCOUNTS"}` to `/internal/v1/validation/{repairJob}/submit` and reads `/internal/v1/validation/{repairJob}/status`. The trusted operator selects the scenario. Repeated submission of the same candidate and profile returns the existing job. The worker credential only claims and finalizes validation work. A successful final report sets `approvalEligible`.
 
-Build the two local images from the repository root. `ngwi-worker:base` is the existing local Java/Playwright worker image. Pass a compatible installed image with `--build-arg WORKER_IMAGE=...` when needed. The trusted image preparation can fetch locked Mock Bank dependencies and Maven artifacts. Candidate execution uses the already-built images and Maven's offline mode.
+Build the two local images from the repository root. `bank-connectivity-worker:base` is the existing local Java/Playwright worker image. Pass a compatible installed image with `--build-arg WORKER_IMAGE=...` when needed. The trusted image preparation can fetch locked Mock Bank dependencies and Maven artifacts. Candidate execution uses the already-built images and Maven's offline mode.
 
 ```sh
 docker build -f infrastructure/validation/MockBank.Dockerfile -t c12-mock-bank:local .

@@ -143,7 +143,7 @@ final class JavaRepairWorkspace {
                     digest(file.proposed()))).toList());
             if (task.validationProfileDigest() != null) {
                 var binding = evidence.reviewedValidation(pin);
-                if (!binding.digest().equals(task.validationProfileDigest()))
+                if (!binding.matches(task.validationProfileDigest()))
                     throw new DecisionRejected(Diagnostic.REPAIR_SUBMISSION_INVALID);
                 if (!binding.contract().diff().isEmpty()) {
                     changes.add(binding.contract().file());

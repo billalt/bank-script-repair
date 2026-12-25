@@ -46,4 +46,4 @@ The child driver runs with `DEBUG`, `DEBUG_FILE`, `PWDEBUG`, `PWDEBUGIMPL`, `NOD
 
 `BankScriptConfig` bounds Chromium launch, navigation and login network waits, and selector actions. Playwright Java 1.65.1 has no configurable timeout for `Playwright.create()`, browser context or page creation, or synchronous resource shutdown. A driver stall during one of these lifecycle calls can therefore exceed the configured timeouts.
 
-Handling Playwright lifecycle stalls remains deferred to Component 4 (NGWI Simulator), which will enforce an overall script execution deadline and provide process isolation.
+Handling Playwright lifecycle stalls remains deferred to Component 4 (Bank Connectivity Runtime), which will enforce an overall script execution deadline and provide process isolation.

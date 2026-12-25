@@ -50,8 +50,8 @@ def verify_demo(stack, incident, run, report_path):
     wait(lambda: dashboard_ids <= {item["uid"] for item in get(grafana + "/api/search")})
     root = wait(lambda: get(jaeger + "/api/traces/" + trace)["data"])
     if not any(span["operationName"] == "script.execute" for span in root[0]["spans"]):
-        raise RuntimeError("The NGWI execution root span is absent")
-    linked = wait(lambda: [span for span in service_spans(jaeger,"ngwi","kafka.publish")
+        raise RuntimeError("The BCR execution root span is absent")
+    linked = wait(lambda: [span for span in service_spans(jaeger,"bcr","kafka.publish")
                            if any(ref["traceID"] == trace for ref in span["references"])])
     producer = linked[0]["traceID"]
     consumer = wait(lambda: [span for span in service_spans(jaeger, "snapshot", "kafka.evidence.consume")
@@ -77,7 +77,7 @@ def verify_demo(stack, incident, run, report_path):
     spans = wait(lambda: query(prometheus, "repair_workflow_calls_total"))
     assert all(not any(re.search(r"(trace|span)_id|entity|operational_id", key) for key in m["metric"])
                for m in spans)
-    log_path = Path(stack.state / "telemetry/ngwi.jsonl")
+    log_path = Path(stack.state / "telemetry/bcr.jsonl")
     logs = [json.loads(line) for line in log_path.read_text().splitlines()]
     matching_log = next(item for item in logs if item["event"] == "script.result" and item.get("entity_uuid") == run)
     assert matching_log["operational_id"].startswith("RUN")
