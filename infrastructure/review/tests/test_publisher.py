@@ -9,7 +9,7 @@ from unittest.mock import patch as mock_patch
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(HERE), str(HERE.parent / "validation" / "tests")]
-from publisher import ApiError, GitHubPulls, LocalPulls, PublishError, ROOT, git, github_token, publish
+from publisher import ApiError, GitHubPulls, LocalPulls, PublishError, ROOT, git, github_token, publish, run
 from mock_github import MockGitHub
 sys.path.insert(0, str(HERE.parent / "local"))
 from dev import publication_configuration
@@ -53,6 +53,27 @@ class PublisherTest(unittest.TestCase):
         repository = "test-owner/repairs"
         self.claim["approval"].update(publicationMode="GITHUB", publicationRepository=repository)
         return MockGitHub(repository, self.remote, lose_create_response=True)
+
+    def test_verify_outage_defers_without_marking_stale_or_creating_refs(self):
+        mock = self.github_claim()
+
+        def outage():
+            raise ApiError(503)
+
+        with self.assertRaises(ApiError) as error:
+            self.run_github(mock, outage)
+        self.assertEqual(503, error.exception.status)
+        self.assertEqual([], mock.requests)
+        self.assertFalse(git(self.remote, "for-each-ref", "refs/heads/repair", "refs/heads/repair-base"))
+
+    def test_poll_recovers_after_unavailable_api_and_exits_on_bad_credentials(self):
+        with mock_patch("publisher.publish_one", side_effect=[
+            ApiError(503), None, ApiError(401)
+        ]) as work, mock_patch("publisher.sleep") as pause:
+            with self.assertRaisesRegex(ApiError, "401"):
+                run(None, {})
+            self.assertEqual(3, work.call_count)
+            self.assertEqual([2, 2], [call.args[0] for call in pause.call_args_list])
 
     def test_github_creates_pinned_review_base_and_reconciles_lost_response(self):
         mock = self.github_claim()

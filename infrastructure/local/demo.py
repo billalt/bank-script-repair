@@ -32,7 +32,7 @@ sys.path[:0] = [str(ROOT / "infrastructure" / part) for part in ("review", "vali
 sys.path.append(str(ROOT / "ai-platform/tests"))
 from investigation_comparison import usage_usd
 from publisher import LocalPulls, PublishError, git, publish_one
-from review import Client
+from review import ApiError, Client
 from managed_transport import request as validation_request
 from worker import POMS, TREE, expected_snapshot
 from managed_worker import validate
@@ -649,15 +649,34 @@ def workflow(stack, report, live, cleanup):
                         raise PublishError("GITHUB_FAILED")
                     return super().open(branch, commit, marker, title, body)
             pulls = FailFirstPull(root / "pulls.json")
-            failed_publication = publish_one(publisher, {"repo": ROOT, "manifests": stack.release,
-                                                         "repository": "bank-script-repair", "remote": str(remote),
-                                                         "pulls": pulls})
+            publishing = {"repo": ROOT, "manifests": stack.release, "repository": "bank-script-repair",
+                          "remote": str(remote), "pulls": pulls}
+            if not live:
+                class UnavailableVerification(Client):
+                    def call(self, path="", **options):
+                        if path.endswith("/verify"):
+                            raise ApiError(503)
+                        return super().call(path, **options)
+
+                unavailable = UnavailableVerification(stack.ports["incident"],
+                                                      stack.workflow["INCIDENT_REVIEW_PUBLISHER_TOKEN"])
+                try:
+                    publish_one(unavailable, publishing)
+                except ApiError as error:
+                    require(error.status == 503, "Unexpected publisher API failure")
+                else:
+                    raise RuntimeError("Publisher did not defer an unavailable approval check")
+                require(stack.db(f"SELECT publication_state FROM patch_review WHERE job_id='{uuid.UUID(candidate)}'")
+                        == "RUNNING" and not git(remote, "for-each-ref", "refs/heads/repair"),
+                        "Transient verification created a repair ref or consumed the approval")
+                stack.db(f"UPDATE patch_review SET publication_until=clock_timestamp()-interval '1 second' "
+                         f"WHERE job_id='{uuid.UUID(candidate)}' AND publication_state='RUNNING'")
+                info["verificationOutage"] = "reclaimed after lease expiry"
+            failed_publication = publish_one(publisher, publishing)
             require(failed_publication is not None and failed_publication["publicationState"] == "FAILED",
                     "The controlled fake publication failure was not persisted")
             run_dashboard_browser(stack, "publication-retry", candidate, incident, detail["candidateHash"])
-            published = publish_one(publisher, {"repo": ROOT, "manifests": stack.release,
-                                                "repository": "bank-script-repair", "remote": str(remote),
-                                                "pulls": pulls})
+            published = publish_one(publisher, publishing)
             require(published is not None and published["publicationState"] == "PUBLISHED",
                     "The retried local Git publication did not complete")
             commit, branch = published["commit"], published["branch"]

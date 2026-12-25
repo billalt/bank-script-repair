@@ -271,11 +271,15 @@ def publish(claim, repo, manifests, repository, remote, pulls, verify, network_e
             except PublishError as error:
                 raise PublishError(str(error), commit) from error
             except ApiError as error:
-                raise PublishError("STALE", commit) from error
+                if error.status == 409:
+                    raise PublishError("STALE", commit) from error
+                raise
     except (Invalid, OSError, ValueError) as error:
         raise PublishError("PATCH_INVALID") from error
     except ApiError as error:
-        raise PublishError("STALE") from error
+        if error.status == 409:
+            raise PublishError("STALE") from error
+        raise
 
 
 def publish_one(api, config):
@@ -323,6 +327,29 @@ def github_token(path):
         raise ValueError("Use a private, owner-only GitHub token file with one token") from error
 
 
+def run(api, config, *, once=False):
+    deferred = False
+    while True:
+        try:
+            result = publish_one(api, config)
+        except ApiError as error:
+            if once or not (error.retryable or error.status == 409):
+                raise
+            if not deferred:
+                print(f"Publication polling deferred (API status {error.status})", flush=True)
+            deferred = True
+            sleep(2)
+            continue
+        deferred = False
+        if result is not None:
+            print(json.dumps({key: result[key] for key in ("publicationState", "branch", "commit", "prUrl", "error")}),
+                  flush=True)
+        if once:
+            return
+        if result is None:
+            sleep(2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=ROOT)
@@ -362,15 +389,7 @@ def main():
     config = {"repo": args.repo.resolve(strict=True), "manifests": args.manifests.resolve(strict=True),
               "repository": args.repository, "remote": remote, "pulls": pulls, "network_env": net,
               "mode": args.publication_mode, "destination": args.github_repository}
-    while True:
-        result = publish_one(api, config)
-        if result is not None:
-            print(json.dumps({key: result[key] for key in ("publicationState", "branch", "commit", "prUrl", "error")}),
-                  flush=True)
-        if args.once:
-            return
-        if result is None:
-            sleep(2)
+    run(api, config, once=args.once)
 
 
 if __name__ == "__main__":

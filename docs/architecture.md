@@ -828,6 +828,8 @@ The publisher reapplies the attested patch in a disposable checkout and creates 
 
 The POC assumes trusted local operators, a local attested source repository, and one Git destination per publisher. GitHub and PostgreSQL have separate transaction boundaries. An external branch or PR can already exist if activation changes during a remote request. The publisher rechecks before creating each branch and the PR, and records stale finalization without granting further publication eligibility. The C12 profiles remain synthetic, and the fake adapter verifies retry behavior without creating real GitHub branches or pull requests.
 
+The managed validator and publisher continue polling when the local control API is temporarily unavailable or a claim fence rejects stale work. The validator retries an identical finish report after a temporary transport failure. A publisher verification outage leaves the approval under its existing lease for subsequent reconciliation. Authentication and permanent protocol errors surface to the operator. The offline demo verifies that a temporary publisher verification error creates no repair ref and that the lease can be reclaimed. [Release review](final-engineering-review.md#findings)
+
 
 ## Component 15 · Historical repair knowledge
 

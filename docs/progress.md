@@ -1,5 +1,12 @@
 # Project progress
 
+### C23 · Final engineering and POC release review · 2026-12-25
+
+- Fixed a High-severity recovery defect in managed validation and publication. Transient Incident Manager failures no longer stop continuous polling or prematurely mark a verified approval stale. Fencing and lease recovery remain in effect, and authentication and contract failures still surface. No Critical defects were confirmed. The [final engineering review](final-engineering-review.md) records two Medium findings and one Low finding, the live repair evidence, and the limits of the local POC.
+- Reused the existing `run.sh` lifecycle and verification entry points. The validation suite passed 15 checks, the publication suite passed 13, and lifecycle and infrastructure passed 46. The full observable offline demo passed all 26 stages and recovered from an injected approval verification outage before creating a repair ref. Eight negative scenarios made zero model calls and reservations. The four positive fixture calls incurred zero paid inference and zero reserved microdollars. The guide and all 11 Mermaid diagrams were verified.
+- The offline Mock GitHub transaction regression passed all nine validation stages, reconciled a lost response to one simulated PR, verified local MiniLM retrieval provenance, and blocked an incompatible baseline before reservation. It used zero paid model or embedding calls.
+- Read-only checks confirmed the managed C21 deployment, both AI polling workers stopped, the original V1 activation at epoch 1, and preservation of the historical data and settings. `VAL000000005` passed all nine stages. `REP000000005` remains human-approved, GitHub-published and eligible in the 384-dimensional MiniLM index. [Open repair PR #1](https://github.com/billalt/bank-script-repair/pull/1)
+
 ### C22 · Architecture documentation and interview demo · 2026-12-24
 
 - Deployed C21 commit `8d08f1e4f8d05eda8e3ad9aa21ccdd7accff2de3` to `ngwi-live-c17` with the existing GitHub destination, manual workflow and observability configuration. Both AI polling workers stayed stopped. The dashboard returned HTTP 200, all seven Prometheus targets were healthy, and Grafana provisioned six dashboards.

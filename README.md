@@ -43,5 +43,6 @@ Publication opens a review PR for the exact validated patch. Artifact activation
 - [Detailed architecture and design history](docs/architecture.md)
 - [Runtime component reference](docs/runtime-reference.md)
 - [Observability](docs/observability.md) and [project progress](docs/progress.md)
+- [Final engineering and release review](docs/final-engineering-review.md)
 
 This POC runs on a local, single-node stack with synthetic fixtures. Its checkpoints establish functional behavior and recovery under tested conditions. Production deployment, high availability, live-bank coverage, and general repair accuracy remain outside the verified scope.

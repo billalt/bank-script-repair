@@ -14,6 +14,10 @@ class ApiError(Exception):
         self.status = status
         super().__init__(f"Review API status {status}")
 
+    @property
+    def retryable(self):
+        return self.status in (408, 429) or 500 <= self.status <= 599
+
 
 class Client:
     def __init__(self, port, token):
@@ -40,6 +44,8 @@ class Client:
             if len(raw) > 400000:
                 raise ApiError(413)
             return raw if binary else json.loads(raw)
+        except (OSError, http.client.HTTPException) as error:
+            raise ApiError(503) from error
         finally:
             connection.close()
 
