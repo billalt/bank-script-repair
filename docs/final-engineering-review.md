@@ -57,6 +57,8 @@ The human-assisted successor `REP000000005` preserved the original diagnostic se
 
 C23 exercised the recovery fix with synthetic offline workloads before deployment. The verified commit `6c29263b040e52f7ae49a77aa3d0c7241aea8c89` was then deployed to `ngwi-live-c17` with both AI polling workers stopped. The validator and publisher restarted and reported ready. The dashboard returned HTTP 200 and all seven Prometheus targets were up. Read-only checks matched 34 database tables and the pinned release files before and after deployment. The managed artifact remains V1 at epoch 1, the historical MiniLM entry remains eligible, and PR #1 remains open. Zero paid AI calls occurred during deployment. [Deployment verification](progress.md#c23--managed-deployment-verification--2026-12-25)
 
+The subsequent Bank Connectivity Runtime rename used the same managed profile and preserved its source pins, data stores, budget and publication provenance. [BCR verification](progress.md#bank-connectivity-runtime-naming-refactor--2026-12-25)
+
 ## Production considerations and future work
 
 - Establish a supported deployment topology with authenticated network boundaries, managed secrets, least-privilege identities, role isolation, and reviewed data retention and privacy policies. The current loopback setup and synthetic credentials are for local operation.
