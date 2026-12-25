@@ -146,7 +146,9 @@ flowchart TD
     A["Approve exact candidate, run and destination"] --> Q["Durable publication queue"]
     Q --> C["Matching publisher claims a fenced lease"]
     C --> P["Reapply pinned patch and verify destination main history"]
-    P --> B["Create or verify exact repair-base and repair refs"]
+    P --> V["Recheck approval and lease before GitHub writes"]
+    V --> B["Create or verify exact repair-base and repair refs"]
+    V -. "Temporary API outage" .-> C
     B --> H["Find or open matching GitHub PR"]
     H --> R["Verify returned head, base and marker"]
     R --> F["Record commit and PR URL"]

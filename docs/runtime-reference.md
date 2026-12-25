@@ -164,14 +164,16 @@ Component 3 validation passed with **110 Java unit tests, 63 Java integration te
 For an initialized managed profile with an authorized activation, run these commands from the checkout. The procedure uses Docker Desktop on ARM64, JDK 21, Python 3.12 with uv, Node.js with npm, and OpenSSL 3. Start with the [isolated demo](../README.md#run-the-poc) for a fresh checkout.
 
 ```sh
-./dev.sh up
-./dev.sh status
-./dev.sh logs ngwi
-./dev.sh test
-./dev.sh down
+./run.sh up
+./run.sh status
+./run.sh logs ngwi
+./run.sh test
+./run.sh down
 ```
 
 `up` starts Redis, PostgreSQL, MinIO, and Kafka, provisions private storage, and starts the managed applications. Managed NGWI uses Redis success sampling and asynchronous Kafka evidence delivery. Snapshot Service handles Kafka intake and the storage outbox. `up --rebuild` forces the Java and worker image builds. `restart` stops and starts owned services. Use `./run.sh logs <service>` to inspect a particular service, or `./run.sh logs setup` for orchestration diagnostics.
+
+Use the current profile settings when starting `ngwi-live-c17`, including its paused AI pollers and explicit GitHub destination. [Managed runbook](local-interactive-runbook.md#start-sign-in-and-inspect) · [Command reference](run-sh-reference.md)
 
 The cache tracks the service JARs, worker image and script bundle separately. The managed catalog follows the current Activation Ledger entry. An updated platform build can retain a new bundle as an immutable candidate while continuing to run the already authorized bundle. Cache hits check the corresponding files and image pins. Worker images are tagged per Compose project. MinIO startup checks existing resources before initializing missing ones.
 

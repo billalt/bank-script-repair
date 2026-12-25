@@ -8,6 +8,8 @@ Platform restarts reuse the currently active, digest-verified `mock-bank/v1` art
 
 These commands assume a managed profile with an authorized artifact in its Activation Ledger. For a fresh checkout, `./run.sh demo --observability` provisions a disposable synthetic activation.
 
+The commands below show the default managed profile. The current C23 deployment has its own [managed startup settings](#c23-managed-profile). [Command reference](run-sh-reference.md)
+
 ```sh
 ./run.sh up
 ./run.sh status
@@ -18,7 +20,27 @@ Open the dashboard URL printed at startup (default `http://127.0.0.1:18084`) and
 
 The default mode is **offline**. Investigation, coding, validation, publication, and the C15 ingestion worker run continuously with deterministic synthetic providers, fake embeddings, and a disposable local Git remote/fake PR adapter. The login repair uses the sanitizer-verified V2 form literal and structural form-child locators; it does not use redacted aliases for control IDs. Its pinned V2 integration expectation is updated only after reading and verifying the existing assertion. Other observations produce a bounded unsupported-provider result; the fixture does not invent a patch. Fake dispatches reserve no inference budget and make no paid API calls.
 
-## Run the synthetic selector lifecycle
+### C23 managed profile
+
+For an authorized start of the existing `ngwi-live-c17` profile, reuse its stored live mode, reservation cap, ports and credentials. Keep the Investigation and Coding pollers paused and publication bound to the existing GitHub repository. Run from the repository root with the verified C23 runtime. [Deployment verification](progress.md#c23--managed-deployment-verification--2026-12-25)
+
+```sh
+export DEV_PROJECT=ngwi-live-c17
+export DEV_STATE_DIR="$PWD/.local/ngwi-live-c17"
+export DEV_PUBLICATION_MODE=GITHUB
+export DEV_GITHUB_REPOSITORY=billalt/bank-script-repair
+export DEV_GITHUB_TOKEN_FILE="$DEV_STATE_DIR/github-publisher.token"
+export DEV_MANUAL_WORKFLOW=true DEV_PAUSE_AI_WORKERS=true
+(
+  unset OPENAI_API_KEY LOCAL_AI_BUDGET_MICRO
+  ./run.sh up --observability
+)
+./run.sh status
+```
+
+Expect the [dashboard](http://127.0.0.1:18184/), knowledge, validation and publisher to be ready, with `investigation: stopped` and `coding: stopped`. In [Prometheus Targets](http://127.0.0.1:19090/targets), check all seven scrapes. Startup reuses V1 at epoch 1 and can resume previously authorized queue work. Use `status` alone for an availability check.
+
+## Run the synthetic selector lifecycle in a simulated profile
 
 1. In **Banks & scripts**, verify layout V1 and run `mock-bank / v1`. Confirm two accounts and ten transactions.
 2. In the same page, select **Switch to V2** and confirm. Run the script again. It should report the real selector failure.
@@ -38,15 +60,15 @@ Use `"v1"` to restore the V1 layout. The dashboard action is preferred because i
 
 ## Live OpenAI mode (opt in)
 
-Live mode requires a privately supplied `OPENAI_API_KEY` and a positive daily reservation ceiling. The maximum accepted POC ceiling is USD 1.12 per 24 hours. Configure the key through the user's private shell or secret manager; do not put it in source, `.env.example`, dashboard settings, or command arguments.
+Starting live AI polling requires a privately supplied `OPENAI_API_KEY` and a positive daily reservation ceiling. The maximum accepted POC ceiling is USD 1.12 per 24 hours. Configure the key through the user's private shell or secret manager; do not put it in source, `.env.example`, dashboard settings, or command arguments.
 
 ```sh
 LOCAL_AI_BUDGET_MICRO=1120000 ./run.sh up --live-ai
 ```
 
-The command prints the selected mode and combined reservation ceiling before services start. The default investigation and coding model is GPT-6.2 Sol with low reasoning effort; approved existing models can be selected with `AI_INVESTIGATION_MODEL` and `AI_JAVA_REPAIR_MODEL`. Both managed agents use the same durable InvestigationQueue quota and allow up to ten model turns per job. A database-level shared ceiling also checks the optional legacy repair ledger so enabling it cannot raise combined reservations above the configured amount. The selected ceiling is stored in the private managed environment file and reused on subsequent restarts; the API key must still be supplied privately whenever live processes start. Live workers never fall back to the offline fixture. The embedding model remains local and is used only when its prepared directory is configured with `INCIDENT_EMBEDDING_DIR`. Git publication remains simulated.
+The command prints the selected mode and combined reservation ceiling before services start. The default investigation and coding model is GPT-6.2 Sol with low reasoning effort; approved existing models can be selected with `AI_INVESTIGATION_MODEL` and `AI_JAVA_REPAIR_MODEL`. Both managed agents use the same durable InvestigationQueue quota. Investigation permits up to ten model turns, and the Coding Agent uses one tool-free call. A database-level shared ceiling also checks the optional legacy repair ledger. The selected ceiling is stored in the private managed environment and reused on restarts. Live workers use the configured provider, and embeddings use the prepared local model when configured. Publication defaults to simulation and is configured independently.
 
-An existing stack never changes modes in place. Run `./run.sh down`, then explicitly start again in the desired mode. Keep `OPENAI_API_KEY` available privately for each live start or restart. The budget ceiling is persisted after successful live preflight, so a restart does not require resupplying `LOCAL_AI_BUDGET_MICRO`.
+An existing stack cannot change modes while its managed host services are running. Shut it down before an authorized mode change. An ordinary start or restart reuses the stored mode and reservation ceiling. For the paused C23 profile, set `DEV_PAUSE_AI_WORKERS=true` and leave `OPENAI_API_KEY` unset.
 
 ## Lifecycle and logs
 
@@ -61,7 +83,7 @@ An existing stack never changes modes in place. Run `./run.sh down`, then explic
 ./run.sh down
 ```
 
-The stack keeps PostgreSQL, Kafka, Redis and MinIO volumes when stopped. Shutdown stops the gateway, workers and applications in reverse dependency order. It does not remove volumes or replay previous failures. `./run.sh test` runs the managed integration checks; `./run.sh demo` runs the separate deterministic C1–C17 offline demonstration.
+The stack keeps PostgreSQL, Kafka, Redis and MinIO volumes when stopped. Shutdown stops the gateway, workers and applications in reverse dependency order. `./run.sh test` runs integration checks in its own disposable stack. `./run.sh demo` runs the full deterministic offline workflow, including C21 negative scenarios, in another disposable stack.
 
 The manager automatically submits only eligible diagnosis, repair, and validation jobs to the existing durable queues. A human still chooses approval or rejection. If the registered script artifact changes, startup refuses to create a new activation epoch automatically; resolve the exact artifact change through the existing Activation Ledger procedure first.
 
@@ -70,7 +92,7 @@ For a root investigation that ended `EXPIRED` or `ABSTAINED`, sign in as **opera
 ## Current limits
 
 - Managed offline model fixtures support the reviewed login and transaction selector scenarios. `./run.sh accounts test` exercises the accounts-specific deterministic fixture in isolation. Unsupported cases remain visible in the workflow.
-- The local publisher makes a local repair branch and fake pull request record; it never contacts GitHub.
+- The simulated publisher makes a local repair branch and fake pull request record. The explicitly configured GitHub publisher uses the real destination named in the approval.
 - Normalization beyond existing configured policy remains optional. Classification is artifact-scoped; missing source-step metadata is resolved only when the release catalog has one unambiguous operation/failure-category rule.
 - Worker process readiness is reported by the managed process owner. The dashboard does not claim container or model-level health beyond available probes.
 

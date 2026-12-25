@@ -18,7 +18,7 @@ case "${1:-help}" in
       credentials) exec python3 -B infrastructure/local/dashboard_cli.py credentials ;;
       test) (cd dashboard && npm test && npm run build); exec python3 -B infrastructure/local/dashboard_test.py ;;
       e2e) exec uv run --project ai-platform --locked --no-dev python -B infrastructure/local/demo.py ;;
-      *) echo "Usage: ./run.sh dashboard [up|open|credentials|test|e2e]" >&2; exit 2 ;;
+      *) echo "Usage: ./run.sh dashboard [up [--live-ai] | url | credentials | test | e2e]" >&2; exit 2 ;;
     esac
     ;;
   accounts)
@@ -126,7 +126,28 @@ case "${1:-help}" in
     esac
     ;;
   help|-h|--help)
-    echo "Usage: ./run.sh up [--live-ai] [--observability]|down|restart|status|logs [service]|test|demo [guide|--live-ai|--observability]|script activate --revision <digest>|dashboard [up [--live-ai]|url|credentials|test|e2e]|report <incident-id-or-uuid> [--markdown]|observability test|operational-ids test|reporting test|accounts test|transactions test|publication test|integration-test|classification test|integration-test|validation reference|test|knowledge prepare|smoke|index|test|investigation test|transport-test|replay-package|help"
+    cat <<'EOF'
+Usage: ./run.sh <command> [options]
+  up [--rebuild] [--live-ai] [--observability]
+  down | status | logs [service]
+  restart [--observability] | test [--observability]
+  script activate --revision <64-character-artifact-digest>
+  dashboard [up [--live-ai] | url | credentials | test | e2e]
+  demo [--observability | --live-ai] [--local-knowledge]
+  demo guide
+  report <incident-id-or-uuid> [--markdown]
+  accounts test | transactions test
+  publication {test|integration-test}
+  classification {test|integration-test}
+  validation reference <pinned-manifest> <java-image>
+  validation test
+  knowledge {prepare|smoke|index|test}
+  investigation {test|transport-test|replay-package}
+  observability test | operational-ids test | reporting test
+  help | -h | --help
+
+Full reference: docs/run-sh-reference.md
+EOF
     ;;
   *) echo "Unknown command. See ./run.sh help." >&2; exit 2 ;;
 esac

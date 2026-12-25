@@ -37,6 +37,7 @@ Publication opens a review PR for the exact validated patch. Artifact activation
 
 ## Documentation
 
+- [Complete `run.sh` command reference](docs/run-sh-reference.md)
 - [System design and diagrams](docs/system-design.md)
 - [AI agent workflows](docs/agent-workflows.md)
 - [15-minute interview demo](docs/interview-demo.md)
