@@ -12,7 +12,7 @@ docker compose -f infrastructure/compose.storage.yaml up -d --wait
 
 PostgreSQL listens on `127.0.0.1:5433`, MinIO S3 on `127.0.0.1:9000`, and the MinIO console on `127.0.0.1:9001`. The optional Compose settings `SNAPSHOT_DB_PORT`, `SNAPSHOT_MINIO_PORT`, and `SNAPSHOT_MINIO_CONSOLE_PORT` change published ports. Both services use named volumes. Each image is pinned by digest.
 
-Create a private bucket called `ngwi-snapshots` or set `SNAPSHOT_S3_BUCKET` to a provisioned bucket. Configure `SNAPSHOT_S3_ACCESS_KEY` and `SNAPSHOT_S3_SECRET_KEY` for a service principal with bucket listing and object read/write permissions. Keep deletion with a separate administrative principal. Set `SNAPSHOT_API_TOKEN` to a private URL-safe random token of 32–256 characters. Set `SNAPSHOT_TRUSTED_SELECTORS` to a comma-separated list of reviewed static selector literals that match the capture policy. By default, only aliases and empty attributes are accepted. The service requires no HintSDK alias key.
+Create a private bucket called `bcr-snapshots` or set `SNAPSHOT_S3_BUCKET` to a provisioned bucket. Configure `SNAPSHOT_S3_ACCESS_KEY` and `SNAPSHOT_S3_SECRET_KEY` for a service principal with bucket listing and object read/write permissions. Keep deletion with a separate administrative principal. Set `SNAPSHOT_API_TOKEN` to a private URL-safe random token of 32–256 characters. Set `SNAPSHOT_TRUSTED_SELECTORS` to a comma-separated list of reviewed static selector literals that match the capture policy. By default, only aliases and empty attributes are accepted. The service requires no HintSDK alias key.
 
 ```sh
 ./mvnw -pl snapshot-service -am -DskipTests package
@@ -53,7 +53,7 @@ Enable snapshot evidence in the simulator as usual, then add these settings to t
 
 ```properties
 bcr.runtime.evidence.delivery=storage
-bcr.runtime.evidence.storage.directory=.local/ngwi-snapshot-spool
+bcr.runtime.evidence.storage.directory=.local/bcr-snapshot-spool
 bcr.runtime.evidence.storage.endpoint=http://127.0.0.1:8082/internal/v1/snapshots
 bcr.runtime.evidence.storage.token=${SNAPSHOT_API_TOKEN}
 bcr.runtime.evidence.storage.max-bytes=268435456
@@ -82,8 +82,8 @@ bcr.runtime.evidence.enabled=true
 bcr.runtime.evidence.sampler=redis
 bcr.runtime.evidence.delivery=kafka
 bcr.runtime.evidence.kafka.bootstrap-servers=127.0.0.1:19092
-bcr.runtime.evidence.kafka.receipt-group=ngwi-snapshot-receipts-local
-bcr.runtime.evidence.kafka.spool.directory=.local/ngwi-kafka-spool
+bcr.runtime.evidence.kafka.receipt-group=bcr-snapshot-receipts-local
+bcr.runtime.evidence.kafka.spool.directory=.local/bcr-kafka-spool
 bcr.runtime.evidence.kafka.spool.max-bytes=268435456
 bcr.runtime.evidence.kafka.spool.max-files=4096
 bcr.runtime.evidence.kafka.spool.retention=24h
@@ -143,7 +143,7 @@ WHERE sent_at IS NULL
 GROUP BY topic;
 ```
 
-BCR registers `ngwi.snapshot.kafka.queue.depth`, `ngwi.snapshot.kafka.dropped`, and `ngwi.snapshot.kafka.unconfirmed`. The latter counts send attempts whose acknowledgment was uncertain. A later replay can still succeed. To collect these through Actuator, explicitly enable `management.endpoint.metrics.access=read-only` and include `metrics` in `management.endpoints.web.exposure.include` on a private, access-controlled interface. The default exposure is health only. Alert on sustained queue saturation, increasing drop counts, and spool occupancy approaching either limit. Keep separate gauges for the file count and the byte count.
+BCR registers `bcr.snapshot.kafka.queue.depth`, `bcr.snapshot.kafka.dropped`, and `bcr.snapshot.kafka.unconfirmed`. The latter counts send attempts whose acknowledgment was uncertain. A later replay can still succeed. To collect these through Actuator, explicitly enable `management.endpoint.metrics.access=read-only` and include `metrics` in `management.endpoints.web.exposure.include` on a private, access-controlled interface. The default exposure is health only. Alert on sustained queue saturation, increasing drop counts, and spool occupancy approaching either limit. Keep separate gauges for the file count and the byte count.
 
 The Kafka ingestion listener processes one record per poll and advances its offset after the storage transaction or DLQ acknowledgment. A retryable failure backs off for two to four seconds before redelivery. BCR uses a bounded sender pool and a 64-record default queue. The outbox claims one row at a time with a 30-second lease, waits at most 11 seconds for publication acknowledgment after the send call, and delays a failed claim for five seconds. These limits bound individual attempts. Kafka and PostgreSQL can still retain an accumulating backlog when downstream capacity stays below the incoming rate.
 

@@ -196,11 +196,11 @@ curl -i -H 'Content-Type: application/json' \
   -d '{"bankId":"mock-bank","scriptVersion":"v1"}' http://127.0.0.1:18080/api/v1/runs
 ```
 
-Omit `scriptVersion` to use the catalog default. Runs are synchronous and HTTP `200` can contain either `SUCCESS` or `SCRIPT_FAILURE`. Read the outcome's `status`. See the [full status mapping](architecture.md#ngwi-rest-api).
+Omit `scriptVersion` to use the catalog default. Runs are synchronous and HTTP `200` can contain either `SUCCESS` or `SCRIPT_FAILURE`. Read the outcome's `status`. See the [full status mapping](architecture.md#bcr-rest-api).
 
 ### Limits and validation
 
-- Admission defaults to two concurrent runs. Excess requests get HTTP `503` immediately. Each worker defaults to 1536 MiB of memory with no extra swap, two CPUs, 256 PIDs, and 128 MiB of shared memory. The default execution deadline is 45 seconds and the bounded cleanup budget is eight seconds. The [worker guide](../infrastructure/bank-connectivity-worker/README.md#configure-the-simulator-http-api) lists the overrides.
+- Admission defaults to two concurrent runs. Excess requests get HTTP `503` immediately. Each worker defaults to 1536 MiB of memory with no extra swap, two CPUs, 256 PIDs, and 128 MiB of shared memory. The default execution deadline is 45 seconds and the bounded cleanup budget is eight seconds. The [worker guide](../infrastructure/bank-connectivity-worker/README.md#configure-the-runtime-http-api) lists the overrides.
 - The API is local-only and assumes trusted local users, scripts, and a managed Docker engine. An unresolved container record holds an admission slot until ownership and cleanup can be verified. Docker daemon restart and host power-loss recovery remain unverified.
 - Component 4 passed **515 tests** with no failures or skips. See the [Docker acceptance setup](../infrastructure/bank-connectivity-worker/README.md#docker-acceptance-tests) and [Component 4 checkpoint](progress.md#completed-checkpoint--step-412).
 
@@ -233,7 +233,7 @@ The final regression passed **532 tests** with no failures or skips, including n
 
 ## Component 6 · Redis distributed snapshot sampling
 
-The standalone in-memory sampler is the default. The managed stack enables Redis sampling. To share success sampling across standalone runtime instances, enable [HintSDK evidence](#component-5--hintsdk), start the local Redis service, and add these settings to the ignored `.local/ngwi.properties` file.
+The standalone in-memory sampler is the default. The managed stack enables Redis sampling. To share success sampling across standalone runtime instances, enable [HintSDK evidence](#component-5--hintsdk), start the local Redis service, and add these settings to the ignored `.local/bcr.properties` file.
 
 ```sh
 docker compose -f infrastructure/compose.yaml up -d --wait redis

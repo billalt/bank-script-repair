@@ -1710,6 +1710,9 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                     output = output.replace(value, "[redacted]")
                 print(output)
             return
+        # Host logs can be inspected while the stack is stopped. Read the persisted slot
+        # without running setup or provisioning any resources.
+        self.settings = read(self.config) if self.config.exists() else {}
         for name in ((service,) if service else ("setup", *HOST_SERVICES)):
             path = self.state / (self.service_slot(name) + ".log")
             if path.exists():
@@ -1717,11 +1720,10 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_database d JOIN pg_roles r ON d.datdba=r
                     stream.seek(max(0, path.stat().st_size - 65536))
                     print(f"== {name} ==")
                     output = stream.read().decode(errors="replace")
-                    if self.config.exists():
-                        settings = read(self.config)
+                    if self.settings:
                         for key in (*SECRETS, LEGACY_ALIAS_KEY, OPERATOR_TOKEN):
-                            if settings.get(key):
-                                output = output.replace(settings[key], "[redacted]")
+                            if self.settings.get(key):
+                                output = output.replace(self.settings[key], "[redacted]")
                         launch = self.state / (self.service_slot(name) + ".launch")
                         if launch.is_file():
                             for secret in read(launch).get("environment", {}).values():

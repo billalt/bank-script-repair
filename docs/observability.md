@@ -17,6 +17,8 @@ The first enabled startup checks the ports before binding. Set `C19_GRAFANA_PORT
 
 ## Traces and logs
 
+New Bank Connectivity Runtime telemetry uses the `bcr` service and scrape job. Earlier traces and samples remain searchable under their original service and job. A managed upgrade reloads the scrape configuration while retaining the Prometheus volume.
+
 Search Jaeger by service and operation, or by the `repair.operational_id` tag. Follow the links from `script.execute` to Kafka publication and consumption, the incident, the claim and agent processing. HTTP requests from workers carry W3C `traceparent` headers. Kafka records carry context in headers while their payloads and delivery IDs stay intact. Long-lived queue transitions use span links. No span remains open while waiting for a reviewer.
 
 Workflow events write allowlisted JSON to `$DEV_STATE_DIR/telemetry/*.jsonl`. The records include timestamp, severity, service, environment, event, outcome, elapsed milliseconds, trace ID, span ID, and an operational ID or UUID when available. Application loggers keep their existing diagnostics. Telemetry does not capture request bodies, raw URLs, credentials, bank data, HTML, vectors, model inputs, or model outputs.

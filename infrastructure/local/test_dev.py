@@ -1,4 +1,5 @@
 """Focused tests for local automation that need neither Docker nor Maven."""
+from contextlib import redirect_stdout
 import hashlib
 import io
 import json
@@ -373,6 +374,14 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual("ngwi_incident", stack.incident_user)
             self.assertEqual("ngwi-snapshots", stack.env["SNAPSHOT_S3_BUCKET"])
             self.assertEqual(settings[dev.LEGACY_ALIAS_KEY], stack.env["BCR_EVIDENCE_ALIAS_KEY"])
+
+            (stack.state / "ngwi.log").write_text("runtime ready with fixture-value\n")
+            inspector = Stack(stack.state, stack.project)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                inspector.logs("bcr")
+            self.assertIn("runtime ready with [redacted]", output.getvalue())
+            self.assertEqual(before, stack.config.read_bytes())
 
     def test_isolated_runtime_warms_redis_before_bounded_evidence_reservations(self):
         with tempfile.TemporaryDirectory() as temp:

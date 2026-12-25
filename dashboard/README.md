@@ -9,7 +9,7 @@ C17 adds a desktop-first React, TypeScript, Vite, and Tailwind dashboard served 
 ./run.sh dashboard credentials
 ```
 
-Startup prints its URL, `http://127.0.0.1:<DEV_DASHBOARD_PORT>` (default port 18084). Use the displayed reviewer or operator credential from the second command. Passwords and backend service tokens are stored in the ignored, mode-0600 `.local/dev/environment.json`; the credential command deliberately prints only the two local login passwords. The browser receives a short-lived HttpOnly, SameSite session cookie and a same-origin CSRF token, never backend tokens. The top bar shows configured execution mode and simulated publication provenance when available.
+Startup prints its URL, `http://127.0.0.1:<DEV_DASHBOARD_PORT>` (default port 18084). Use the displayed reviewer or operator credential from the second command. Passwords and backend service tokens are stored in the ignored, mode-0600 `.local/dev/environment.json`; the credential command deliberately prints only the two local login passwords. The browser receives a short-lived HttpOnly, SameSite session cookie and a same-origin CSRF token, never backend tokens. The top bar shows configured execution mode and configured publication provenance.
 
 `./run.sh down`, `restart`, `status`, and `logs dashboard` manage the gateway through the same owner socket and service lifecycle as the existing local applications. `DEV_DASHBOARD_PORT` selects its loopback port on first setup. `./run.sh dashboard test` runs focused frontend, production-build, and gateway checks. `./run.sh demo` runs the real cross-service workflow and Playwright browser review; its model and publication adapters remain deterministic and simulated by default.
 
@@ -28,30 +28,9 @@ Startup prints its URL, `http://127.0.0.1:<DEV_DASHBOARD_PORT>` (default port 18
 
 The gateway binds only to IPv4 loopback and accepts only the configured loopback Host value. It uses explicit routes and methods rather than a general proxy, separates operator and reviewer dashboard roles, requires an authenticated session for health and service data, applies same-origin and CSRF checks to mutations, limits request/response sizes and upstream timeouts, and returns bounded generic upstream errors. Evidence reads are authorized against the C16 incident report before the separate snapshot credential is used. The operator, reviewer, evidence-read, and publisher credentials remain distinct; publisher credentials are not passed to the gateway. HTML, source, findings, and model text are always escaped by React.
 
-The standard managed stack enables Kafka-backed runtime evidence, reuses the currently active verified script artifact, and starts investigation, coding, validation, review, reporting, historical knowledge, and local simulated publication. A platform rebuild does not activate a bank artifact; intentional activation is a separate `./run.sh script activate --revision <digest>` operation. Dedicated persistent workers consume existing durable jobs, including C15 knowledge reconciliation after eligible approval. Default offline mode uses deterministic providers and fake embeddings; fake dispatches do not reserve inference spend. `./run.sh up --live-ai` explicitly selects the existing OpenAI provider and requires a private key and bounded spend configuration before services start. It never silently falls back. Both modes use fake GitHub publication, and a human reviewer must still approve candidates.
+The standard managed stack enables Kafka-backed runtime evidence and reuses the currently authorized script artifact. Investigation, coding, validation, knowledge and publication use separate workers. A platform rebuild preserves the selected artifact. Intentional activation is a separate `./run.sh script activate --revision <digest>` operation.
 
-### Isolated interactive OpenAI test
-
-For an interactive live test that preserves the default offline stack and its incident history, use a separate Compose project, state directory, and loopback ports. Enter the key privately in zsh; never put it in a command argument or checked-in file:
-
-```zsh
-read -s "OPENAI_API_KEY?OpenAI API key: "
-export OPENAI_API_KEY
-export AI_INVESTIGATION_MODEL=gpt-6.2-sol AI_JAVA_REPAIR_MODEL=gpt-6.2-sol
-export LOCAL_AI_BUDGET_MICRO=1120000
-export DEV_PROJECT=ngwi-live-c17 DEV_STATE_DIR="$PWD/.local/ngwi-live-c17"
-export DEV_BANK_PORT=18181 DEV_SNAPSHOT_PORT=18182 DEV_BCR_PORT=18180
-export DEV_REDIS_PORT=16381 BCR_REDIS_PORT=16381 SNAPSHOT_DB_PORT=15434
-export SNAPSHOT_MINIO_PORT=29002 SNAPSHOT_MINIO_CONSOLE_PORT=29003 SNAPSHOT_KAFKA_PORT=19093
-export DEV_INCIDENT_PORT=18183 DEV_DASHBOARD_PORT=18184
-export INCIDENT_EMBEDDING_DIR="$PWD/.local/embedding-models/8b3219a92973c328a8e22fadcfa821b5dc75636a"
-
-./run.sh up --live-ai
-./run.sh status
-./run.sh dashboard credentials
-```
-
-`INCIDENT_EMBEDDING_DIR` names the pinned model directory itself (the directory containing `config.json` and `model.safetensors`), not its parent cache. The local MiniLM provider is used by investigation, coding, and knowledge workers; it runs locally on CPU and makes no embedding API calls. The default interactive test cap is $1.12 of durable reservations, not a prediction of provider charges. The dashboard is at `http://127.0.0.1:18184`. Run V1, switch the synthetic Mock Bank to V2 from the authorized dashboard control, then run again. Review and approve explicitly as a reviewer; publication remains simulated. Stop only this environment with `./run.sh down` while the same exports remain set. To return to the ordinary offline environment, open a separate shell without these overrides.
+Use [the C23 managed startup settings](../docs/local-interactive-runbook.md#c23-managed-profile) for the historical profile. Its Investigation and Coding pollers stay paused and its existing GitHub destination remains configured. Rehearse the banking and repair workflow in the disposable offline demo. An authorized live-model test uses a separately provisioned profile, a privately supplied provider key and an explicit reservation cap. [Command reference](../docs/run-sh-reference.md)
 
 ## Development
 

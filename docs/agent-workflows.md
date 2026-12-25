@@ -1,5 +1,7 @@
 # AI agent workflows
 
+The [Bank Connectivity Runtime](system-design.md#bank-execution-and-evidence-collection) and Bank Connectivity Worker provide the runtime evidence used by both agents.
+
 [System design](system-design.md) · [Interview demo](interview-demo.md)
 
 Both managed agents use the shared LangGraph builder in [`investigation.py`](../ai-platform/src/repair_worker/investigation.py). The Investigation Agent starts with `python -m repair_worker.investigation`. The Coding Agent starts with `python -m repair_worker.java_repair`, which invokes the same `run_worker` with `repair=True`. `run_worker` selects a deterministic provider in offline mode or the explicitly configured OpenAI adapter in live mode. `investigate_once` claims one job, validates the returned state, then invokes the graph. PostgreSQL owns the durable checkpoint. The Python graph is rebuilt from the claim, persisted turns and receipts after recovery.

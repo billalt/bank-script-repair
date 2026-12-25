@@ -1,5 +1,10 @@
 # Project progress
 
+### Bank Connectivity Runtime naming refactor · 2026-12-25
+
+- Renamed the runtime and worker Maven modules to `bank-connectivity-runtime` and `bank-connectivity-worker`, migrated their Java packages to `local.bankscriptrepair.bcr`, and introduced `BankConnectivityRuntimeApplication`. New local profiles, runtime settings, service logs and telemetry use BCR names. Historical Kafka topics, consumer offsets, evidence formats, artifact interfaces and data-store identities remain compatible. The validator reads both Maven layouts directly from their source pins. [Compatibility details](architecture.md#bank-connectivity-runtime-naming-compatibility)
+- The observable offline demo passed all 26 stages with four fixture calls, zero paid calls and zero budget reservations. `./run.sh test --observability` passed the isolated lifecycle smoke. The Java reactor and focused property-compatibility test passed, as did 47 lifecycle checks, 89 AI platform tests, 79 Mock Bank tests, 22 frontend tests, 10 gateway tests, 15 validation tests and 13 publication checks. All 12 Mermaid diagrams rendered.
+
 ### C23 · Managed deployment verification · 2026-12-25
 
 - Deployed `6c29263b040e52f7ae49a77aa3d0c7241aea8c89` to `ngwi-live-c17` using `./run.sh up --observability` with manual admission and both AI polling workers paused. The managed validator and publisher restarted with new launch fingerprints and reported ready. The dashboard returned HTTP 200. Collector, gateway, incident, NGWI, Prometheus, snapshot and workflow scrape targets were all up.
@@ -596,7 +601,7 @@ The managed C17 follow-up adds an operator-only retry for terminal expired or ab
 
 ## Completed checkpoint · Step 4.12
 
-- The [README](runtime-reference.md#component-4--ngwi-simulator) documents local startup, bundle publication, and API calls. The [architecture](architecture.md) records the final execution flow, isolation, resource limits, and recovery behavior.
+- The [README](runtime-reference.md#component-4--bank-connectivity-runtime) documents local startup, bundle publication, and API calls. The [architecture](architecture.md) records the final execution flow, isolation, resource limits, and recovery behavior.
 - The final clean regression passed **515 tests** with no failures or skips. The total includes **370 Java unit tests, 74 Java integration tests** (including seven Docker acceptance tests), and **71 Mock Bank Python tests**.
 - Docker daemon restart and host power-loss recovery remain unverified. Unresolved ownership or cleanup retains the admission slot. The simulator assumes trusted local callers and trusted script bundles.
 
@@ -635,7 +640,7 @@ The managed C17 follow-up adds an operator-only retry for terminal expired or ab
 ## Architecture and deferred work
 
 - Java 21 and Maven for the runtime, Python 3.12 and uv for Mock Bank and the AI platform, and synthetic data for local development and testing.
-- The contracts and deployment assumptions are documented in [architecture](architecture.md) and the [Docker worker guide](../infrastructure/ngwi-worker/README.md).
+- The contracts and deployment assumptions are documented in [architecture](architecture.md) and the [Docker worker guide](../infrastructure/bank-connectivity-worker/README.md).
 - The navigation guard covers top-level navigation on designated pages, leaving subresources and separate popups outside its scope.
 
 ## Next step
